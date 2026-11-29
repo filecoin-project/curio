@@ -3,6 +3,7 @@ import RPCCall from '/lib/jsonrpc.mjs'
 import { formatDate } from '/lib/dateutil.mjs'
 import { loadingSpinner, loadingBlock, loadingCssText } from '/lib/loading.mjs'
 import '/ux/yesno.mjs'
+import { deletionCssText, renderDeletionBlock } from '/lib/pdp-deletion.mjs'
 
 function formatBytes(bytes) {
   const n = Number(bytes || 0)
@@ -102,34 +103,16 @@ function epochsLabel(n) {
   return html`<span class="mono">${n}</span> <span class="muted">epochs</span>`
 }
 
-function formatAtRiskDeleteDate(atRisk) {
-  if (!atRisk) return 'the scheduled deletion date'
-  if (atRisk.projectedDeleteAt) {
-    const d = new Date(atRisk.projectedDeleteAt)
-    const date = d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
-    if (atRisk.projectedDeleteEpoch != null) {
-      return `${date} (epoch ${atRisk.projectedDeleteEpoch})`
-    }
-    return date
-  }
-  if (atRisk.deleteDatePending) return 'pending confirmation'
-  return 'the scheduled deletion date'
-}
-
 function atRiskBannerTitle(atRisk) {
   switch (atRisk?.status) {
     case 'grace': return 'Payment grace'
     case 'terminated': return atRisk?.reason === 'proving_failure' ? 'Proving stopped' : 'Service terminated'
-    case 'terminating': return 'Service termination'
-    case 'pending_delete': return 'Pending deletion'
     default: return 'Payment status'
   }
 }
 
 function atRiskBannerMessage(atRisk) {
   const owner = atRisk?.payer ? `owner (payer ${atRisk.payer})` : 'dataset owner (if known)'
-  const deleteDate = formatAtRiskDeleteDate(atRisk)
-  const contactOwner = atRisk?.reason === 'operator_requested' ? '' : ` Contact the ${owner}.`
   if (atRisk?.status === 'grace') {
     return `Contact the ${owner} to bring payments current.`
   }
@@ -138,12 +121,6 @@ function atRiskBannerMessage(atRisk) {
       return 'The service for this dataset ended or the dataset was removed on chain. Curio keeps the data until its deletion is requested.'
     }
     return 'Service for this dataset was terminated on chain. Curio keeps the data until its deletion is requested.'
-  }
-  if (atRisk?.status === 'pending_delete') {
-    return `This dataset is pending deletion on ${deleteDate}.${contactOwner}`
-  }
-  if (atRisk?.status === 'terminating') {
-    return `Service termination is confirmed. Scheduled for deletion on ${deleteDate}.${contactOwner} Payment will not stop that.`
   }
   return `Contact the ${owner}.`
 }
@@ -190,6 +167,9 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
     confirmOpen: { type: Boolean },
     deleteBusy: { type: Boolean },
     deleteError: { type: String },
+    deletion: { type: Object },
+    deletionFailed: { type: Boolean },
+    deleteAccepted: { type: Boolean },
   }
 
   constructor() {
@@ -205,6 +185,10 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
     this.confirmOpen = false
     this.deleteBusy = false
     this.deleteError = null
+    this.deletion = null
+    this.deletionFailed = false
+    this.deleteAccepted = false
+    this.loadSeq = 0
     this.load()
   }
 
@@ -236,6 +220,7 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         return
       }
     }
+    this.deleteAccepted = true
     this.deleteBusy = false
     this.confirmOpen = false
     await this.load()
@@ -249,6 +234,22 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
       return
     }
     const numId = Number(id)
+
+    // An answer from an earlier load must not replace a newer one.
+    const seq = ++this.loadSeq
+    this.deletion = null
+    this.deletionFailed = false
+    const deletionP = RPCCall('PDPDataSetDeletion', [numId])
+      .then((deletion) => {
+        if (seq !== this.loadSeq) return
+        this.deletion = deletion
+        this.deleteAccepted = false
+      })
+      .catch((e) => {
+        if (seq !== this.loadSeq) return
+        console.warn('Dataset deletion progress load failed:', e)
+        this.deletionFailed = true
+      })
 
     try {
       this.data = await RPCCall('PDPDataSetDetail', [numId])
@@ -288,30 +289,12 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         this.interactionsStatus = 'error'
       })
 
-    await Promise.allSettled([paymentsP, interactionsP])
+    await Promise.allSettled([paymentsP, interactionsP, deletionP])
   }
 
   static styles = css``
 
-  render() {
-    if (this.loadError) {
-      return html`<p style="color: var(--color-danger-fg, #f85149)">${this.loadError}</p>`
-    }
-    if (!this.data) {
-      return html`
-        <style>${loadingCssText}</style>
-        ${loadingBlock('Loading dataset…')}
-      `
-    }
-
-    const d = this.data
-    const p = this.payments
-    const proven = p?.provenThisPeriod
-    const paymentsLoading = this.paymentsStatus === 'loading'
-    const interactionsLoading = this.interactionsStatus === 'loading'
-    const head = d.headEpoch ?? p?.headEpoch
-    const provingNote = statusSummary(d, proven)
-
+  renderHead() {
     return html`
       <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet" crossorigin="anonymous" />
       <link rel="stylesheet" href="/ux/main.css" />
@@ -319,6 +302,7 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
 
       <style>
         ${loadingCssText}
+        ${deletionCssText}
         .detail-grid {
           display: grid;
           grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
@@ -443,8 +427,49 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         .confirm-dialog p { margin: 0 0 8px; }
         .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
       </style>
+    `
+  }
 
-      ${d.paymentAtRisk?.atRisk ? html`
+  render() {
+    if (this.loadError) {
+      // The deletion progress loads on its own and needs nothing from the dataset.
+      if (this.deletion?.state !== 'in_progress') {
+        return html`<p style="color: var(--color-danger-fg, #f85149)">${this.loadError}</p>`
+      }
+      return html`
+        ${this.renderHead()}
+        <div class="top-line">
+          <a class="back" href="/pages/datasets/">← DataSets</a>
+          <h1 class="title">DataSet</h1>
+        </div>
+        ${renderDeletionBlock(this.deletion, null)}
+        <p class="err">${this.loadError}</p>
+      `
+    }
+    if (!this.data) {
+      return html`
+        <style>${loadingCssText}</style>
+        ${loadingBlock('Loading dataset…')}
+      `
+    }
+
+    const d = this.data
+    const p = this.payments
+    const proven = p?.provenThisPeriod
+    const paymentsLoading = this.paymentsStatus === 'loading'
+    const interactionsLoading = this.interactionsStatus === 'loading'
+    const head = d.headEpoch ?? p?.headEpoch
+    const provingNote = statusSummary(d, proven)
+    const deleting = this.deletion
+      ? this.deletion.state === 'in_progress'
+      : (this.deleteAccepted || deletionInProgress(d.paymentAtRisk))
+    const atRiskStatus = d.paymentAtRisk?.status
+    const showBanner = d.paymentAtRisk?.atRisk && !deleting && (atRiskStatus === 'grace' || atRiskStatus === 'terminated')
+
+    return html`
+      ${this.renderHead()}
+
+      ${showBanner ? html`
         <div class="payment-at-risk-banner">
           <strong>${atRiskBannerTitle(d.paymentAtRisk)}</strong>
           ${atRiskBannerMessage(d.paymentAtRisk)}
@@ -456,6 +481,17 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         <h1 class="title">DataSet</h1>
         ${d.exploreUrl ? html`<a class="back" href="${d.exploreUrl}" target="_blank" rel="noopener noreferrer">Explore pieces ↗</a>` : ''}
       </div>
+
+      ${!deleting ? '' : this.deletion?.state === 'in_progress'
+        ? renderDeletionBlock(this.deletion, d)
+        : html`
+          <div class="info-block deletion-block">
+            <h2>Deletion</h2>
+            ${this.deletionFailed
+              ? html`<p class="section-note err">Couldn't load the deletion progress.</p>`
+              : loadingBlock('Loading deletion progress…')}
+          </div>
+        `}
 
       <div class="detail-grid">
         <div class="info-block">
@@ -540,14 +576,12 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
           </div>
         </div>
         ${p?.removedOnChain ? html`<p class="section-note muted">No longer on chain</p>` : ''}
-        <div class="income-actions">
-          ${deletionInProgress(d.paymentAtRisk)
-            ? html`<p class="section-note muted">Deletion in progress</p>`
-            : html`
-              <button type="button" class="btn btn-danger btn-sm" ?disabled=${paymentsLoading}
-                @click=${() => this.openDeleteConfirm()}>Delete dataset</button>
-            `}
-        </div>
+        ${deleting ? '' : html`
+          <div class="income-actions">
+            <button type="button" class="btn btn-danger btn-sm" ?disabled=${paymentsLoading}
+              @click=${() => this.openDeleteConfirm()}>Delete dataset</button>
+          </div>
+        `}
       </div>
 
       ${this.confirmOpen ? html`

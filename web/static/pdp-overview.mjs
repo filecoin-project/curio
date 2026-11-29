@@ -100,9 +100,9 @@ function paymentAtRiskLines(counts) {
     lines.push(`${counts.terminated} datasets had their service terminated or their proving stopped. Curio keeps their data until deletion is requested.`)
   }
   if (counts.terminating === 1) {
-    lines.push('1 dataset has service termination confirmed and is waiting for its deletion date. Payment will not stop that.')
+    lines.push('1 dataset is being deleted and is waiting for its service to end. Payment will not stop that.')
   } else if (counts.terminating > 1) {
-    lines.push(`${counts.terminating} datasets have service termination confirmed and are waiting for a deletion date. Payment will not stop that.`)
+    lines.push(`${counts.terminating} datasets are being deleted and are waiting for their service to end. Payment will not stop that.`)
   }
   if (counts.pendingDelete === 1) {
     lines.push('1 dataset is pending deletion.')

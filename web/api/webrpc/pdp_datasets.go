@@ -39,6 +39,7 @@ type PDPDataSetSummary struct {
 	ChallengeWindow           *int64     `json:"challengeWindow,omitempty" db:"challenge_window"`
 	UnrecoverableFailureEpoch *int64     `json:"unrecoverableFailureEpoch,omitempty" db:"unrecoverable_proving_failure_epoch"`
 	ProvingStatus             string     `json:"provingStatus"`
+	Deleting                  bool       `json:"deleting,omitempty"`
 }
 
 type PDPDataSetInteraction struct {
@@ -244,7 +245,7 @@ func (a *WebRPC) PDPDataSetList(ctx context.Context, limit, offset int, filter, 
 		for _, row := range rows {
 			out.Items = append(out.Items, summaryFromStatsRow(row, head))
 		}
-		return out, nil
+		return out, a.markDeleting(ctx, out.Items)
 	}
 
 	if filter != "" {
@@ -262,7 +263,7 @@ func (a *WebRPC) PDPDataSetList(ctx context.Context, limit, offset int, filter, 
 		for _, row := range rows {
 			out.Items = append(out.Items, summaryFromStatsRow(row, head))
 		}
-		return out, nil
+		return out, a.markDeleting(ctx, out.Items)
 	}
 
 	err := a.Deps.DB.QueryRow(ctx, `SELECT COUNT(*) FROM pdp_data_sets`).Scan(&out.Total)
@@ -279,7 +280,7 @@ func (a *WebRPC) PDPDataSetList(ctx context.Context, limit, offset int, filter, 
 	for _, row := range rows {
 		out.Items = append(out.Items, summaryFromStatsRow(row, head))
 	}
-	return out, nil
+	return out, a.markDeleting(ctx, out.Items)
 }
 
 func (a *WebRPC) selectDataSetStatsPage(ctx context.Context, limit, offset int, sortBy string, ascending bool) ([]pdpDataSetStatsRow, error) {
@@ -863,10 +864,11 @@ func (a *WebRPC) PDPDataSetRequestDeletion(ctx context.Context, id int64) error 
 	}
 
 	n, err := a.Deps.DB.Exec(ctx, `
-		INSERT INTO pdp_delete_data_set (id, operator_requested_deletion)
-		VALUES ($1, TRUE)
+		INSERT INTO pdp_delete_data_set (id, operator_requested_deletion, termination_requested_at)
+		VALUES ($1, TRUE, NOW())
 		ON CONFLICT (id) DO UPDATE
-		SET operator_requested_deletion = TRUE
+		SET operator_requested_deletion = TRUE,
+		    termination_requested_at = NOW()
 		WHERE pdp_delete_data_set.client_requested_termination = FALSE
 		  AND pdp_delete_data_set.operator_requested_deletion = FALSE`, id)
 	if err != nil {

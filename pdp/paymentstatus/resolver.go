@@ -463,15 +463,13 @@ func resolveFromChainWithClients(
 		payer = info.Payer.Hex()
 	}
 	view := filecoinpayment.PaymentsRailView{}
+	railFinalized := false
 
 	if info.PdpRailId != nil && info.PdpRailId.Sign() > 0 {
 		rail, railErr := clients.payments.GetRail(contract.EthCallOpts(ctx), info.PdpRailId)
-		if railErr != nil {
-			if !filecoinpayment.IsRailInactiveOrSettledError(railErr) {
-				return Snapshot{}, xerrors.Errorf("GetRail %s: %w", info.PdpRailId, railErr)
-			}
-		} else {
-			view = rail
+		view, railFinalized, err = resolveRailView(rail, railErr)
+		if err != nil {
+			return Snapshot{}, xerrors.Errorf("GetRail %s: %w", info.PdpRailId, err)
 		}
 	}
 
@@ -488,11 +486,24 @@ func resolveFromChainWithClients(
 
 	snap := Classify(currentEpoch, view, payer, deleteOverlay, overlays.prove, nothingOwed)
 	snap.DataSetID = dataSetID
+	snap.RailFinalized = railFinalized
 	if info.PdpRailId != nil && info.PdpRailId.Sign() > 0 {
 		railID := info.PdpRailId.Int64()
 		snap.RailID = &railID
 	}
 	return snap, nil
+}
+
+// resolveRailView turns a GetRail result into the rail to classify. The
+// RailInactiveOrSettled revert gives an empty view with finalized set.
+func resolveRailView(rail filecoinpayment.PaymentsRailView, err error) (view filecoinpayment.PaymentsRailView, finalized bool, _ error) {
+	if err == nil {
+		return rail, false, nil
+	}
+	if filecoinpayment.IsRailInactiveOrSettledError(err) {
+		return filecoinpayment.PaymentsRailView{}, true, nil
+	}
+	return filecoinpayment.PaymentsRailView{}, false, err
 }
 
 type overlayRow struct {

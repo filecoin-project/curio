@@ -237,6 +237,8 @@ During the upload-pipeline rollout, a compatibility-only PDP v0 task publishes c
 7. Once `service_termination_epoch <= current_block` and `deletion_allowed = TRUE`, **PDPv0_DelDataSet** calls `PDPVerifier.deleteDataSet()`. A data set already deleted on chain is not deleted again: Curio finishes its cleanup on chain if needed, then removes the local data.
 8. When the delete transaction lands, **DataSetDeleteWatcher** verifies the dataset is no longer live on-chain and deletes the `pdp_data_sets` row (CASCADE removes pieces and prove tasks).
 
+The dataset page and the Deletions tab of the DataSets page show how far a deletion has got. They read it with the `PDPDataSetDeletion` and `PDPDataSetDeletions` Web RPC calls.
+
 ## Piece Removal
 
 Piece removal is intentionally split into three distinct phases: enqueue the deletion on-chain, fold that deletion into the next proving-period transition, and only then clean up local indexing / piece-reference state.
