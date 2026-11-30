@@ -35,7 +35,7 @@
 
 ## Contract and chain interaction patterns
 - Chain/contract actions follow an enqueue -> send -> wait/watch -> finalize model.
-- Nonce ordering is enforced with DB locks per sender plus DB nonce reconciliation against chain state.
+- Account nonces are assigned only by the sender tasks in `tasks/message`. Callers pass nonce 0 to `Sender` or `SenderETH`. Nonce ordering is enforced with DB locks per sender plus DB nonce reconciliation against chain state.
 - Sender tasks persist unsigned payload, signed payload, and send result explicitly; watchers are responsible for final confirmation materialization.
 - Final business state changes are gated on confirmed receipts/messages, not optimistic send success.
 - Contract-driven flows use intent tables (`*_create`, `*_delete`, etc.) and watcher tasks to materialize on-chain outcomes into canonical tables.
@@ -83,6 +83,7 @@
 - Node-local authoritative queues, locks, or state machines that bypass DB coordination.
 - New DB triggers or polling loops that turn row changes into tasks; add the task in the transaction that makes the change.
 - Direct chain/contract side effects from handlers without sender/watcher persistence.
+- Nonce assignment, signing, or broadcast outside the sender tasks in `tasks/message`.
 - Multi-table state transitions performed outside transactions.
 - Refactors that collapse durable and transient tables into one mutable record.
 - Hidden state progression inferred only from logs/timeouts without explicit DB state.

@@ -6,7 +6,9 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/yugabyte/pgx/v5"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/xerrors"
@@ -31,7 +33,6 @@ type PDPRoleStatus struct {
 	RailsToMove        int64  `json:"railsToMove"`
 	RailsCurrent       int64  `json:"railsCurrent"`
 	RailsNote          string `json:"railsNote,omitempty"`
-	ActionNonce        string `json:"actionNonce"`
 	RegistryAddress    string `json:"registryAddress"`
 	FWSSAddress        string `json:"fwssAddress"`
 	ChainID            string `json:"chainId"`
@@ -77,12 +78,6 @@ func (a *WebRPC) PDPRoleStatus(ctx context.Context) (*PDPRoleStatus, error) {
 		return nil, xerrors.Errorf("count data sets: %w", err)
 	}
 
-	nonce, err := contract.ProviderActionNonce(ctx, eclient, big.NewInt(status.ID))
-	if err != nil {
-		// Contract may not be upgraded yet; treat as zero.
-		nonce = big.NewInt(0)
-	}
-
 	worker := status.Address
 	payee := status.Payee
 	out.Configured = true
@@ -91,7 +86,6 @@ func (a *WebRPC) PDPRoleStatus(ctx context.Context) (*PDPRoleStatus, error) {
 	out.Payee = payee
 	out.SameAddress = strings.EqualFold(worker, payee)
 	out.LiveDataSets = live
-	out.ActionNonce = nonce.String()
 	out.RegistryAddress = registryAddr.Hex()
 	out.FWSSAddress = contract.ContractAddresses().AllowedPublicRecordKeepers.FWSService.Hex()
 	out.ChainID = chainID.String()
@@ -197,13 +191,14 @@ func (a *WebRPC) fwssStateView(ctx context.Context, eclient ethchain.EthClient) 
 
 // PDPWorkerWalletTx is calldata for the payee browser wallet to submit changeServiceProvider.
 type PDPWorkerWalletTx struct {
-	To         string `json:"to"`
-	Data       string `json:"data"`
-	ChainID    string `json:"chainId"`
-	FromMustBe string `json:"fromMustBe"`
-	ProviderID int64  `json:"providerId"`
-	NewWorker  string `json:"newWorker"`
-	Note       string `json:"note"`
+	To             string `json:"to"`
+	Data           string `json:"data"`
+	ChainID        string `json:"chainId"`
+	FromMustBe     string `json:"fromMustBe"`
+	ProviderID     int64  `json:"providerId"`
+	NewWorker      string `json:"newWorker"`
+	Note           string `json:"note"`
+	AlreadyOnChain bool   `json:"alreadyOnChain"`
 }
 
 // PDPKeyAddress returns the Ethereum address for a worker private key.
@@ -227,15 +222,19 @@ func (a *WebRPC) ReplacePDPWorkerKey(ctx context.Context, keyMaterial string) (s
 	if err != nil {
 		return "", err
 	}
-	status, err := a.FSRegistryStatus(ctx)
+	eclient, err := a.Deps.EthClient.Val()
+	if err != nil {
+		return "", fmt.Errorf("eth client: %w", err)
+	}
+	info, err := a.providerRecord(ctx, eclient)
 	if err != nil {
 		return "", err
 	}
-	if status == nil {
+	if info.ProviderId == nil || info.ProviderId.Sign() == 0 || !info.Info.IsActive {
 		return "", fmt.Errorf("provider is not registered")
 	}
-	if !strings.EqualFold(status.Address, address) {
-		return "", fmt.Errorf("on-chain worker is %s, not %s; wait for the owner signature to confirm", status.Address, address)
+	if info.Info.ServiceProvider != common.HexToAddress(address) {
+		return "", fmt.Errorf("on-chain worker is %s, not %s; wait for the owner signature to confirm", info.Info.ServiceProvider.Hex(), address)
 	}
 	stored, err := pdpwallet.ReplacePDPKey(ctx, a.Deps.DB, keyMaterial)
 	if err != nil {
@@ -246,23 +245,31 @@ func (a *WebRPC) ReplacePDPWorkerKey(ctx context.Context, keyMaterial string) (s
 
 // BuildChangeWorkerTx packs registry calldata for an owner (payee) browser wallet.
 // Curio does not hold that key and does not submit this transaction.
+// AlreadyOnChain is set only when the registry worker equals newWorker.
 func (a *WebRPC) BuildChangeWorkerTx(ctx context.Context, newWorker string) (*PDPWorkerWalletTx, error) {
 	if !common.IsHexAddress(newWorker) {
 		return nil, fmt.Errorf("invalid worker address")
 	}
-	status, err := a.FSRegistryStatus(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if status == nil {
-		return nil, fmt.Errorf("provider is not registered")
-	}
-	if strings.EqualFold(newWorker, status.Address) {
-		return nil, fmt.Errorf("new worker is unchanged")
-	}
 	eclient, err := a.Deps.EthClient.Val()
 	if err != nil {
 		return nil, fmt.Errorf("eth client: %w", err)
+	}
+	info, err := a.providerRecord(ctx, eclient)
+	if err != nil {
+		return nil, err
+	}
+	if info.ProviderId == nil || info.ProviderId.Sign() == 0 || !info.Info.IsActive {
+		return nil, fmt.Errorf("provider is not registered")
+	}
+	want := common.HexToAddress(newWorker)
+	if info.Info.ServiceProvider == want {
+		return &PDPWorkerWalletTx{
+			FromMustBe:     info.Info.Payee.Hex(),
+			ProviderID:     info.ProviderId.Int64(),
+			NewWorker:      want.Hex(),
+			AlreadyOnChain: true,
+			Note:           "The registry worker is already this address. Curio can store the key.",
+		}, nil
 	}
 	registryAddr, err := contract.ServiceRegistryAddress()
 	if err != nil {
@@ -272,19 +279,39 @@ func (a *WebRPC) BuildChangeWorkerTx(ctx context.Context, newWorker string) (*PD
 	if err != nil {
 		return nil, err
 	}
-	calldata, err := contract.PackChangeServiceProvider(big.NewInt(status.ID), common.HexToAddress(newWorker))
+	calldata, err := contract.PackChangeServiceProvider(info.ProviderId, want)
 	if err != nil {
 		return nil, err
 	}
 	return &PDPWorkerWalletTx{
-		To:         registryAddr.Hex(),
-		Data:       "0x" + common.Bytes2Hex(calldata),
-		ChainID:    chainID.String(),
-		FromMustBe: status.Payee,
-		ProviderID: status.ID,
-		NewWorker:  common.HexToAddress(newWorker).Hex(),
-		Note:       "Sign with the owner (payee) wallet in MetaMask or Glif. That key is not stored in Curio. After confirmation, Curio stores the new worker key.",
+		To:             registryAddr.Hex(),
+		Data:           "0x" + common.Bytes2Hex(calldata),
+		ChainID:        chainID.String(),
+		FromMustBe:     info.Info.Payee.Hex(),
+		ProviderID:     info.ProviderId.Int64(),
+		NewWorker:      want.Hex(),
+		AlreadyOnChain: false,
+		Note:           "Sign with the owner (payee) wallet in MetaMask or Glif. That key is not stored in Curio. After confirmation, Curio stores the new worker key.",
 	}, nil
+}
+
+// providerRecord reads the registry record indexed by the local PDP key.
+// The caller has a reachable Ethereum client. The local key may be a former worker;
+// Info.ServiceProvider is the current on-chain worker. A zero provider ID means the key is not mapped.
+func (a *WebRPC) providerRecord(ctx context.Context, eclient ethchain.EthClient) (contract.ServiceProviderRegistryServiceProviderInfoView, error) {
+	local, err := a.getPDPAddress(ctx)
+	if err != nil {
+		return contract.ServiceProviderRegistryServiceProviderInfoView{}, err
+	}
+	registryAddr, err := contract.ServiceRegistryAddress()
+	if err != nil {
+		return contract.ServiceProviderRegistryServiceProviderInfoView{}, err
+	}
+	registry, err := contract.NewServiceProviderRegistry(registryAddr, eclient)
+	if err != nil {
+		return contract.ServiceProviderRegistryServiceProviderInfoView{}, err
+	}
+	return registry.GetProviderByAddress(&bind.CallOpts{Context: ctx}, local)
 }
 
 // EstimatePayeeRetargetGas estimates FIL gas for one retargetDataSetPayee per data set
@@ -345,6 +372,7 @@ func (a *WebRPC) EstimatePayeeRetargetGas(ctx context.Context) (*PDPPayeeRetarge
 
 // RetargetAllDatasetPayees submits retargetDataSetPayee for data sets that still pay a previous payee.
 // The caller has a local pdp key that matches the on-chain worker; that key pays the gas.
+// The Ethereum sender task assigns the nonce.
 func (a *WebRPC) RetargetAllDatasetPayees(ctx context.Context) ([]string, error) {
 	status, err := a.FSRegistryStatus(ctx)
 	if err != nil {
@@ -378,18 +406,23 @@ func (a *WebRPC) RetargetAllDatasetPayees(ctx context.Context) ([]string, error)
 	if fwss == (common.Address{}) {
 		return nil, fmt.Errorf("FWSS address not configured")
 	}
+	if a.Deps.EthSender == nil {
+		return nil, fmt.Errorf("ethereum sender is not available")
+	}
 
+	from := common.HexToAddress(localWorker)
 	hashes := make([]string, 0, len(stale))
 	for _, id := range stale {
 		calldata, err := contract.PackRetargetDataSetPayee(big.NewInt(id))
 		if err != nil {
 			return hashes, err
 		}
-		txHash, err := contract.SubmitWorkerTransaction(ctx, a.Deps.DB, eclient, fwss, calldata)
+		tx := types.NewTransaction(0, fwss, big.NewInt(0), 0, nil, calldata)
+		txHash, err := a.Deps.EthSender.Send(ctx, from, tx, "pdp-retarget-payee")
 		if err != nil {
 			return hashes, xerrors.Errorf("retarget data set %d: %w", id, err)
 		}
-		hashes = append(hashes, txHash)
+		hashes = append(hashes, txHash.Hex())
 	}
 	return hashes, nil
 }

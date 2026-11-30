@@ -267,21 +267,21 @@ customElements.define('pdp-wallet', class PDPWalletElement extends LitElement {
         this.submittingWorkerWallet = true;
         try {
             const newWorker = await RPCCall('PDPKeyAddress', [keyMaterial]);
-            let tx;
-            try {
-                tx = await RPCCall('BuildChangeWorkerTx', [newWorker]);
-            } catch (error) {
-                const message = String(error?.message || error);
-                if (message.includes('unchanged')) {
-                    const stored = await this.storeWorkerKey(keyMaterial);
-                    this.newWorkerKey = '';
-                    alert(`On-chain worker is already ${stored}. Database updated.`);
-                    await this.loadKeys();
-                    await this.loadKeyStatus();
-                    await this.loadRoleStatus();
-                    return;
+            const tx = await RPCCall('BuildChangeWorkerTx', [newWorker]);
+            if (!tx) {
+                throw new Error('Worker change did not return a result.');
+            }
+            if (tx.alreadyOnChain) {
+                if ((tx.newWorker || '').toLowerCase() !== newWorker.toLowerCase()) {
+                    throw new Error(`Registry worker does not match ${newWorker}.`);
                 }
-                throw error;
+                const stored = await this.storeWorkerKey(keyMaterial);
+                this.newWorkerKey = '';
+                alert(`On-chain worker is already ${stored}. Database updated.`);
+                await this.loadKeys();
+                await this.loadKeyStatus();
+                await this.loadRoleStatus();
+                return;
             }
             const from = await this.requireBrowserPayeeAccount();
             if (from.toLowerCase() !== (tx.fromMustBe || '').toLowerCase()) {
