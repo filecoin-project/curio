@@ -6,6 +6,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 
+	"github.com/filecoin-project/curio/lib/filecoinpayment"
 	"github.com/filecoin-project/curio/pdp/contract"
 	"github.com/filecoin-project/curio/pdp/contract/FWSS"
 )
@@ -35,6 +36,12 @@ var (
 	ErrPDPVerifierNoPiecesToProve       abi.Error
 	// Optional until Curio's PDPVerifier bindings are regenerated after the worker-auth upgrade.
 	ErrPDPVerifierOnlyStorageProvider abi.Error
+
+	// FilecoinPay rejects a rail rate change while the payer account lockup is
+	// not settled through the current epoch. A later deposit clears it.
+	// initPP/nextPP retries; the payment watcher still terminates after its
+	// grace past the lockup period.
+	ErrPaymentsLockupNotSettledRateChangeNotAllowed abi.Error
 
 	// Unexpected proving invariant errors. Curio should not produce these in
 	// normal PDPv0 initPP/nextPP/prove flow; classify them explicitly so they
@@ -159,6 +166,16 @@ func init() {
 	if !ok {
 		panic("FWSS state view ABI missing ProvingPeriodNotInitialized error")
 	}
+
+	parsedPayments, err := filecoinpayment.PaymentsMetaData.GetAbi()
+	if err != nil {
+		panic("failed to parse FilecoinPay Payments ABI: " + err.Error())
+	}
+
+	ErrPaymentsLockupNotSettledRateChangeNotAllowed, ok = parsedPayments.Errors["LockupNotSettledRateChangeNotAllowed"]
+	if !ok {
+		panic("FilecoinPay Payments ABI missing LockupNotSettledRateChangeNotAllowed error")
+	}
 }
 
 func contractErrorSelector(errDef abi.Error) string {
@@ -166,8 +183,8 @@ func contractErrorSelector(errDef abi.Error) string {
 }
 
 // IsUnrecoverableError returns true if the error contains a known unrecoverable
-// error selector. These errors indicate the dataset should be permanently terminated
-// and proving should stop immediately.
+// error selector: the data set's payment was terminated or is past its end
+// epoch, or the data set is not live on chain.
 func IsUnrecoverableError(err error) bool {
 	if err == nil {
 		return false
@@ -239,6 +256,18 @@ func IsNextProvingPeriodEmptyDatasetError(err error) bool {
 	errStr := strings.ToLower(err.Error())
 	return strings.Contains(errStr, strings.ToLower(provingRevertNoLeavesForProvingPeriod)) ||
 		strings.Contains(errStr, contractErrorSelector(ErrPDPVerifierNoPiecesToProve))
+}
+
+// IsLockupNotSettledRateChangeNotAllowedError reports whether FilecoinPay
+// rejected a rail rate change because the payer account lockup is not settled
+// through the current epoch. err is the initPP/nextPP send failure. A nil
+// error does not match. The caller defers that dataset and retries; a deposit
+// that covers the catch-up lets the same call succeed.
+func IsLockupNotSettledRateChangeNotAllowedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), contractErrorSelector(ErrPaymentsLockupNotSettledRateChangeNotAllowed))
 }
 
 // IsPendingPieceDeletionsError returns true when nextProvingPeriod (or initPP)
