@@ -37,6 +37,7 @@
 - Keep chain/contract interactions mediated through backend services/tasks and DB-tracked transaction lifecycle.
 - Do not treat contract effects as final until watcher-confirmed and persisted.
 - Preserve ETH transaction ordering and lock semantics used by sender/watch paths.
+- Account nonces are assigned only by the sender tasks in `tasks/message`. Callers enqueue with nonce 0 through `Sender` or `SenderETH`. Do not read a pending nonce, choose a nonce, sign, or broadcast anywhere else.
 - When suggesting contract-facing changes, include backend, watcher, and DB coordination impact.
 
 ## Explanation preferences

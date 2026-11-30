@@ -602,6 +602,16 @@ func handleNextProvingPeriodSendError(ctx context.Context, tx *harmonydb.Tx, pro
 		// The selected challenge epoch is no longer valid. Retry the task so it
 		// recomputes the proving schedule from chain/listener state.
 		return provingAlertNone, sendErr
+	case IsOperatorAttentionProvingError(sendErr):
+		// The local worker key is not the authorized on-chain worker. Defer this
+		// dataset so it does not occupy a proving slot, and alert so the operator
+		// can sign a worker change or import the current worker key.
+		if err := deferDatasetProvingRecheck(tx, dataSetId, currentHeight); err != nil {
+			return provingAlertNone, err
+		}
+		log.Warnw("Deferring proving period scheduling until the on-chain worker matches the local key",
+			"dataSetId", dataSetId, "subsystem", alertSubsystem, "height", currentHeight, "retryEpoch", currentHeight+provingRecheckDelayEpochs, "error", sendErr)
+		return provingAlertSendError, nil
 	case IsUnexpectedProvingInvariantError(sendErr), IsContractRevert(sendErr):
 		// The proving-period call reverted for a reason Curio cannot repair by
 		// running it again now. Defer this dataset for a day, alert, and

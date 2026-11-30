@@ -21,7 +21,7 @@
 - Why it matters: Correct nonce ordering and confirmation tracking gate all chain-side effects.
 - Recent changes: ETH send/watch path matured; wait-table indexing and timestamping improved for operational visibility.
 - Stability level: stable
-- Constraints future AI should know: Preserve sender lock tables, sender+nonce uniqueness semantics, and enqueue/send/watch/finalize workflow.
+- Constraints future AI should know: Nonce assignment stays inside the sender tasks. Preserve sender lock tables, sender+nonce uniqueness semantics, and the enqueue/send/watch/finalize workflow. Do not add another nonce path.
 - Open uncertainties: Confirmation policy thresholds/confidence windows may be adjusted by operators.
 
 ## Market MK1.2 and MK2.0 (`market/*`, `tasks/storage-market`, MK20 tables)

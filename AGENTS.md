@@ -21,6 +21,7 @@ This repository uses modular AI context files under [`scripts/ai-context/`](scri
 - `07-recent-decisions.md`
 - `08-open-questions.md`
 - Runtime rules:
+- Account nonces are assigned only by the sender tasks in `tasks/message` (`Sender` for Filecoin, `SenderETH` for ETH). Callers enqueue with nonce 0. Do not read a pending nonce, choose a nonce, sign, or broadcast a transaction anywhere else, including handlers, contract helpers, and web RPC.
 - Do not summarize context files unless asked.
 - If task-specific input conflicts with older context, call out the conflict and follow task-specific input.
 - Treat prompt files under `scripts/ai-context/prompt/` as maintenance-only, not runtime context.

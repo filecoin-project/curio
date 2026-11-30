@@ -86,7 +86,7 @@
 - pipeline steps tied to specific cache/data paths cannot progress without path reachability.
 - Cordon/uncordon controls scheduling admission, not task cancellation; in-flight tasks may finish while new claims stop.
 - PoSt deadlines are strict and safety-critical; scheduling/resource changes that reduce PoSt throughput can cause faults/penalties.
-- Nonce correctness is mandatory for both Filecoin and ETH senders; sender lock tables are part of correctness, not optimization.
+- Account nonce assignment belongs only to the Filecoin and ETH sender tasks. Other code enqueues with nonce 0 and does not read a pending nonce, sign, or broadcast on its own. Sender lock tables are part of correctness, not optimization.
 - Security boundary assumes trusted access to Curio/Lotus/Yugabyte admin surfaces and machine-level access.
 
 ## Failure-sensitive paths
