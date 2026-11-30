@@ -39,8 +39,7 @@ const (
 	DELETION_CHAIN_TIMEOUT = 12 * time.Second
 )
 
-// DELETION_IN_PROGRESS_SQL matches pdp_delete_data_set rows, aliased dd, whose
-// deletion is under way. paymentstatus uses the same condition.
+// Needs pdp_delete_data_set aliased dd. paymentstatus uses the same condition.
 const DELETION_IN_PROGRESS_SQL = `dd.terminated = FALSE AND (
 		dd.client_requested_termination
 		OR dd.operator_requested_deletion
@@ -63,8 +62,8 @@ const DELETION_ROW_SELECT_SQL = `
 	       dd.last_task_id
 	FROM pdp_delete_data_set dd`
 
-// PDPDataSetDeletionTx reports the hash that landed when the wait record has
-// one, otherwise the first one sent. SentAt is the first broadcast.
+// PDPDataSetDeletionTx: Hash is the one that landed, or the first one sent
+// while none has. SentAt is the first broadcast.
 type PDPDataSetDeletionTx struct {
 	Hash   string     `json:"hash"`
 	SentAt *time.Time `json:"sentAt,omitempty"`
@@ -72,7 +71,6 @@ type PDPDataSetDeletionTx struct {
 }
 
 type PDPDataSetDeletionEndService struct {
-	// AlreadyEnded: the service was ended on chain without a Curio transaction.
 	AlreadyEnded bool                  `json:"alreadyEnded"`
 	Tx           *PDPDataSetDeletionTx `json:"tx,omitempty"`
 }
@@ -103,7 +101,6 @@ type PDPDataSetDeletionFailure struct {
 	TaskID int64     `json:"taskId"`
 }
 
-// PDPDataSetDeletion has only State set when no deletion is in progress.
 type PDPDataSetDeletion struct {
 	State         string                           `json:"state"`
 	RequestedBy   string                           `json:"requestedBy,omitempty"`
@@ -115,8 +112,7 @@ type PDPDataSetDeletion struct {
 	DeleteOnChain *PDPDataSetDeletionDeleteOnChain `json:"deleteOnChain,omitempty"`
 	Cleanup       *PDPDataSetDeletionCleanup       `json:"cleanup,omitempty"`
 	Failure       *PDPDataSetDeletionFailure       `json:"failure,omitempty"`
-	// Stalled: the transaction of the current step was removed by a chain
-	// reorg. The pipeline does not send it again.
+	// The current step's transaction was reorged out; the pipeline does not resend it.
 	Stalled bool `json:"stalled,omitempty"`
 }
 
@@ -140,7 +136,7 @@ type deletionRow struct {
 	ID                      int64          `db:"id"`
 	ClientRequested         bool           `db:"client_requested_termination"`
 	OperatorRequested       bool           `db:"operator_requested_deletion"`
-	RequestedAt             sql.NullTime   `db:"termination_requested_at"`
+	RequestedAt             *time.Time     `db:"termination_requested_at"`
 	AfterTerminateService   bool           `db:"after_terminate_service"`
 	TerminateTxHash         sql.NullString `db:"terminate_tx_hash"`
 	ServiceTerminationEpoch sql.NullInt64  `db:"service_termination_epoch"`
@@ -151,7 +147,6 @@ type deletionRow struct {
 	LastTaskID              sql.NullInt64  `db:"last_task_id"`
 }
 
-// deletionAttempt is the newest harmony_task_history row of a task.
 type deletionAttempt struct {
 	TaskID  int64     `db:"task_id"`
 	Name    string    `db:"name"`
@@ -160,8 +155,6 @@ type deletionAttempt struct {
 	WorkEnd time.Time `db:"work_end"`
 }
 
-// deletionTxHash returns a pipeline hash column in the lowercase form the send
-// and wait records are looked up by, "" when the column is empty.
 func deletionTxHash(hash sql.NullString) string {
 	if !hash.Valid {
 		return ""
@@ -169,9 +162,8 @@ func deletionTxHash(hash sql.NullString) string {
 	return strings.ToLower(strings.TrimSpace(hash.String))
 }
 
-// deletionStep derives the step a pipeline row is at. head is the chain head
-// epoch, 0 when it could not be read: a row whose service period cannot be
-// compared with the head is then reported as still in it.
+// deletionStep: head is 0 when the chain head could not be read. A service
+// period that cannot be compared with it then counts as still running.
 func deletionStep(row deletionRow, head int64) string {
 	switch {
 	case row.AfterDeleteDataSet && deletionTxHash(row.DeleteTxHash) == "":
@@ -191,8 +183,6 @@ func deletionStep(row deletionRow, head int64) string {
 	}
 }
 
-// deletionStepTask names the harmony task that carries out a step, "" for the
-// steps that only wait.
 func deletionStepTask(step string) string {
 	switch step {
 	case DELETION_STEP_END_SERVICE:
@@ -205,8 +195,6 @@ func deletionStepTask(step string) string {
 	return ""
 }
 
-// deletionStepTxHash returns the hash of the transaction the step is waiting
-// on, "" when the step has sent nothing.
 func deletionStepTxHash(row deletionRow, step string) string {
 	switch step {
 	case DELETION_STEP_END_SERVICE:
@@ -219,28 +207,6 @@ func deletionStepTxHash(row deletionRow, step string) string {
 	return ""
 }
 
-// deletionStepTx returns the transaction of the step a deletion is at, nil when
-// that step has sent nothing.
-func deletionStepTx(d *PDPDataSetDeletion) *PDPDataSetDeletionTx {
-	switch d.Step {
-	case DELETION_STEP_END_SERVICE:
-		if d.EndService != nil {
-			return d.EndService.Tx
-		}
-	case DELETION_STEP_DELETE_ON_CHAIN:
-		if d.DeleteOnChain != nil {
-			return d.DeleteOnChain.Tx
-		}
-	case DELETION_STEP_CLEANUP_ON_CHAIN:
-		if d.Cleanup != nil {
-			return d.Cleanup.Tx
-		}
-	}
-	return nil
-}
-
-// deletionRequestedBy says who asked for the deletion, "" for a row in the
-// delete stage that nobody asked for.
 func deletionRequestedBy(row deletionRow) string {
 	switch {
 	case row.ClientRequested:
@@ -251,9 +217,8 @@ func deletionRequestedBy(row deletionRow) string {
 	return ""
 }
 
-// deletionTxStatus maps a wait record to a transaction state, "" when there is
-// no record. The watchers treat a failed record and a confirmed one without
-// success alike, and so does this.
+// deletionTxStatus counts a confirmed record without success as failed, as the
+// watchers do.
 func deletionTxStatus(waitStatus sql.NullString, success sql.NullBool) string {
 	if !waitStatus.Valid {
 		return ""
@@ -274,10 +239,8 @@ func deletionTxStatus(waitStatus sql.NullString, success sql.NullBool) string {
 	return ""
 }
 
-// deletionFailure reports the latest attempt of the step's task when it failed
-// and the step has sent nothing since. attempt is the newest history row of the
-// row's last scheduled task, nil when there is none; it may belong to an
-// earlier step, which is not a failure of this one.
+// deletionFailure: attempt is the newest one of the row's last scheduled task
+// and may belong to an earlier step.
 func deletionFailure(step string, attempt *deletionAttempt, txInFlight bool) *PDPDataSetDeletionFailure {
 	if attempt == nil || attempt.Result || txInFlight {
 		return nil
@@ -292,8 +255,6 @@ func deletionFailure(step string, attempt *deletionAttempt, txInFlight bool) *PD
 	return &PDPDataSetDeletionFailure{At: attempt.WorkEnd, Error: reason, TaskID: attempt.TaskID}
 }
 
-// deletionLastPayment says whether the rail's final settlement is done or how
-// much service time is still unsettled, nil when the snapshot shows neither.
 func deletionLastPayment(snap paymentstatus.Snapshot) *PDPDataSetDeletionLastPayment {
 	if snap.RailFinalized {
 		return &PDPDataSetDeletionLastPayment{Settled: true}
@@ -309,7 +270,6 @@ func deletionLastPayment(snap paymentstatus.Snapshot) *PDPDataSetDeletionLastPay
 	return &PDPDataSetDeletionLastPayment{UnsettledSeconds: &unsettled}
 }
 
-// PDPDataSetDeletion reports how far the deletion of a dataset has got.
 func (a *WebRPC) PDPDataSetDeletion(ctx context.Context, id int64) (*PDPDataSetDeletion, error) {
 	if id <= 0 {
 		return nil, xerrors.Errorf("invalid dataset id")
@@ -317,9 +277,6 @@ func (a *WebRPC) PDPDataSetDeletion(ctx context.Context, id int64) (*PDPDataSetD
 	return a.deletionProgress(ctx, id, a.chainHeadEpoch(ctx))
 }
 
-// deletionProgress builds the deletion progress of one dataset. head is the
-// chain head epoch, 0 when unknown. Chain reads that fail leave their part of
-// the answer out.
 func (a *WebRPC) deletionProgress(ctx context.Context, id, head int64) (*PDPDataSetDeletion, error) {
 	var rows []deletionRow
 	err := a.Deps.DB.Select(ctx, &rows, DELETION_ROW_SELECT_SQL+`
@@ -336,14 +293,11 @@ func (a *WebRPC) deletionProgress(ctx context.Context, id, head int64) (*PDPData
 	out := &PDPDataSetDeletion{
 		State:       DELETION_STATE_IN_PROGRESS,
 		RequestedBy: deletionRequestedBy(row),
+		RequestedAt: row.RequestedAt,
 		Step:        step,
 	}
-	if row.RequestedAt.Valid {
-		requestedAt := row.RequestedAt.Time
-		out.RequestedAt = &requestedAt
-	}
 
-	var terminateTx *PDPDataSetDeletionTx
+	var terminateTx, stepTx *PDPDataSetDeletionTx
 	if hash := deletionTxHash(row.TerminateTxHash); hash != "" {
 		terminateTx, err = a.loadDeletionTx(ctx, hash)
 		if err != nil {
@@ -370,51 +324,51 @@ func (a *WebRPC) deletionProgress(ctx context.Context, id, head int64) (*PDPData
 	}
 
 	switch step {
+	case DELETION_STEP_END_SERVICE:
+		stepTx = terminateTx
 	case DELETION_STEP_LAST_PAYMENT:
 		out.LastPayment = a.loadDeletionLastPayment(ctx, id, head)
 	case DELETION_STEP_DELETE_ON_CHAIN:
 		if hash := deletionTxHash(row.DeleteTxHash); hash != "" {
-			tx, err := a.loadDeletionTx(ctx, hash)
+			stepTx, err = a.loadDeletionTx(ctx, hash)
 			if err != nil {
 				return nil, err
 			}
-			out.DeleteOnChain = &PDPDataSetDeletionDeleteOnChain{Tx: tx}
+			out.DeleteOnChain = &PDPDataSetDeletionDeleteOnChain{Tx: stepTx}
 		}
 	case DELETION_STEP_CLEANUP_ON_CHAIN:
 		cleanup := &PDPDataSetDeletionCleanup{SlotsLeft: a.loadCleanupSlotsLeft(ctx, id)}
 		if hash := deletionTxHash(row.CleanupTxHash); hash != "" {
-			cleanup.Tx, err = a.loadDeletionTx(ctx, hash)
+			stepTx, err = a.loadDeletionTx(ctx, hash)
 			if err != nil {
 				return nil, err
 			}
+			cleanup.Tx = stepTx
 		}
 		if cleanup.SlotsLeft != nil || cleanup.Tx != nil {
 			out.Cleanup = cleanup
 		}
 	}
-	if tx := deletionStepTx(out); tx != nil {
-		out.Stalled = tx.Status == DELETION_TX_REORGED
-	}
+	out.Stalled = stepTx != nil && stepTx.Status == DELETION_TX_REORGED
 
 	if row.LastTaskID.Valid && deletionStepTask(step) != "" {
 		attempts, err := a.loadDeletionAttempts(ctx, []int64{row.LastTaskID.Int64})
 		if err != nil {
 			return nil, err
 		}
-		out.Failure = deletionFailure(step, attempts[row.LastTaskID.Int64], deletionStepTxHash(row, step) != "")
+		out.Failure = deletionFailure(step, attempts[row.LastTaskID.Int64], stepTx != nil)
 	}
 	return out, nil
 }
 
-// loadDeletionTx reads the send and wait records of a pipeline transaction.
-// hash is a non-empty result of deletionTxHash.
 func (a *WebRPC) loadDeletionTx(ctx context.Context, hash string) (*PDPDataSetDeletionTx, error) {
 	var rows []struct {
-		SentAt        sql.NullTime   `db:"send_time"`
+		SentAt        *time.Time     `db:"send_time"`
 		Status        sql.NullString `db:"tx_status"`
 		Success       sql.NullBool   `db:"tx_success"`
 		ConfirmedHash sql.NullString `db:"confirmed_tx_hash"`
 	}
+	// h always has its one row, so the query returns exactly one.
 	err := a.Deps.DB.Select(ctx, &rows, `
 		SELECT mse.send_time, mwe.tx_status, mwe.tx_success, mwe.confirmed_tx_hash
 		FROM (SELECT $1::text AS hash) h
@@ -428,25 +382,16 @@ func (a *WebRPC) loadDeletionTx(ctx context.Context, hash string) (*PDPDataSetDe
 	if err != nil {
 		return nil, xerrors.Errorf("load deletion transaction %s: %w", hash, err)
 	}
-
-	tx := &PDPDataSetDeletionTx{Hash: hash}
-	if len(rows) == 0 {
-		return tx, nil
-	}
 	rec := rows[0]
+
+	tx := &PDPDataSetDeletionTx{Hash: hash, SentAt: rec.SentAt}
 	if landed := deletionTxHash(rec.ConfirmedHash); landed != "" {
 		tx.Hash = landed
-	}
-	if rec.SentAt.Valid {
-		sentAt := rec.SentAt.Time
-		tx.SentAt = &sentAt
 	}
 	tx.Status = deletionTxStatus(rec.Status, rec.Success)
 	return tx, nil
 }
 
-// loadDeletionAttempts returns the newest history row of each task, keyed by
-// task id. Tasks that have not finished an attempt are absent.
 func (a *WebRPC) loadDeletionAttempts(ctx context.Context, taskIDs []int64) (map[int64]*deletionAttempt, error) {
 	out := make(map[int64]*deletionAttempt, len(taskIDs))
 	if len(taskIDs) == 0 {
@@ -467,8 +412,6 @@ func (a *WebRPC) loadDeletionAttempts(ctx context.Context, taskIDs []int64) (map
 	return out, nil
 }
 
-// loadDeletionLastPayment resolves the payment snapshot of a dataset waiting
-// for its last settlement. nil when the chain cannot be read.
 func (a *WebRPC) loadDeletionLastPayment(ctx context.Context, id, head int64) *PDPDataSetDeletionLastPayment {
 	eclient, err := a.Deps.EthClient.Val()
 	if err != nil {
@@ -484,9 +427,8 @@ func (a *WebRPC) loadDeletionLastPayment(ctx context.Context, id, head int64) *P
 	return deletionLastPayment(snap)
 }
 
-// loadCleanupSlotsLeft reads how many piece slots PDPVerifier still holds for
-// a dataset whose cleanup on chain is under way. nil when the chain cannot be
-// read or nothing is left.
+// loadCleanupSlotsLeft: PDPVerifier clears slots from nextPieceId downward, so
+// that id is what is left.
 func (a *WebRPC) loadCleanupSlotsLeft(ctx context.Context, id int64) *int64 {
 	eclient, err := a.Deps.EthClient.Val()
 	if err != nil {
@@ -510,8 +452,6 @@ func (a *WebRPC) loadCleanupSlotsLeft(ctx context.Context, id int64) *int64 {
 	return &left
 }
 
-// PDPDataSetDeletions lists the datasets whose deletion is in progress. It
-// reads no contract.
 func (a *WebRPC) PDPDataSetDeletions(ctx context.Context) (PDPDataSetDeletionsResult, error) {
 	items, err := a.deletionSummaries(ctx, a.chainHeadEpoch(ctx))
 	if err != nil {
@@ -520,8 +460,6 @@ func (a *WebRPC) PDPDataSetDeletions(ctx context.Context) (PDPDataSetDeletionsRe
 	return PDPDataSetDeletionsResult{Items: items}, nil
 }
 
-// deletionSummaries returns one summary per dataset whose deletion is in
-// progress, ordered by id. head is the chain head epoch, 0 when unknown.
 func (a *WebRPC) deletionSummaries(ctx context.Context, head int64) ([]PDPDataSetDeletionSummary, error) {
 	items := []PDPDataSetDeletionSummary{}
 
@@ -578,17 +516,12 @@ func (a *WebRPC) deletionSummaries(ctx context.Context, head int64) ([]PDPDataSe
 		item := PDPDataSetDeletionSummary{
 			ID:          row.ID,
 			RequestedBy: deletionRequestedBy(row),
+			RequestedAt: row.RequestedAt,
 			Step:        step,
+			Failing:     deletionFailure(step, attempts[row.LastTaskID.Int64], txHashes[i] != "") != nil,
 			Stalled:     reorged[txHashes[i]],
 			ObjectCount: statsByID[row.ID].ObjectCount,
 			SizeBytes:   statsByID[row.ID].SizeBytes,
-		}
-		if row.RequestedAt.Valid {
-			requestedAt := row.RequestedAt.Time
-			item.RequestedAt = &requestedAt
-		}
-		if row.LastTaskID.Valid {
-			item.Failing = deletionFailure(step, attempts[row.LastTaskID.Int64], txHashes[i] != "") != nil
 		}
 		if step == DELETION_STEP_SERVICE_PERIOD && head > 0 {
 			item.ServicePeriodEndsAt = epochToCalendarTime(headTime, head, row.ServiceTerminationEpoch.Int64, blockDelay)
@@ -598,8 +531,6 @@ func (a *WebRPC) deletionSummaries(ctx context.Context, head int64) ([]PDPDataSe
 	return items, nil
 }
 
-// loadReorgedTxs returns which of the transactions have a wait record marked
-// as removed by a chain reorg. hashes are results of deletionTxHash.
 func (a *WebRPC) loadReorgedTxs(ctx context.Context, hashes []string) (map[string]bool, error) {
 	out := make(map[string]bool, len(hashes))
 	if len(hashes) == 0 {
@@ -619,7 +550,6 @@ func (a *WebRPC) loadReorgedTxs(ctx context.Context, hashes []string) (map[strin
 	return out, nil
 }
 
-// markDeleting flags the summaries whose deletion is in progress.
 func (a *WebRPC) markDeleting(ctx context.Context, items []PDPDataSetSummary) error {
 	if len(items) == 0 {
 		return nil

@@ -3,20 +3,8 @@ import RPCCall from '/lib/jsonrpc.mjs'
 import { formatDate } from '/lib/dateutil.mjs'
 import { loadingSpinner, loadingBlock, loadingCssText } from '/lib/loading.mjs'
 import '/ux/yesno.mjs'
-import { deletionCssText, renderDeletionBlock } from '/lib/pdp-deletion.mjs'
-
-function formatBytes(bytes) {
-  const n = Number(bytes || 0)
-  if (n === 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  let v = n
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`
-}
+import { renderDeletionBlock } from '/lib/pdp-deletion.mjs'
+import { formatBytes, shortDate, shortHash } from '/lib/pdp-format.mjs'
 
 function formatLifespan(seconds) {
   if (seconds == null) return '—'
@@ -27,11 +15,6 @@ function formatLifespan(seconds) {
   const m = Math.floor((s % 3600) / 60)
   if (h > 0) return `${h}h ${m}m`
   return `${m}m`
-}
-
-function shortHash(h) {
-  if (!h || h.length < 14) return h || '—'
-  return `${h.slice(0, 8)}…${h.slice(-6)}`
 }
 
 function maybeLoading(loading, value) {
@@ -133,10 +116,6 @@ function daysLabel(days) {
 
 function deletionInProgress(atRisk) {
   return atRisk?.status === 'terminating' || atRisk?.status === 'pending_delete'
-}
-
-function shortDate(value) {
-  return new Date(value).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
 }
 
 function deleteConsequence(atRisk, payments) {
@@ -302,7 +281,6 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
 
       <style>
         ${loadingCssText}
-        ${deletionCssText}
         .detail-grid {
           display: grid;
           grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
@@ -426,13 +404,42 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         .confirm-dialog h3 { font-size: 16px; font-weight: 600; margin: 0 0 12px; }
         .confirm-dialog p { margin: 0 0 8px; }
         .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+        .deletion-block h2 { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 16px; flex-wrap: wrap; }
+        .deletion-request { font-size: 13px; font-weight: 400; }
+        .deletion-step {
+          display: grid;
+          grid-template-columns: 20px minmax(180px, 250px) minmax(0, 1fr);
+          gap: 4px 12px;
+          padding: 8px 0;
+          border-top: 1px solid var(--color-border-muted);
+          line-height: 1.45;
+        }
+        .deletion-step:first-child { border-top: 0; padding-top: 0; }
+        .deletion-step:last-child { padding-bottom: 0; }
+        .deletion-icon { text-align: center; font-weight: 600; }
+        .deletion-info { color: var(--color-info-fg); }
+        .deletion-warn { color: var(--color-warning-fg); }
+        .deletion-name { font-weight: 500; }
+        .deletion-bar {
+          height: 6px;
+          max-width: 320px;
+          margin-top: 6px;
+          border-radius: 3px;
+          background: var(--color-bg-elevated);
+          overflow: hidden;
+        }
+        .deletion-bar > span { display: block; height: 100%; background: var(--color-info-fg); }
+        .deletion-error { margin-top: 4px; font-family: ui-monospace, monospace; font-size: 12px; word-break: break-word; }
+        @media (max-width: 720px) {
+          .deletion-step { grid-template-columns: 20px minmax(0, 1fr); }
+          .deletion-detail { grid-column: 2; }
+        }
       </style>
     `
   }
 
   render() {
     if (this.loadError) {
-      // The deletion progress loads on its own and needs nothing from the dataset.
       if (this.deletion?.state !== 'in_progress') {
         return html`<p style="color: var(--color-danger-fg, #f85149)">${this.loadError}</p>`
       }
@@ -485,7 +492,7 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
       ${!deleting ? '' : this.deletion?.state === 'in_progress'
         ? renderDeletionBlock(this.deletion, d)
         : html`
-          <div class="info-block deletion-block">
+          <div class="info-block deletion-block mb-3">
             <h2>Deletion</h2>
             ${this.deletionFailed
               ? html`<p class="section-note err">Couldn't load the deletion progress.</p>`

@@ -3,20 +3,8 @@ import RPCCall from '/lib/jsonrpc.mjs'
 import { pollRPC } from '/lib/poll.mjs'
 import { timeSince } from '/lib/dateutil.mjs'
 import { walletAsideBadge, provingIssueReasons } from '/lib/pdp-proving-status.mjs'
+import { formatBytes } from '/lib/pdp-format.mjs'
 import { loadingSpinner, loadingBlock, loadingStyles, loadingCssText } from '/lib/loading.mjs'
-
-function formatBytes(bytes) {
-  const n = Number(bytes || 0)
-  if (n === 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  let v = n
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`
-}
 
 function shortAddr(addr) {
   if (!addr || addr.length < 12) return addr || '—'

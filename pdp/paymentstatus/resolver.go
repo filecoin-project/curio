@@ -467,9 +467,13 @@ func resolveFromChainWithClients(
 
 	if info.PdpRailId != nil && info.PdpRailId.Sign() > 0 {
 		rail, railErr := clients.payments.GetRail(contract.EthCallOpts(ctx), info.PdpRailId)
-		view, railFinalized, err = resolveRailView(rail, railErr)
-		if err != nil {
-			return Snapshot{}, xerrors.Errorf("GetRail %s: %w", info.PdpRailId, err)
+		if railErr != nil {
+			if !filecoinpayment.IsRailInactiveOrSettledError(railErr) {
+				return Snapshot{}, xerrors.Errorf("GetRail %s: %w", info.PdpRailId, railErr)
+			}
+			railFinalized = true
+		} else {
+			view = rail
 		}
 	}
 
@@ -492,18 +496,6 @@ func resolveFromChainWithClients(
 		snap.RailID = &railID
 	}
 	return snap, nil
-}
-
-// resolveRailView turns a GetRail result into the rail to classify. The
-// RailInactiveOrSettled revert gives an empty view with finalized set.
-func resolveRailView(rail filecoinpayment.PaymentsRailView, err error) (view filecoinpayment.PaymentsRailView, finalized bool, _ error) {
-	if err == nil {
-		return rail, false, nil
-	}
-	if filecoinpayment.IsRailInactiveOrSettledError(err) {
-		return filecoinpayment.PaymentsRailView{}, true, nil
-	}
-	return filecoinpayment.PaymentsRailView{}, false, err
 }
 
 type overlayRow struct {

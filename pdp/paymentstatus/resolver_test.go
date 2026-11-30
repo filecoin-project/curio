@@ -155,25 +155,6 @@ func TestIntegration_AwaitingDecision(t *testing.T) {
 	}, got)
 }
 
-func TestResolveRailView(t *testing.T) {
-	rail := filecoinpayment.PaymentsRailView{SettledUpTo: big.NewInt(100), EndEpoch: big.NewInt(200)}
-
-	view, finalized, err := resolveRailView(rail, nil)
-	require.NoError(t, err)
-	require.False(t, finalized)
-	require.Equal(t, rail, view)
-
-	view, finalized, err = resolveRailView(rail, errors.New("execution reverted: 0x"+filecoinpayment.ErrSelectorRailInactiveOrSettled))
-	require.NoError(t, err)
-	require.True(t, finalized, "FilecoinPay reverts the lookup once the final settlement zeroed the rail")
-	require.Equal(t, filecoinpayment.PaymentsRailView{}, view)
-
-	_, finalized, err = resolveRailView(rail, errors.New("connection refused"))
-	require.ErrorContains(t, err, "connection refused")
-	require.False(t, finalized)
-}
-
-// contractCallClient answers each contract call by its packed call data.
 type contractCallClient struct {
 	ethchain.EthClient
 	t       *testing.T
@@ -192,7 +173,6 @@ func (c *contractCallClient) CallContract(_ context.Context, msg ethereum.CallMs
 	return answer.out, answer.err
 }
 
-// answer makes method(arg) return value, or revert with err when err is set.
 func (c *contractCallClient) answer(metadata *bind.MetaData, method string, arg *big.Int, value any, err error) {
 	c.t.Helper()
 	parsed, perr := metadata.GetAbi()
@@ -213,6 +193,7 @@ func TestResolveFromChainWithClients_RailFinalized(t *testing.T) {
 		name          string
 		getRailErr    error
 		wantFinalized bool
+		wantErr       string
 	}{
 		{name: "rail still readable"},
 		{
@@ -220,6 +201,7 @@ func TestResolveFromChainWithClients_RailFinalized(t *testing.T) {
 			getRailErr:    errors.New("execution reverted: 0x" + filecoinpayment.ErrSelectorRailInactiveOrSettled),
 			wantFinalized: true,
 		},
+		{name: "rail lookup failed", getRailErr: errors.New("connection refused"), wantErr: "connection refused"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,8 +232,19 @@ func TestResolveFromChainWithClients_RailFinalized(t *testing.T) {
 			require.NoError(t, err)
 
 			snap, err := resolveFromChainWithClients(context.Background(), &chainClients{fwssView: fwssView, payments: payments}, dataSetID, 1100, overlayBundle{})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
 			require.NoError(t, err)
 			require.Equal(t, tc.wantFinalized, snap.RailFinalized)
+			if tc.wantFinalized {
+				require.Nil(t, snap.SettledUpTo)
+				require.Nil(t, snap.RailEndEpoch)
+			} else {
+				require.Equal(t, int64(900), *snap.SettledUpTo)
+				require.Equal(t, int64(1000), *snap.RailEndEpoch)
+			}
 		})
 	}
 }

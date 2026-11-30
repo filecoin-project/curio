@@ -1,18 +1,19 @@
 import { html } from 'https://cdn.jsdelivr.net/gh/lit/dist@3/all/lit-all.min.js'
 import { relativePhrase } from '/lib/dateutil.mjs'
+import { formatBytes, shortDate, shortHash } from '/lib/pdp-format.mjs'
 
-// The first five steps are stages of the deletion pipeline. The last one is
-// its final action, which deletes the dataset record.
+// The first five are pipeline stages; the last is the pipeline's final action.
 const STEPS = [
   { key: 'end_service', name: 'End the service', column: 'End service' },
-  { key: 'service_period', name: 'Service period', column: 'Service period' },
-  { key: 'last_payment', name: 'Last payment', column: 'Last payment' },
-  { key: 'delete_on_chain', name: 'Delete on chain', column: 'Delete on chain' },
-  { key: 'cleanup_on_chain', name: 'Clean up on chain', column: 'Clean up on chain' },
+  { key: 'service_period', name: 'Service period' },
+  { key: 'last_payment', name: 'Last payment' },
+  { key: 'delete_on_chain', name: 'Delete on chain' },
+  { key: 'cleanup_on_chain', name: 'Clean up on chain' },
   { key: 'local_data', name: 'Delete data on this node', column: 'On this node' },
 ]
 
 const STEP_ICON = { done: '✓', current: '●', failing: '!', stalled: '!', todo: '○' }
+const ICON_CLASS = { done: 'ok', current: 'deletion-info', failing: 'deletion-warn', stalled: 'deletion-warn', todo: 'muted' }
 
 const TX_STATUS_TEXT = {
   pending: 'not confirmed yet',
@@ -24,90 +25,12 @@ const TX_STATUS_TEXT = {
 const HOUR_MS = 3600000
 const DAY_MS = 24 * HOUR_MS
 
-export const deletionCssText = `
-  .deletion-block { margin-bottom: 16px; }
-  .deletion-block h2 { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 16px; flex-wrap: wrap; }
-  .deletion-request { font-size: 13px; font-weight: 400; color: var(--color-text-secondary); }
-  .deletion-steps { list-style: none; margin: 0; padding: 0; }
-  .deletion-step {
-    display: grid;
-    grid-template-columns: 20px minmax(180px, 250px) minmax(0, 1fr);
-    gap: 4px 12px;
-    padding: 8px 0;
-    border-top: 1px solid var(--color-border-muted);
-    font-size: 14px;
-    line-height: 1.45;
-  }
-  .deletion-step:first-child { border-top: 0; padding-top: 0; }
-  .deletion-step:last-child { padding-bottom: 0; }
-  .deletion-icon { text-align: center; font-weight: 600; }
-  .deletion-step.done .deletion-icon { color: var(--color-success-fg); }
-  .deletion-step.current .deletion-icon { color: var(--color-info-fg); }
-  .deletion-step.failing .deletion-icon,
-  .deletion-step.stalled .deletion-icon { color: var(--color-warning-fg); }
-  .deletion-step.todo .deletion-icon,
-  .deletion-step.todo .deletion-name { color: var(--color-text-secondary); }
-  .deletion-name { font-weight: 500; }
-  .deletion-name .badge-status { margin-left: 8px; }
-  .deletion-detail { min-width: 0; color: var(--color-text-secondary); }
-  .deletion-step.current .deletion-detail,
-  .deletion-step.failing .deletion-detail,
-  .deletion-step.stalled .deletion-detail { color: var(--color-text-primary); }
-  .deletion-bar {
-    height: 6px;
-    max-width: 320px;
-    margin-top: 6px;
-    border-radius: 3px;
-    background: var(--color-bg-elevated);
-    overflow: hidden;
-  }
-  .deletion-bar > span { display: block; height: 100%; background: var(--color-info-fg); }
-  .deletion-error {
-    margin-top: 4px;
-    font-family: ui-monospace, monospace;
-    font-size: 12px;
-    color: var(--color-text-secondary);
-    word-break: break-word;
-  }
-  .deletions-scroll { overflow-x: auto; }
-  .deletions-table td, .deletions-table th { white-space: nowrap; vertical-align: middle; }
-  .deletions-done { color: var(--color-success-fg); }
-  .deletions-later { color: var(--color-text-secondary); }
-  @media (max-width: 720px) {
-    .deletion-step { grid-template-columns: 20px minmax(0, 1fr); }
-    .deletion-detail { grid-column: 2; }
-  }
-`
-
-function formatBytes(bytes) {
-  const n = Number(bytes || 0)
-  if (n === 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  let v = n
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`
-}
-
-function shortDate(value) {
-  return new Date(value).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
-}
-
-function shortHash(h) {
-  if (!h || h.length < 14) return h || '—'
-  return `${h.slice(0, 8)}…${h.slice(-6)}`
-}
-
 function count(n, unit) {
   const v = Number(n)
   return `${v.toLocaleString('en-US')} ${unit}${v === 1 ? '' : 's'}`
 }
 
-// Rounds up: the service period line pairs it with elapsed days, which round
-// down. '' once the time has passed.
+// Rounds up, to pair with the elapsed days that round down.
 function timeLeft(until) {
   const ms = new Date(until).getTime() - Date.now()
   if (ms <= 0) return ''
@@ -127,14 +50,8 @@ function dotted(parts) {
   return parts.filter((p) => p).map((p, i) => (i === 0 ? p : html` · ${p}`))
 }
 
-function requestedBy(del) {
-  if (del.requestedBy === 'operator') return 'the operator'
-  if (del.requestedBy === 'client') return 'the client'
-  return ''
-}
-
 function requestLine(del) {
-  const by = requestedBy(del)
+  const by = del.requestedBy === 'operator' ? 'the operator' : del.requestedBy === 'client' ? 'the client' : ''
   if (!by) return ''
   return del.requestedAt ? `Requested by ${by} · ${shortDate(del.requestedAt)}` : `Requested by ${by}`
 }
@@ -147,11 +64,10 @@ function failureDetail(failure) {
   const task = html`<a href="/pages/task/id/?id=${failure.taskId}">task ${failure.taskId}</a>`
   return html`
     Last attempt failed ${relativePhrase(new Date(failure.at))}. Curio keeps retrying.
-    <div class="deletion-error">${dotted([failure.error, task])}</div>
+    <div class="deletion-error muted">${dotted([failure.error, task])}</div>
   `
 }
 
-// A step that sends a transaction, while it is the current one.
 function sendingDetail(del, tx, sent = 'Sent') {
   if (del.failure) return failureDetail(del.failure)
   if (!tx) return ''
@@ -233,13 +149,10 @@ function stepDetail(del, dataset, key, status) {
     case 'delete_on_chain':
       return status === 'done' ? '' : sendingDetail(del, del.deleteOnChain?.tx)
     case 'cleanup_on_chain':
-      return status === 'done' ? '' : cleanupDetail(del)
-    default:
-      return ''
+      return cleanupDetail(del)
   }
 }
 
-// stalled and failing describe the step the deletion is at.
 function stepStatus(step, { stalled, failing }, index) {
   const current = STEPS.findIndex((s) => s.key === step)
   if (index < current) return 'done'
@@ -248,26 +161,24 @@ function stepStatus(step, { stalled, failing }, index) {
   return failing ? 'failing' : 'current'
 }
 
-// deletion: a PDPDataSetDeletion answer in the in_progress state. dataset: the
-// PDPDataSetDetail answer for the piece count and size, or null.
 export function renderDeletionBlock(deletion, dataset) {
   return html`
-    <div class="info-block deletion-block">
-      <h2>Deletion <span class="deletion-request">${requestLine(deletion)}</span></h2>
-      <ol class="deletion-steps">
+    <div class="info-block deletion-block mb-3">
+      <h2>Deletion <span class="deletion-request muted">${requestLine(deletion)}</span></h2>
+      <ol class="list-unstyled mb-0">
         ${STEPS.map((step, i) => {
           const status = stepStatus(deletion.step, { stalled: deletion.stalled, failing: !!deletion.failure }, i)
           return html`
-            <li class="deletion-step ${status}">
-              <span class="deletion-icon" aria-hidden="true">${STEP_ICON[status]}</span>
-              <span class="deletion-name">
+            <li class="deletion-step">
+              <span class="deletion-icon ${ICON_CLASS[status]}" aria-hidden="true">${STEP_ICON[status]}</span>
+              <span class="deletion-name ${status === 'todo' ? 'muted' : ''}">
                 ${step.name}
-                ${status === 'current' ? html`<span class="badge-status badge-info">In progress</span>` : ''}
-                ${status === 'failing' ? html`<span class="badge-status badge-warning">Failing</span>` : ''}
-                ${status === 'stalled' ? html`<span class="badge-status badge-warning">Stalled</span>` : ''}
+                ${status === 'current' ? html`<span class="badge-status badge-info ms-2">In progress</span>` : ''}
+                ${status === 'failing' ? html`<span class="badge-status badge-warning ms-2">Failing</span>` : ''}
+                ${status === 'stalled' ? html`<span class="badge-status badge-warning ms-2">Stalled</span>` : ''}
                 ${status === 'done' ? html`<span class="visually-hidden">Done</span>` : ''}
               </span>
-              <span class="deletion-detail">${stepDetail(deletion, dataset, step.key, status)}</span>
+              <span class="deletion-detail ${status === 'done' || status === 'todo' ? 'muted' : ''}">${stepDetail(deletion, dataset, step.key, status)}</span>
             </li>
           `
         })}
@@ -278,7 +189,7 @@ export function renderDeletionBlock(deletion, dataset) {
 
 function requestedCell(row) {
   const by = row.requestedBy === 'operator' ? 'Operator' : row.requestedBy === 'client' ? 'Client' : ''
-  if (!by) return html`<span class="deletions-later">—</span>`
+  if (!by) return html`<span class="status-muted">—</span>`
   return row.requestedAt ? `${by} · ${relativePhrase(new Date(row.requestedAt))}` : by
 }
 
@@ -289,9 +200,9 @@ function stepCell(row, index) {
   }
   switch (stepStatus(row.step, row, index)) {
     case 'done':
-      return html`<span class="deletions-done" title="Done">✓</span>`
+      return html`<span class="status-ok" title="Done">✓</span>`
     case 'todo':
-      return html`<span class="deletions-later">—</span>`
+      return html`<span class="status-muted">—</span>`
     case 'failing':
       return html`<span class="badge-status badge-warning">Failing</span>`
     case 'stalled':
@@ -308,13 +219,13 @@ export function renderDeletionsTable(items) {
     return html`<p class="hint">No deletions in progress.</p>`
   }
   return html`
-    <div class="deletions-scroll">
-      <table class="table table-dark table-striped table-sm deletions-table">
+    <div class="table-responsive">
+      <table class="table table-dark table-striped table-sm text-nowrap align-middle">
         <thead>
           <tr>
             <th>Dataset</th>
             <th>Requested</th>
-            ${STEPS.map((s) => html`<th>${s.column}</th>`)}
+            ${STEPS.map((s) => html`<th>${s.column ?? s.name}</th>`)}
           </tr>
         </thead>
         <tbody>

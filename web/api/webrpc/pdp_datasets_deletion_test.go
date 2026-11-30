@@ -135,6 +135,7 @@ const (
 	delNoRowDataSet          = int64(930_000_000_008) // no pipeline row
 	delEndedElsewhereDataSet = int64(930_000_000_009) // operator, service period, service ended on chain without a Curio tx
 	delStalledDataSet        = int64(930_000_000_010) // operator, end service, terminate tx reorged before the row advanced
+	delPrunedWaitDataSet     = int64(930_000_000_011) // operator, last payment, wait record of the terminate tx pruned
 
 	delHead = int64(1000)
 
@@ -148,6 +149,7 @@ const (
 	delReorgedHash          = "0x05aa"
 	delCleanupHash          = "0x06aa"
 	delStalledHash          = "0x10aa"
+	delPrunedWaitHash       = "0x11aa"
 )
 
 var (
@@ -170,7 +172,7 @@ func insertDeletionFixtures(t *testing.T, ctx context.Context, db *harmonydb.DB)
 	for _, id := range []int64{
 		delFailingDataSet, delPendingTxDataSet, delServicePeriodDataSet, delUnrequestedDataSet,
 		delLastPaymentDataSet, delCleanupDataSet, delIdleRowDataSet, delNoRowDataSet,
-		delEndedElsewhereDataSet, delStalledDataSet,
+		delEndedElsewhereDataSet, delStalledDataSet, delPrunedWaitDataSet,
 	} {
 		insertRequestDeletionDataSet(t, ctx, db, id)
 	}
@@ -190,15 +192,17 @@ func insertDeletionFixtures(t *testing.T, ctx context.Context, db *harmonydb.DB)
 			($6, FALSE, NULL,   TRUE,  $8,   TRUE,  NULL, 500,  TRUE,  TRUE,  NULL, $15,  NULL),
 			($7, FALSE, NULL,   FALSE, NULL, FALSE, NULL, NULL, FALSE, FALSE, NULL, NULL, NULL),
 			($16, FALSE, NULL,  TRUE,  $8,   TRUE,  NULL, 2000, FALSE, FALSE, NULL, NULL, NULL),
-			($17, FALSE, NULL,  TRUE,  $8,   TRUE,  $18,  NULL, FALSE, FALSE, NULL, NULL, NULL)
+			($17, FALSE, NULL,  TRUE,  $8,   TRUE,  $18,  NULL, FALSE, FALSE, NULL, NULL, NULL),
+			($19, FALSE, NULL,  TRUE,  $8,   TRUE,  $20,  500,  FALSE, FALSE, NULL, NULL, NULL)
 	`, delFailingDataSet, delPendingTxDataSet, delServicePeriodDataSet, delUnrequestedDataSet,
 		delLastPaymentDataSet, delCleanupDataSet, delIdleRowDataSet,
 		delRequestedAt, delFailingTask, delPendingTask,
 		delPendingTerminateHash, delReplacedHash, delFailedDeleteHash, delReorgedHash, delCleanupHash,
-		delEndedElsewhereDataSet, delStalledDataSet, delStalledHash)
+		delEndedElsewhereDataSet, delStalledDataSet, delStalledHash,
+		delPrunedWaitDataSet, delPrunedWaitHash)
 	require.NoError(t, err)
 
-	for nonce, hash := range []string{delPendingTerminateHash, delReplacedHash, delFailedDeleteHash, delReorgedHash, delCleanupHash, delStalledHash} {
+	for nonce, hash := range []string{delPendingTerminateHash, delReplacedHash, delFailedDeleteHash, delReorgedHash, delCleanupHash, delStalledHash, delPrunedWaitHash} {
 		_, err = db.Exec(ctx, `
 			INSERT INTO message_sends_eth (
 				from_address, to_address, send_reason, unsigned_tx, unsigned_hash,
@@ -308,6 +312,15 @@ func TestIntegration_DeletionProgress(t *testing.T) {
 		require.Nil(t, got.LastPayment, "the rail cannot be read without the chain")
 	})
 
+	t.Run("last payment after the wait record was pruned", func(t *testing.T) {
+		got := progress(t, delPrunedWaitDataSet, delHead)
+		require.Equal(t, DELETION_STEP_LAST_PAYMENT, got.Step)
+		require.Equal(t, delPrunedWaitHash, got.EndService.Tx.Hash)
+		require.Empty(t, got.EndService.Tx.Status, "wait records are pruned 30 days after confirmation")
+		require.True(t, delSentAt.Equal(*got.EndService.Tx.SentAt))
+		require.True(t, delSentAt.Equal(*got.ServicePeriod.StartAt))
+	})
+
 	t.Run("cleanup on chain", func(t *testing.T) {
 		got := progress(t, delCleanupDataSet, delHead)
 		require.Equal(t, DELETION_STEP_CLEANUP_ON_CHAIN, got.Step)
@@ -378,6 +391,7 @@ func TestIntegration_DeletionSummaries(t *testing.T) {
 		delCleanupDataSet:        {step: DELETION_STEP_CLEANUP_ON_CHAIN, by: DELETION_REQUESTED_BY_OPERATOR},
 		delEndedElsewhereDataSet: {step: DELETION_STEP_SERVICE_PERIOD, by: DELETION_REQUESTED_BY_OPERATOR, hasEnd: true},
 		delStalledDataSet:        {step: DELETION_STEP_END_SERVICE, by: DELETION_REQUESTED_BY_OPERATOR, stalled: true},
+		delPrunedWaitDataSet:     {step: DELETION_STEP_LAST_PAYMENT, by: DELETION_REQUESTED_BY_OPERATOR},
 	}, summarize(delHead), "rows nobody asked for outside the delete stage are left out")
 
 	withoutHead := summarize(0)

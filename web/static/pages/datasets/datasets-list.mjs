@@ -2,20 +2,8 @@ import { LitElement, html, css } from 'https://cdn.jsdelivr.net/gh/lit/dist@3/al
 import RPCCall from '/lib/jsonrpc.mjs'
 import { relativePhrase } from '/lib/dateutil.mjs'
 import { loadingBlock, loadingSpinner, loadingCssText } from '/lib/loading.mjs'
-import { deletionCssText, renderDeletionsTable } from '/lib/pdp-deletion.mjs'
-
-function formatBytes(bytes) {
-  const n = Number(bytes || 0)
-  if (n === 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  let v = n
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`
-}
+import { renderDeletionsTable } from '/lib/pdp-deletion.mjs'
+import { formatBytes } from '/lib/pdp-format.mjs'
 
 function statusTone(status) {
   switch (status) {
@@ -136,7 +124,6 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
 
     const params = new URLSearchParams(window.location.search)
     if (params.get('view') === 'deletions') {
-      // This tab lists every deletion: it takes no filter or sort from the address.
       this.viewMode = 'deletions'
       this.loadData()
       return
@@ -232,9 +219,6 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
   async loadDeletions() {
     // A new generation ends a running At risk scan.
     const generation = ++this.loadGeneration
-    this.loading = false
-    this.scanning = false
-    this.scanProgress = null
     this.loadError = null
     this.items = []
     this.total = 0
@@ -591,7 +575,6 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
 
       <style>
         ${loadingCssText}
-        ${deletionCssText}
         .datasets-search { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; align-items: center; }
         .datasets-search input {
           min-width: 280px; flex: 1 1 280px;
