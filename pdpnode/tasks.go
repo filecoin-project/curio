@@ -124,7 +124,7 @@ func buildPDPTasks(ctx context.Context, d *Deps, chainSched *chainsched.CurioCha
 		indexing.NewPDPIndexingTask(db, d.IndexStore, d.CachedPieceReader, cfg, idxMax),
 		indexing.NewPDPIPNITask(db, cfg, idxMax, d.IndexStore),
 		indexing.NewPDPV0IndexingTask(db, d.IndexStore, d.CachedPieceReader, cfg, idxMax),
-		indexing.NewPDPV0IPNITask(db, cfg, idxMax, d.IndexStore, func(ctx context.Context, dataSetId uint64) (bool, error) {
+		indexing.NewPDPV0IPNITask(db, cfg, idxMax, d.IndexStore, d.CachedPieceReader, func(ctx context.Context, dataSetId uint64) (bool, error) {
 			return pdpsvc.ResolveDatasetACL(ctx, db, ethClient, dataSetId)
 		}),
 	)

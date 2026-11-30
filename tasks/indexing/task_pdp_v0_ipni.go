@@ -10,7 +10,6 @@ import (
 	"github.com/ipfs/go-cid"
 	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
 	"github.com/ipni/go-libipni/ingest/schema"
-	"github.com/ipni/go-libipni/metadata"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multihash"
@@ -34,6 +33,11 @@ import (
 	"github.com/filecoin-project/curio/tasks/tasknames"
 )
 
+// PieceSpaceChecker reports open-pieces and acl-pieces membership for a piece CID v2.
+type PieceSpaceChecker interface {
+	PieceInSpaces(ctx context.Context, pc cid.Cid) (inOpen, inACL bool, err error)
+}
+
 const (
 	PDP_v0_SP_ID = -2 // This is the SP ID for PDP in the IPNI table
 )
@@ -47,15 +51,17 @@ type PDPV0IPNITask struct {
 	cfg        *config.CurioConfig
 	max        taskhelp.Limiter
 	idx        *indexstore.IndexStore
+	spaces     PieceSpaceChecker
 	resolveACL DatasetACLResolver
 }
 
-func NewPDPV0IPNITask(db *harmonydb.DB, cfg *config.CurioConfig, max taskhelp.Limiter, idx *indexstore.IndexStore, resolveACL DatasetACLResolver) *PDPV0IPNITask {
+func NewPDPV0IPNITask(db *harmonydb.DB, cfg *config.CurioConfig, max taskhelp.Limiter, idx *indexstore.IndexStore, spaces PieceSpaceChecker, resolveACL DatasetACLResolver) *PDPV0IPNITask {
 	return &PDPV0IPNITask{
 		db:         db,
 		cfg:        cfg,
 		max:        max,
 		idx:        idx,
+		spaces:     spaces,
 		resolveACL: resolveACL,
 	}
 }
@@ -126,46 +132,20 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		return false, xerrors.Errorf("converting piece CID to v2: %w", err)
 	}
 
-	mds := metadata.IpfsGatewayHttp{}
-	md, err := mds.MarshalBinary()
+	secureMeta, privateIndex, err := P.pieceSecure(ctx, pcidV2, task.ID)
+	if err != nil {
+		return false, err
+	}
+
+	md, err := types.BuildPieceMetadata(secureMeta)
 	if err != nil {
 		return false, xerrors.Errorf("marshaling metadata: %w", err)
 	}
 
-	flags := types.PDP_IPNI_FLAG_PAYLOAD
-	// Resolve NULL acl from chain so a secured data set is not advertised without the encrypted bit.
-	links, err := pieceacl.ByPDPPieceRefID(ctx, P.db, task.ID)
-	if err != nil {
-		return false, err
-	}
-	encrypted := false
-	for _, link := range links {
-		if link.ACL.Valid {
-			if int(link.ACL.Int32) == pieceacl.Secured {
-				encrypted = true
-				break
-			}
-			continue
-		}
-		if P.resolveACL == nil {
-			return false, xerrors.Errorf("data set %d acl is unresolved and no resolver is configured", link.ID)
-		}
-		secured, err := P.resolveACL(ctx, uint64(link.ID))
-		if err != nil {
-			return false, err
-		}
-		if secured {
-			encrypted = true
-			break
-		}
-	}
-	if encrypted {
-		flags |= types.PDP_IPNI_FLAG_ENCRYPTED
-	}
-
+	// ContextID carries piece identity + payload bit only. Secure lives in Metadata.
 	pi := &types.PdpIpniContext{
 		PieceCID: pcidV2,
-		Flags:    flags,
+		Flags:    types.PDP_IPNI_FLAG_PAYLOAD,
 	}
 
 	iContext, err := pi.Marshal()
@@ -174,7 +154,7 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 	}
 
 	hashRange := P.idx.GetPieceHashRange
-	if encrypted {
+	if privateIndex {
 		hashRange = P.idx.GetPrivatePieceHashRange
 	}
 
@@ -334,6 +314,58 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		}
 	}
 	return false, xerrors.Errorf("failed to publish piece to IPNI after %d attempts", ipniHeadCASRetries)
+}
+
+// pieceSecure decides Metadata secure and private-index chunking for pcidV2.
+// Secure Metadata follows acl-pieces membership. Private index matches the
+// indexing private path: acl-only or unplaced-and-restricted. The caller passes
+// a piece CID v2 and the pdp_piecerefs.id used for ACL link lookup.
+func (P *PDPV0IPNITask) pieceSecure(ctx context.Context, pcidV2 cid.Cid, pdpPieceRefID int64) (secureMeta, privateIndex bool, err error) {
+	var inOpen, inACL bool
+	if P.spaces != nil {
+		inOpen, inACL, err = P.spaces.PieceInSpaces(ctx, pcidV2)
+		if err != nil {
+			return false, false, xerrors.Errorf("checking piece hash spaces: %w", err)
+		}
+	}
+	unplaced := !inOpen && !inACL
+	var unplacedRestricted bool
+	if unplaced {
+		unplacedRestricted, err = P.anyLinkSecured(ctx, pdpPieceRefID)
+		if err != nil {
+			return false, false, err
+		}
+	}
+	secureMeta, privateIndex = types.DecideIPNISecure(inOpen, inACL, unplacedRestricted)
+	return secureMeta, privateIndex, nil
+}
+
+// anyLinkSecured is true when any linked data set is secured, resolving NULL
+// acl from chain when a resolver is configured. The caller passes pdp_piecerefs.id.
+func (P *PDPV0IPNITask) anyLinkSecured(ctx context.Context, pdpPieceRefID int64) (bool, error) {
+	links, err := pieceacl.ByPDPPieceRefID(ctx, P.db, pdpPieceRefID)
+	if err != nil {
+		return false, err
+	}
+	if pieceacl.AnySecured(links) {
+		return true, nil
+	}
+	for _, link := range links {
+		if link.ACL.Valid {
+			continue
+		}
+		if P.resolveACL == nil {
+			return false, xerrors.Errorf("data set %d acl is unresolved and no resolver is configured", link.ID)
+		}
+		secured, err := P.resolveACL(ctx, uint64(link.ID))
+		if err != nil {
+			return false, err
+		}
+		if secured {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (P *PDPV0IPNITask) recordCompletion(tx *harmonydb.Tx, taskID harmonytask.TaskID, id int64) error {

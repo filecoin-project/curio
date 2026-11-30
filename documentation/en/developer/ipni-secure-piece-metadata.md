@@ -4,7 +4,13 @@ description: Plan to move the PDP IPNI secure flag from ContextID into per-piece
 
 # Plan: IPNI secure flag as per-piece Metadata
 
-Status: investigation / design only. No implementation on this branch yet.
+Status: implemented on this branch.
+
+Shipped here:
+- `market/ipni/types`: `PieceSecure` Metadata protocol (`0x3F0001`), `BuildPieceMetadata`, `MetadataIsSecure`, `DecideIPNISecure`, `PieceAdIsPrivate`
+- PDP v0 announce: secure Metadata from `acl-pieces` (ACL fallback when unplaced); ContextID no longer sets `ENCRYPTED`
+- Serve-chunker: dual-read Metadata then legacy ContextID
+- Piece info UI: lookup ads by `piece_cid_v2`
 
 ## Goal
 
