@@ -1,3 +1,4 @@
+# See scripts/ci-scripts/README.md for how this file fits into building and rolling out the Curio CI image.
 name: Build Curio AMI
 
 on:

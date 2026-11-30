@@ -2,6 +2,8 @@
 set -Eeuo pipefail
 
 # -----------------------------------------------------------------------------
+# See scripts/ci-scripts/README.md for how this file fits into building and rolling out the Curio CI image.
+#
 # YugabyteDB + PostgreSQL AMI provisioning script for Ubuntu 24.04 x86_64
 #
 # Decisions baked into this script:

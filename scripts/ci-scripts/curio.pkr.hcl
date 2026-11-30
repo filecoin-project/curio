@@ -1,3 +1,5 @@
+# See scripts/ci-scripts/README.md for how this file fits into building and rolling out the Curio CI image.
+
 packer {
   required_plugins {
     amazon = {
