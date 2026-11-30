@@ -246,7 +246,7 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
     } catch (e) {
       if (generation !== this.loadGeneration) return
       console.error('Failed to load deletions:', e)
-      this.deletions = { error: e.message || String(e) }
+      this.deletions = { error: "Couldn't load the deletions." }
     }
   }
 

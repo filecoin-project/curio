@@ -181,10 +181,14 @@ function servicePeriodDetail(del, status) {
   if (status === 'done') return `Ended ${shortDate(sp.endAt)}`
   const ends = `ends ${shortDate(sp.endAt)}`
   if (!sp.startAt) return dotted([timeLeft(sp.endAt), ends])
-  const total = Math.max(1, Math.round((new Date(sp.endAt) - new Date(sp.startAt)) / DAY_MS))
-  const elapsed = Math.min(total, Math.max(0, Math.floor((Date.now() - new Date(sp.startAt)) / DAY_MS)))
+  const end = new Date(sp.endAt).getTime()
+  const total = Math.max(1, Math.round((end - new Date(sp.startAt)) / DAY_MS))
+  const alignedStart = end - total * DAY_MS
+  const now = Date.now()
+  const elapsed = Math.min(total, Math.max(0, Math.floor((now - alignedStart) / DAY_MS)))
+  const left = now < alignedStart ? `${count(total, 'day')} left` : timeLeft(sp.endAt)
   return html`
-    ${dotted([`${elapsed} of ${count(total, 'day')}`, timeLeft(sp.endAt), ends])}
+    ${dotted([`${elapsed} of ${count(total, 'day')}`, left, ends])}
     <div class="deletion-bar" role="progressbar" aria-valuemin="0" aria-valuemax=${total} aria-valuenow=${elapsed}>
       <span style="width: ${(elapsed / total) * 100}%"></span>
     </div>
