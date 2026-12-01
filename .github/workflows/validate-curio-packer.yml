@@ -1,0 +1,45 @@
+name: Validate Curio Packer template
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/build-ami.yml
+      - .github/workflows/validate-curio-packer.yml
+      - scripts/ci-scripts/curio.pkr.hcl
+      - scripts/ci-scripts/provision-ci-image.sh
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-packer@ce93c3c08a6c2ff2275bf4b54ff0d9a75f6c9789 # v3.4.0
+        with:
+          version: '1.16.3'
+
+      - name: Check Packer formatting and configuration
+        env:
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          template=scripts/ci-scripts/curio.pkr.hcl
+          source_archive="$RUNNER_TEMP/curio-source.tar.gz"
+          git archive --format=tar.gz --output="$source_archive" HEAD \
+            scripts/ci-scripts/provision-ci-image.sh harmony/harmonydb/sql
+
+          packer fmt -check "$template"
+          packer init "$template"
+          packer validate \
+            -var 'build_id=1-1' \
+            -var "curio_commit=$GITHUB_SHA" \
+            -var 'subnet_id=subnet-00000000000000000' \
+            -var 'ssh_source_cidr=192.0.2.1/32' \
+            -var "source_archive=$source_archive" \
+            -var "manifest_path=$RUNNER_TEMP/curio-ami-manifest.json" \
+            "$template"
