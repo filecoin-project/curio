@@ -1,21 +1,31 @@
+# See scripts/ci-scripts/README.md for how this file fits into building and rolling out the Curio CI image.
 name: Build Curio AMI
 
 on:
   workflow_dispatch:
     inputs:
-      open_update_pr:
-        description: Open or update the PR that selects the new AMI
+      open_or_update_ami_id_pr:
+        description: Open a new PR, or update the existing open one, that sets the Curio AMI ID in .github/runs-on.yml
         type: boolean
         default: false
+  schedule:
+    - cron: '23 10 * * *'
 
 permissions: {}
 
+env:
+  BUILD_ROLE_ARN: arn:aws:iam::009201190096:role/curio-ami-build
+  BUILD_SUBNET_ID: subnet-071f908a93d671fd0
+  BUILD_ACCOUNT_ID: '009201190096'
+  BUILD_REGION: us-west-2
+
 concurrency:
   group: curio-ami-build
+  queue: max
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -29,11 +39,11 @@ jobs:
           persist-credentials: false
 
       - name: Check image config before building an update
-        if: inputs.open_update_pr
+        if: inputs.open_or_update_ami_id_pr
         run: |
           if ! configured_ami=$(yq -er '.images.curio.ami | select(tag == "!!str")' .github/runs-on.yml) ||
              [[ ! "$configured_ami" =~ ^ami-[a-f0-9]+$ ]]; then
-            echo "::error::Set images.curio.ami first, or run with open_update_pr disabled."
+            echo "::error::Set images.curio.ami first, or run with open_or_update_ami_id_pr disabled."
             exit 1
           fi
 
@@ -42,25 +52,23 @@ jobs:
           version: '1.16.3'
 
       - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        id: aws-credentials
         with:
-          role-to-assume: ${{ vars.CURIO_AMI_BUILD_ROLE_ARN }}
-          aws-region: us-west-2
-          allowed-account-ids: '009201190096'
+          role-to-assume: ${{ env.BUILD_ROLE_ARN }}
+          aws-region: ${{ env.BUILD_REGION }}
+          allowed-account-ids: ${{ env.BUILD_ACCOUNT_ID }}
           role-duration-seconds: 7200
 
       - name: Build AMI
         id: packer
-        env:
-          BUILD_SUBNET_ID: ${{ vars.CURIO_AMI_BUILD_SUBNET_ID }}
         run: |
-          : "${BUILD_SUBNET_ID:?Set the CURIO_AMI_BUILD_SUBNET_ID repository variable}"
           ssh_source_ip=$(curl -4 --noproxy '*' -fsSL --max-time 15 https://checkip.amazonaws.com)
           source_archive="$RUNNER_TEMP/curio-source.tar.gz"
           manifest="$RUNNER_TEMP/curio-ami-manifest.json"
           template=scripts/ci-scripts/curio.pkr.hcl
 
           git archive --format=tar.gz --output="$source_archive" HEAD \
-            scripts/ci-scripts/build-ami.sh harmony/harmonydb/sql
+            scripts/ci-scripts/provision-ci-image.sh harmony/harmonydb/sql
 
           packer init "$template"
           packer build -color=false -on-error=cleanup \
@@ -76,8 +84,13 @@ jobs:
           printf 'ami_id=%s\n' "$ami_id" >> "$GITHUB_OUTPUT"
           printf 'Curio AMI: `%s` (us-west-2)\n' "$ami_id" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Clean up this build's temporary resources
+        if: (cancelled() || failure()) && steps.aws-credentials.outcome == 'success'
+        timeout-minutes: 4
+        run: python3 scripts/ci-scripts/maintain-ci-images.py clean-run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
   open-update-pr:
-    if: inputs.open_update_pr
+    if: inputs.open_or_update_ami_id_pr
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -89,7 +102,7 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: Update Curio image
+      - name: Update AMI ID locally
         id: update
         env:
           AMI_ID: ${{ needs.build.outputs.ami_id }}
@@ -129,3 +142,33 @@ jobs:
             Build: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
             Approve the PR workflows and confirm the Curio tests pass with the new image before merging.
+
+  maintain-images:
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        id: aws-credentials
+        with:
+          role-to-assume: ${{ env.BUILD_ROLE_ARN }}
+          aws-region: ${{ env.BUILD_REGION }}
+          allowed-account-ids: ${{ env.BUILD_ACCOUNT_ID }}
+
+      - name: Clean up stale temporary resources
+        run: python3 scripts/ci-scripts/maintain-ci-images.py clean-stale
+
+      - name: List AMIs and snapshots eligible for retirement
+        if: ${{ !cancelled() && steps.aws-credentials.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-scripts/maintain-ci-images.py report

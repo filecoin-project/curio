@@ -7,3 +7,9 @@ self-hosted-runner:
     - 4xlarge+curio
     - 2xlarge+amd+curio
     - 4xlarge+amd+curio
+
+paths:
+  .github/workflows/build-ami.yml:
+    ignore:
+      # GitHub supports concurrency.queue; actionlint#657 tracks parser support.
+      - '^unexpected key "queue" for "concurrency" section\.'

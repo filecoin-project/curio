@@ -1,10 +1,12 @@
-name: Test AMI
+# See scripts/ci-scripts/README.md for how this file fits into building and rolling out the Curio CI image.
+name: Test CI image provisioning
 
 on:
   pull_request:
     paths:
-      - .github/workflows/test-ami.yml
-      - scripts/ci-scripts/build-ami.sh
+      - .github/workflows/test-provision-ci-image.yml
+      - scripts/ci-scripts/provision-ci-image.sh
+      - harmony/harmonydb/sql/**
 
 jobs:
   build:
@@ -12,9 +14,7 @@ jobs:
 
     steps:
     - uses: actions/checkout@v6
-    - run: |
-        sudo chmod +x ./scripts/ci-scripts/build-ami.sh
-        sudo ./scripts/ci-scripts/build-ami.sh
+    - run: sudo bash scripts/ci-scripts/provision-ci-image.sh
       shell: bash
     - run: |
         sudo systemctl status postgresql@18-main.service
