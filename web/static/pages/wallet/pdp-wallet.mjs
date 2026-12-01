@@ -328,8 +328,15 @@ customElements.define('pdp-wallet', class PDPWalletElement extends LitElement {
             if (!confirm(warning)) {
                 return;
             }
-            const hashes = await RPCCall('RetargetAllDatasetPayees', []);
-            alert(`Submitted ${hashes.length} retarget transaction(s).`);
+            const result = await RPCCall('RetargetAllDatasetPayees', []);
+            const submitted = result?.submitted || [];
+            const failed = result?.failed || [];
+            let message = `Queued ${submitted.length} retarget transaction(s).`;
+            if (failed.length > 0) {
+                const sample = failed.slice(0, 5).map((item) => `data set ${item.dataSetId}: ${item.error}`).join('\n');
+                message += `\n${failed.length} data set(s) stayed on the previous payee. Another click tries those again and keeps going through the rest.\n${sample}`;
+            }
+            alert(message);
             await this.loadRoleStatus();
         } catch (error) {
             console.error('Failed to queue retargets:', error);
