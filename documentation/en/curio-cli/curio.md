@@ -7,7 +7,7 @@ USAGE:
    curio [global options] command [command options]
 
 VERSION:
-   1.29.3
+   1.29.4
 
 COMMANDS:
    cli           Execute cli commands
