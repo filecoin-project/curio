@@ -187,9 +187,11 @@ func (p *ProcessDeletionsTask) Do(ctx context.Context, taskID harmonytask.TaskID
 		return false, nil
 	}
 
-	fromAddress, _, err := verifier.GetDataSetStorageProvider(contract.EthCallOpts(ctx), big.NewInt(dataSetID))
+	// processPieceDeletions has the same worker check as proving. The local PDP
+	// key is the current registry worker, not the address snapshotted on the data set.
+	fromAddress, err := getPDPOwner(ctx, p.db)
 	if err != nil {
-		return false, xerrors.Errorf("failed to get storage provider for data set %d: %w", dataSetID, err)
+		return false, xerrors.Errorf("failed to get pdp sender for data set %d: %w", dataSetID, err)
 	}
 
 	pabi, err := contract.PDPVerifierMetaData.GetAbi()

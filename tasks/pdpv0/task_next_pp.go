@@ -224,9 +224,11 @@ func (n *NextProvingPeriodTask) Do(ctx context.Context, taskID harmonytask.TaskI
 		return false, nil
 	}
 
-	fromAddress, _, err := pdpVerifier.GetDataSetStorageProvider(contract.EthCallOpts(ctx), big.NewInt(dataSetId))
+	// The data set records the worker from creation time. After a worker change
+	// only the current registry worker may call nextProvingPeriod.
+	fromAddress, err := getPDPOwner(ctx, n.db)
 	if err != nil {
-		return n.handleNextProvingPeriodPreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to get default sender address: %w", err))
+		return false, xerrors.Errorf("failed to get pdp sender: %w", err)
 	}
 
 	// Send the transaction
