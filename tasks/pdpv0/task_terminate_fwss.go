@@ -92,7 +92,8 @@ func (t *TerminateFWSSTask) Do(ctx context.Context, taskID harmonytask.TaskID, s
 	if err != nil {
 		return false, xerrors.Errorf("failed to read PDP cleanup state for data set %d: %w", dataSet.ID, err)
 	}
-	if !state.Live {
+	// Only the contract can authorize a client request, so it never takes this shortcut.
+	if !state.Live && !dataSet.ClientRequested {
 		if err := t.skipTermination(ctx, taskID, dataSet.ID); err != nil {
 			return false, err
 		}

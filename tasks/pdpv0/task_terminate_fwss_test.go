@@ -158,3 +158,45 @@ func TestIntegration_TerminateFWSS_DataSetGoneOnChain(t *testing.T) {
 	require.Equal(t, map[int64]bool{inCleanup: true}, loadKeptDataSets(t, ctx, db))
 	require.False(t, loadTerminateTestRow(t, ctx, db, inCleanup).DeleteTxHash.Valid)
 }
+
+func TestIntegration_TerminateFWSS_ClientRequestGoneOnChain(t *testing.T) {
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+
+	removed := insertFailureHandlingDataSet(t, ctx, db, failureHandlingDataSetState{InitReady: true})
+	_, err = db.Exec(ctx, `
+		INSERT INTO pdp_delete_data_set (id, client_requested_termination, termination_extra_data)
+		VALUES ($1, TRUE, '\x01')
+	`, removed)
+	require.NoError(t, err)
+
+	// Neither FWSS nor PDPVerifier has the data set any more.
+	view := newChainSyncViewClient(t)
+	view.setDataSet(removed, 0, 0)
+	view.setRemoved(removed)
+
+	terminate := &TerminateFWSSTask{db: db, ethClient: terminateChainClient{view}}
+	require.NoError(t, terminate.schedule(ctx, gateAddTaskFunc(t, ctx, db)))
+	var task terminateTestTask
+	require.NoError(t, db.QueryRow(ctx, `
+		SELECT terminate_service_task_id FROM pdp_delete_data_set WHERE id = $1
+	`, removed).Scan(&task.ID))
+
+	// No PDP key is stored, so Do stops on its way to sending terminateService.
+	done, err := terminate.Do(ctx, harmonytask.TaskID(task.ID), func() bool { return true })
+	require.Error(t, err)
+	require.False(t, done)
+
+	row := loadTerminateTestRow(t, ctx, db, removed)
+	require.False(t, row.AfterTerminate)
+	require.False(t, row.DeletionAllowed)
+	require.False(t, row.TerminationEpoch.Valid)
+
+	// The request goes with its task once the task runs out of retries.
+	_, err = db.Exec(ctx, `DELETE FROM harmony_task WHERE id = $1`, task.ID)
+	require.NoError(t, err)
+	var left int
+	require.NoError(t, db.QueryRow(ctx, `SELECT COUNT(*) FROM pdp_delete_data_set WHERE id = $1`, removed).Scan(&left))
+	require.Zero(t, left)
+}
