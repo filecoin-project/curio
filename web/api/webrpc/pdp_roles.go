@@ -38,6 +38,20 @@ type PDPRoleStatus struct {
 	ChainID            string `json:"chainId"`
 }
 
+// PDPPayeeRetargetFailure is one data set whose retargetDataSetPayee could not be queued.
+type PDPPayeeRetargetFailure struct {
+	DataSetID int64  `json:"dataSetId"`
+	Error     string `json:"error"`
+}
+
+// PDPPayeeRetargetResult is the outcome of one move-rails pass.
+// Submitted are transaction hashes that were queued. Failed are data sets that
+// were left on the previous payee; a later pass tries them again.
+type PDPPayeeRetargetResult struct {
+	Submitted []string                  `json:"submitted"`
+	Failed    []PDPPayeeRetargetFailure `json:"failed"`
+}
+
 // PDPPayeeRetargetEstimate is a gas estimate for retargeting rails after an on-chain payee change.
 type PDPPayeeRetargetEstimate struct {
 	LiveDataSets     int64  `json:"liveDataSets"`
@@ -372,8 +386,9 @@ func (a *WebRPC) EstimatePayeeRetargetGas(ctx context.Context) (*PDPPayeeRetarge
 
 // RetargetAllDatasetPayees submits retargetDataSetPayee for data sets that still pay a previous payee.
 // The caller has a local pdp key that matches the on-chain worker; that key pays the gas.
-// The Ethereum sender task assigns the nonce.
-func (a *WebRPC) RetargetAllDatasetPayees(ctx context.Context) ([]string, error) {
+// The Ethereum sender task assigns the nonce. A data set that cannot be queued is recorded
+// and the pass continues, so one payer or one settled rail does not block the rest.
+func (a *WebRPC) RetargetAllDatasetPayees(ctx context.Context) (*PDPPayeeRetargetResult, error) {
 	status, err := a.FSRegistryStatus(ctx)
 	if err != nil {
 		return nil, err
@@ -411,20 +426,51 @@ func (a *WebRPC) RetargetAllDatasetPayees(ctx context.Context) ([]string, error)
 	}
 
 	from := common.HexToAddress(localWorker)
-	hashes := make([]string, 0, len(stale))
+	result := &PDPPayeeRetargetResult{
+		Submitted: []string{},
+		Failed:    []PDPPayeeRetargetFailure{},
+	}
 	for _, id := range stale {
+		if err := ctx.Err(); err != nil {
+			recordRetargetFailure(result, id, err)
+			break
+		}
 		calldata, err := contract.PackRetargetDataSetPayee(big.NewInt(id))
 		if err != nil {
-			return hashes, err
+			recordRetargetFailure(result, id, err)
+			continue
 		}
 		tx := types.NewTransaction(0, fwss, big.NewInt(0), 0, nil, calldata)
 		txHash, err := a.Deps.EthSender.Send(ctx, from, tx, "pdp-retarget-payee")
 		if err != nil {
-			return hashes, xerrors.Errorf("retarget data set %d: %w", id, err)
+			recordRetargetFailure(result, id, err)
+			continue
 		}
-		hashes = append(hashes, txHash.Hex())
+		result.Submitted = append(result.Submitted, txHash.Hex())
 	}
-	return hashes, nil
+	return result, nil
+}
+
+// recordRetargetFailure keeps one data set on the previous payee and leaves the
+// rest of the pass free to continue. err is the send or pack failure.
+func recordRetargetFailure(result *PDPPayeeRetargetResult, dataSetID int64, err error) {
+	note := shortenRetargetErr(err)
+	result.Failed = append(result.Failed, PDPPayeeRetargetFailure{
+		DataSetID: dataSetID,
+		Error:     note,
+	})
+	log.Warnw("skipped payee retarget for data set", "dataSetId", dataSetID, "error", note)
+}
+
+// shortenRetargetErr returns an operator-readable form of a retarget send error.
+// The caller has a non-nil error from packing or sending one data set.
+func shortenRetargetErr(err error) string {
+	msg := err.Error()
+	const max = 300
+	if len(msg) > max {
+		return msg[:max]
+	}
+	return msg
 }
 
 func formatAttoFil(wei *big.Int) string {
