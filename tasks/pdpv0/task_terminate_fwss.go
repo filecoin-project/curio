@@ -284,6 +284,9 @@ func (t *TerminateFWSSTask) skipTermination(ctx context.Context, taskID harmonyt
 	return nil
 }
 
+// getPDPOwner returns the local PDP worker key. PDPVerifier authorizes that
+// current worker for a data set even when the data set still records a former
+// worker as its storage provider. The caller has a database.
 func getPDPOwner(ctx context.Context, db *harmonydb.DB) (common.Address, error) {
 	var owner string
 	err := db.QueryRow(ctx, `SELECT address FROM eth_keys WHERE role = 'pdp' LIMIT 1`).Scan(&owner)

@@ -12,12 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ipfs/go-cid"
 	pool "github.com/libp2p/go-buffer-pool"
 	"github.com/samber/lo"
-	"github.com/yugabyte/pgx/v5"
 	"golang.org/x/xerrors"
 
 	"github.com/filecoin-project/go-commp-utils/zerocomm"
@@ -338,13 +336,14 @@ func (p *ProveTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwne
 	// Add 2x buffer for certainty
 	proofFee = new(big.Int).Mul(proofFee, big.NewInt(3))
 
-	// Get the sender address for this data set
-	owner, _, err := pdpVerifier.GetDataSetStorageProvider(contract.EthCallOpts(ctx), big.NewInt(dataSetId))
-	if err != nil {
+	// Confirm the data set is still live. The snapshotted storage provider is a
+	// former worker after a worker change, so the send uses the local PDP key,
+	// which the registry authorizes for that recorded provider.
+	if _, _, err := pdpVerifier.GetDataSetStorageProvider(contract.EthCallOpts(ctx), big.NewInt(dataSetId)); err != nil {
 		return p.handleProvePreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to get owner: %w", err))
 	}
 
-	fromAddress, err := p.getSenderAddress(ctx, owner)
+	fromAddress, err := getPDPOwner(ctx, p.db)
 	if err != nil {
 		return false, xerrors.Errorf("failed to get sender address: %w", err)
 	}
@@ -826,19 +825,6 @@ func (p *ProveTask) provePiece(ctx context.Context, dataSetId int64, pieceId int
 
 	// Return the completed proof
 	return out, nil
-}
-
-func (p *ProveTask) getSenderAddress(ctx context.Context, match common.Address) (common.Address, error) {
-	var addressStr string
-	err := p.db.QueryRow(ctx, `SELECT address FROM eth_keys WHERE role = 'pdp' AND address = $1 LIMIT 1`, match.Hex()).Scan(&addressStr)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return common.Address{}, errors.New("no sender address with role 'pdp' found")
-		}
-		return common.Address{}, err
-	}
-	address := common.HexToAddress(addressStr)
-	return address, nil
 }
 
 // TODO: Ideally we should do this on node with local copy of the piece
