@@ -6,6 +6,8 @@ import (
 
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/require"
+
+	"github.com/filecoin-project/curio/market/ipni/types"
 )
 
 type stubSpaces struct {
@@ -15,6 +17,12 @@ type stubSpaces struct {
 
 func (s stubSpaces) PieceInSpaces(context.Context, cid.Cid) (bool, bool, error) {
 	return s.inOpen, s.inACL, s.err
+}
+
+func TestLegacyEncryptedContextByte(t *testing.T) {
+	// ipni_legacy_encrypted_context hard-codes this flags byte.
+	require.Equal(t, 3, legacyEncryptedContextByte)
+	require.Equal(t, types.PDP_IPNI_FLAG_PAYLOAD|types.PDP_IPNI_FLAG_ENCRYPTED, types.PdpIpniFlags(legacyEncryptedContextByte))
 }
 
 func TestPieceSecureFromSpaces(t *testing.T) {

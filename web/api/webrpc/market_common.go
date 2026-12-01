@@ -181,17 +181,20 @@ func (a *WebRPC) PieceInfo(ctx context.Context, pieceCid string) (*PieceInfo, er
 	size := abi.PaddedPieceSize(ret.Size)
 
 	if ret.PieceCidv2 != "" {
-		// Look up by piece_cid_v2 so both legacy ENCRYPTED ContextIDs and
-		// payload-only ContextIDs with secure Metadata are found.
-		var ads []string
-		err = a.Deps.DB.Select(ctx, &ads, `
+		// Latest non-removal ad. piece_cid_v2 matches both legacy ENCRYPTED
+		// ContextIDs and payload-only ContextIDs with secure Metadata.
+		var ad string
+		err = a.Deps.DB.QueryRow(ctx, `
 			SELECT ad_cid FROM ipni
 			WHERE piece_cid_v2 = $1 AND is_rm = false
-			ORDER BY order_number DESC`, ret.PieceCidv2)
-		if err != nil {
+			ORDER BY order_number DESC
+			LIMIT 1`, ret.PieceCidv2).Scan(&ad)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, xerrors.Errorf("failed to get ad ID by piece CID for PDP: %w", err)
 		}
-		ret.IPNIAd = append(ret.IPNIAd, ads...)
+		if err == nil {
+			ret.IPNIAd = append(ret.IPNIAd, ad)
+		}
 	}
 
 	pieceDeals := []PieceDeal{}

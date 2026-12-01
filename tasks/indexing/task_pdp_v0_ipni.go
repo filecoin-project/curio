@@ -42,27 +42,21 @@ const (
 	PDP_v0_SP_ID = -2 // This is the SP ID for PDP in the IPNI table
 )
 
-// DatasetACLResolver returns whether a data set is read-restricted (acl = 1),
-// resolving and persisting a NULL column from chain metadata when needed.
-type DatasetACLResolver func(ctx context.Context, dataSetId uint64) (bool, error)
-
 type PDPV0IPNITask struct {
-	db         *harmonydb.DB
-	cfg        *config.CurioConfig
-	max        taskhelp.Limiter
-	idx        *indexstore.IndexStore
-	spaces     PieceSpaceChecker
-	resolveACL DatasetACLResolver
+	db     *harmonydb.DB
+	cfg    *config.CurioConfig
+	max    taskhelp.Limiter
+	idx    *indexstore.IndexStore
+	spaces PieceSpaceChecker
 }
 
-func NewPDPV0IPNITask(db *harmonydb.DB, cfg *config.CurioConfig, max taskhelp.Limiter, idx *indexstore.IndexStore, spaces PieceSpaceChecker, resolveACL DatasetACLResolver) *PDPV0IPNITask {
+func NewPDPV0IPNITask(db *harmonydb.DB, cfg *config.CurioConfig, max taskhelp.Limiter, idx *indexstore.IndexStore, spaces PieceSpaceChecker) *PDPV0IPNITask {
 	return &PDPV0IPNITask{
-		db:         db,
-		cfg:        cfg,
-		max:        max,
-		idx:        idx,
-		spaces:     spaces,
-		resolveACL: resolveACL,
+		db:     db,
+		cfg:    cfg,
+		max:    max,
+		idx:    idx,
+		spaces: spaces,
 	}
 }
 
@@ -100,14 +94,28 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 
 	task := tasks[0]
 
-	var isRm bool
-	err = P.db.QueryRow(ctx, `SELECT is_rm FROM ipni WHERE piece_cid = $1 AND piece_size = $2 ORDER BY order_number DESC LIMIT 1`, task.PieceCID, task.Size).Scan(&isRm)
-	exists := err == nil
+	pcid, err := cid.Parse(task.PieceCID)
+	if err != nil {
+		return false, xerrors.Errorf("parsing piece CID: %w", err)
+	}
+
+	// Convert to PieceCIDv2 for IPNI ContextID
+	pcidV2, err := commcid.PieceCidV2FromV1(pcid, uint64(task.RawSize))
+	if err != nil {
+		return false, xerrors.Errorf("converting piece CID to v2: %w", err)
+	}
+
+	var latestIsRm bool
+	var latestCtx []byte
+	err = P.db.QueryRow(ctx, `SELECT is_rm, context_id FROM ipni WHERE piece_cid = $1 AND piece_size = $2 ORDER BY order_number DESC LIMIT 1`, task.PieceCID, task.Size).Scan(&latestIsRm, &latestCtx)
+	hasLatest := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, xerrors.Errorf("checking if piece is already published: %w", err)
 	}
 
-	if exists && !isRm {
+	// Legacy private ads used flags 0x03. Replace each once; pieces do not move between spaces.
+	legacy := hasLatest && !latestIsRm && types.ContextEncrypted(latestCtx, pcidV2)
+	if hasLatest && !latestIsRm && !legacy {
 		_, err = P.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (commit bool, err error) {
 			if err := P.recordCompletion(tx, taskID, task.ID); err != nil {
 				return false, xerrors.Errorf("recording IPNI task completion: %w", err)
@@ -121,20 +129,14 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		return true, nil
 	}
 
-	pcid, err := cid.Parse(task.PieceCID)
-	if err != nil {
-		return false, xerrors.Errorf("parsing piece CID: %w", err)
-	}
-
-	// Convert to PieceCIDv2 for IPNI ContextID
-	pcidV2, err := commcid.PieceCidV2FromV1(pcid, uint64(task.RawSize))
-	if err != nil {
-		return false, xerrors.Errorf("converting piece CID to v2: %w", err)
-	}
-
-	secureMeta, privateIndex, err := P.pieceSecure(ctx, pcidV2, task.ID)
-	if err != nil {
-		return false, err
+	var secureMeta, privateIndex bool
+	if legacy {
+		secureMeta, privateIndex = true, true
+	} else {
+		secureMeta, privateIndex, err = P.pieceSecure(ctx, pcidV2, task.ID)
+		if err != nil {
+			return false, err
+		}
 	}
 
 	md, err := types.BuildPieceMetadata(secureMeta)
@@ -231,78 +233,71 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 			return false, xerrors.Errorf("unmarshaling private key: %w", err)
 		}
 
-		adv := schema.Advertisement{
-			Provider:  task.Prov,
-			Entries:   lnk,
-			ContextID: iContext,
-			Metadata:  md,
-			IsRm:      false, // No PDP IPNI IsRms (yet)
+		u, err := urlhelper.GetExternalURL(&P.cfg.HTTP)
+		if err != nil {
+			return false, xerrors.Errorf("getting external URL for IPNI: %w", err)
 		}
-
-		{
-			u, err := urlhelper.GetExternalURL(&P.cfg.HTTP)
-			if err != nil {
-				return false, xerrors.Errorf("getting external URL for IPNI: %w", err)
-			}
-
-			addr, err := urlhelper.FromURLWithPort(u)
-			if err != nil {
-				return false, xerrors.Errorf("converting URL to multiaddr: %w", err)
-			}
-
+		addr, err := urlhelper.FromURLWithPort(u)
+		if err != nil {
+			return false, xerrors.Errorf("converting URL to multiaddr: %w", err)
+		}
+		addrs := []string{addr.String()}
+		if legacy {
+			ilog.Infow("Replacing legacy encrypted IPNI ad", "piece", pi.PieceCID, "provider", task.Prov, "addr", addr.String(), "task", taskID)
+		} else {
 			ilog.Infow("Announcing piece to IPNI", "piece", pi.PieceCID, "provider", task.Prov, "addr", addr.String(), "task", taskID)
-
-			adv.Addresses = append(adv.Addresses, addr.String())
 		}
 
-		if prev != "" {
-			prevCID, err := cid.Parse(prev)
+		var publicMD []byte
+		if legacy {
+			publicMD, err = types.BuildPieceMetadata(false)
 			if err != nil {
-				return false, xerrors.Errorf("parsing previous CID: %w", err)
+				return false, xerrors.Errorf("marshaling removal metadata: %w", err)
 			}
-
-			adv.PreviousID = cidlink.Link{Cid: prevCID}
-		}
-
-		err = adv.Sign(pkey)
-		if err != nil {
-			return false, xerrors.Errorf("signing the advertisement: %w", err)
-		}
-
-		err = adv.Validate()
-		if err != nil {
-			return false, xerrors.Errorf("validating the advertisement: %w", err)
-		}
-
-		adNode, err := adv.ToNode()
-		if err != nil {
-			return false, xerrors.Errorf("converting advertisement to node: %w", err)
-		}
-
-		ad, err := ipniculib.NodeToLink(adNode, schema.Linkproto)
-		if err != nil {
-			return false, xerrors.Errorf("converting advertisement to link: %w", err)
 		}
 
 		comm, err := P.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (commit bool, err error) {
-			var inserted bool
-			err = tx.QueryRow(`SELECT insert_ad_and_update_head_checked($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-				ad.(cidlink.Link).Cid.String(), adv.ContextID, md, pcidV2.String(), task.PieceCID, task.Size, adv.IsRm, adv.Provider, strings.Join(adv.Addresses, "|"),
-				adv.Signature, adv.Entries.String(), nullableText(prev)).Scan(&inserted)
+			chainPrev := prev
+			if legacy {
+				// Removal retires the encrypted ContextID. The replacement below is the fixed ad.
+				rm := schema.Advertisement{
+					Provider:  task.Prov,
+					Entries:   schema.NoEntries,
+					ContextID: latestCtx,
+					Metadata:  publicMD,
+					IsRm:      true,
+					Addresses: addrs,
+				}
+				rmCID, inserted, err := insertSignedAd(tx, pkey, chainPrev, &rm, pcidV2.String(), task.PieceCID, task.Size)
+				if err != nil {
+					return false, err
+				}
+				if !inserted {
+					return false, nil
+				}
+				chainPrev = rmCID
+			}
+
+			adv := schema.Advertisement{
+				Provider:  task.Prov,
+				Entries:   lnk,
+				ContextID: iContext,
+				Metadata:  md,
+				IsRm:      false,
+				Addresses: addrs,
+			}
+			_, inserted, err := insertSignedAd(tx, pkey, chainPrev, &adv, pcidV2.String(), task.PieceCID, task.Size)
 			if err != nil {
-				return false, xerrors.Errorf("adding advertisement to the database: %w", err)
+				return false, err
 			}
 			if !inserted {
 				return false, nil
 			}
 
-			err = P.recordCompletion(tx, taskID, task.ID)
-			if err != nil {
+			if err := P.recordCompletion(tx, taskID, task.ID); err != nil {
 				return false, xerrors.Errorf("recording IPNI task completion: %w", err)
 			}
-
 			return true, nil
-
 		})
 		if err != nil {
 			return false, xerrors.Errorf("store IPNI success: %w", err)
@@ -317,9 +312,10 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 }
 
 // pieceSecure decides Metadata secure and private-index chunking for pcidV2.
-// Secure Metadata follows acl-pieces membership. Private index matches the
-// indexing private path: acl-only or unplaced-and-restricted. The caller passes
-// a piece CID v2 and the pdp_piecerefs.id used for ACL link lookup.
+// Secure Metadata follows acl-pieces membership. When the piece is in neither
+// space, both flags follow indexing: every linked data set already has acl = 1.
+// NULL acl is not secured and is not resolved from chain. The caller passes a
+// piece CID v2 and the pdp_piecerefs.id used for the ACL link lookup.
 func (P *PDPV0IPNITask) pieceSecure(ctx context.Context, pcidV2 cid.Cid, pdpPieceRefID int64) (secureMeta, privateIndex bool, err error) {
 	var inOpen, inACL bool
 	if P.spaces != nil {
@@ -331,41 +327,51 @@ func (P *PDPV0IPNITask) pieceSecure(ctx context.Context, pcidV2 cid.Cid, pdpPiec
 	unplaced := !inOpen && !inACL
 	var unplacedRestricted bool
 	if unplaced {
-		unplacedRestricted, err = P.anyLinkSecured(ctx, pdpPieceRefID)
+		links, err := pieceacl.ByPDPPieceRefID(ctx, P.db, pdpPieceRefID)
 		if err != nil {
 			return false, false, err
 		}
+		unplacedRestricted = pieceacl.EverySecured(links)
 	}
 	secureMeta, privateIndex = types.DecideIPNISecure(inOpen, inACL, unplacedRestricted)
 	return secureMeta, privateIndex, nil
 }
 
-// anyLinkSecured is true when any linked data set is secured, resolving NULL
-// acl from chain when a resolver is configured. The caller passes pdp_piecerefs.id.
-func (P *PDPV0IPNITask) anyLinkSecured(ctx context.Context, pdpPieceRefID int64) (bool, error) {
-	links, err := pieceacl.ByPDPPieceRefID(ctx, P.db, pdpPieceRefID)
-	if err != nil {
-		return false, err
-	}
-	if pieceacl.AnySecured(links) {
-		return true, nil
-	}
-	for _, link := range links {
-		if link.ACL.Valid {
-			continue
-		}
-		if P.resolveACL == nil {
-			return false, xerrors.Errorf("data set %d acl is unresolved and no resolver is configured", link.ID)
-		}
-		secured, err := P.resolveACL(ctx, uint64(link.ID))
+// insertSignedAd chains adv onto prev and inserts it when ipni_head is still prev.
+// The caller has set Provider, Addresses, Entries, ContextID, Metadata, and IsRm,
+// and holds the transaction. An empty prev is the provider's first advertisement.
+func insertSignedAd(tx *harmonydb.Tx, pkey crypto.PrivKey, prev string, adv *schema.Advertisement, pieceCIDV2, pieceCID string, pieceSize int64) (string, bool, error) {
+	adv.PreviousID = nil
+	if prev != "" {
+		prevCID, err := cid.Parse(prev)
 		if err != nil {
-			return false, err
+			return "", false, xerrors.Errorf("parsing previous CID: %w", err)
 		}
-		if secured {
-			return true, nil
-		}
+		adv.PreviousID = cidlink.Link{Cid: prevCID}
 	}
-	return false, nil
+	if err := adv.Sign(pkey); err != nil {
+		return "", false, xerrors.Errorf("signing the advertisement: %w", err)
+	}
+	if err := adv.Validate(); err != nil {
+		return "", false, xerrors.Errorf("validating the advertisement: %w", err)
+	}
+	adNode, err := adv.ToNode()
+	if err != nil {
+		return "", false, xerrors.Errorf("converting advertisement to node: %w", err)
+	}
+	ad, err := ipniculib.NodeToLink(adNode, schema.Linkproto)
+	if err != nil {
+		return "", false, xerrors.Errorf("converting advertisement to link: %w", err)
+	}
+	adCID := ad.(cidlink.Link).Cid.String()
+	var inserted bool
+	err = tx.QueryRow(`SELECT insert_ad_and_update_head_checked($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+		adCID, adv.ContextID, adv.Metadata, pieceCIDV2, pieceCID, pieceSize, adv.IsRm, adv.Provider, strings.Join(adv.Addresses, "|"),
+		adv.Signature, adv.Entries.String(), nullableText(prev)).Scan(&inserted)
+	if err != nil {
+		return "", false, xerrors.Errorf("adding advertisement to the database: %w", err)
+	}
+	return adCID, inserted, nil
 }
 
 func (P *PDPV0IPNITask) recordCompletion(tx *harmonydb.Tx, taskID harmonytask.TaskID, id int64) error {
@@ -409,6 +415,14 @@ func (P *PDPV0IPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTa
 	}
 	if n > 0 {
 		ilog.Infow("reclaimed stranded PDP IPNI piecerefs", "count", n)
+	}
+
+	n, err = P.requeueLegacyPrivateAds(ctx)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		ilog.Infow("requeued legacy encrypted IPNI ads", "count", n)
 	}
 
 	// schedule submits
@@ -459,6 +473,45 @@ func (P *PDPV0IPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTa
 }
 
 func (P *PDPV0IPNITask) Adder(taskFunc harmonytask.AddTaskFunc) {}
+
+// legacyEncryptedContextByte is PDP_IPNI_FLAG_PAYLOAD|PDP_IPNI_FLAG_ENCRYPTED.
+// ipni_legacy_encrypted_context uses the same literal.
+const legacyEncryptedContextByte = int(types.PDP_IPNI_FLAG_PAYLOAD | types.PDP_IPNI_FLAG_ENCRYPTED)
+
+// requeueLegacyPrivateAds marks piecerefs whose latest ad still has the encrypted
+// ContextID byte so the task publishes one removal and one replacement.
+// A migrated piece's latest ad drops that byte, so it no longer matches.
+func (P *PDPV0IPNITask) requeueLegacyPrivateAds(ctx context.Context) (int, error) {
+	// $1 is legacyEncryptedContextByte, the same flags byte as ipni_legacy_encrypted_context.
+	n, err := P.db.Exec(ctx, `
+		WITH legacy AS (
+			SELECT piece_cid, piece_size, max(order_number) AS order_number
+			FROM ipni
+			WHERE is_rm = FALSE
+			  AND octet_length(context_id) >= 1
+			  AND get_byte(context_id, 0) = $1
+			GROUP BY piece_cid, piece_size
+		)
+		UPDATE pdp_piecerefs pr
+		SET needs_ipni = TRUE
+		FROM parked_piece_refs ppr, parked_pieces pp, legacy l
+		WHERE pr.piece_ref = ppr.ref_id
+		  AND pp.id = ppr.piece_id
+		  AND l.piece_cid = pr.piece_cid
+		  AND l.piece_size = pp.piece_padded_size
+		  AND pr.needs_ipni = FALSE
+		  AND pr.ipni_task_id IS NULL
+		  AND NOT EXISTS (
+			SELECT 1 FROM ipni newer
+			WHERE newer.piece_cid = l.piece_cid
+			  AND newer.piece_size = l.piece_size
+			  AND newer.order_number > l.order_number
+		  )`, legacyEncryptedContextByte)
+	if err != nil {
+		return 0, xerrors.Errorf("requeueing legacy encrypted IPNI ads: %w", err)
+	}
+	return n, nil
+}
 
 // The ipni provider key for pdp is at PDP_v0_SP_ID
 func PDPInitProvider(tx *harmonydb.Tx) (peer.ID, error) {

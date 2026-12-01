@@ -8,9 +8,10 @@ Status: implemented on this branch.
 
 Shipped here:
 - `market/ipni/types`: `PieceSecure` Metadata protocol (`0x3F0001`), `BuildPieceMetadata`, `MetadataIsSecure`, `DecideIPNISecure`, `PieceAdIsPrivate`
-- PDP v0 announce: secure Metadata from `acl-pieces` (ACL fallback when unplaced); ContextID no longer sets `ENCRYPTED`
+- PDP v0 announce: secure Metadata from `acl-pieces` (unplaced fallback is `EverySecured`, same as indexing); ContextID no longer sets `ENCRYPTED`
+- Legacy private ads (`flags=0x03`) are requeued once: one removal of that ContextID, then one replacement with payload-only ContextID and `PieceSecure`
 - Serve-chunker: dual-read Metadata then legacy ContextID
-- Piece info UI: lookup ads by `piece_cid_v2`
+- Piece info UI: latest non-removal ad by `piece_cid_v2`
 
 ## Goal
 
@@ -119,19 +120,19 @@ Same private-index branch as today.
 `PDPV0IPNITask` needs hash-space visibility (inject `CachedPieceReader` / `PieceInSpaces`, or a narrow interface). Decision order:
 
 1. `inACL` from `PieceInSpaces` → secure Metadata.
-2. Else if unplaced → ACL resolve path (current logic) → secure Metadata.
+2. Else if unplaced → `EverySecured` (every link already has `acl = 1`; NULL is not secured and is not resolved from chain) → secure Metadata.
 3. Else public Metadata only.
 
-Private vs public hash-range selection for chunking follows the same secure boolean.
+Private-index chunking matches indexing: `open-pieces` uses the public index; acl-only and unplaced-every-secured use the private index.
 
 ## Migration
 
 | Concern | Approach |
 | --- | --- |
-| Existing ads with ENCRYPTED in ContextID | Dual-read forever-or-until-republish; do not require immediate RM |
-| ContextID identity change | New ads omit ENCRYPTED bit → ContextID matches non-encrypted payload ContextID for the same piece. Spec: same ContextID + new Metadata updates indexed metadata. Avoid publishing a second ContextID family for the same piece |
-| Already-published secured ContextIDs (`flags=0x03`) | Distinct ContextID from public (`0x01`). Optional follow-up: RM old encrypted ContextID and republish under payload-only ContextID + secure Metadata so indexer state converges |
-| UI lookup | `web/api/webrpc/market_common.go` searches ContextIDs with flags `0` and `PAYLOAD` only, so encrypted ads are missed today. After the move, payload-only ContextID is findable; until then, also search Metadata / ENCRYPTED ContextIDs |
+| Existing ads with ENCRYPTED in ContextID | Serve still dual-reads. The IPNI task requeues a piece whose latest ad is `flags=0x03` and publishes one removal plus one replacement |
+| ContextID identity change | New ads and the replacement omit the ENCRYPTED bit. The removal drops the old ContextID so the indexer does not keep both |
+| Already-published secured ContextIDs (`flags=0x03`) | Removed, then republished under the payload-only ContextID with secure Metadata. Pieces are not re-evaluated later; they do not move between spaces |
+| UI lookup | Piece info returns the latest non-removal ad for `piece_cid_v2` |
 | PDP v1 / market paths | Out of scope for first change unless they gain acl-pieces semantics; only PDP v0 sets ENCRYPTED today |
 
 ## Implementation sketch (ordered)
@@ -156,9 +157,10 @@ Private vs public hash-range selection for chunking follows the same secure bool
    - Fix piece-info IPNI ad lookup to not depend on ENCRYPTED ContextID variants.
    - Surface secure from Metadata when displaying ad details if useful.
 
-5. **Optional cleanup**
-   - Republish / RM path to retire legacy encrypted ContextIDs.
-   - Deprecate writing `PDP_IPNI_FLAG_ENCRYPTED`; keep read support.
+5. **Legacy private ads**
+   - Requeue piecerefs whose latest ad has context flags `0x03`.
+   - Publish one removal of that ContextID and one replacement (payload ContextID, `PieceSecure`, private index).
+   - Keep reading `PDP_IPNI_FLAG_ENCRYPTED`; do not write it.
 
 6. **Verification**
    - Unit: types, Metadata helpers, `encryptedPieceContext` dual-read.
@@ -177,7 +179,7 @@ Private vs public hash-range selection for chunking follows the same secure bool
 - **Wrong secure source:** tying Metadata only to dataset ACL while product intent is acl-pieces can disagree for mixed or mid-placement pieces. Prefer `PieceInSpaces`.
 - **ContextID fork:** publishing new Metadata under a new ContextID without RM leaves dual indexer records. Prefer stable payload-only ContextID + Metadata update semantics.
 - **Multicodec collision:** pick a clearly private/experimental code until upstreamed.
-- **AnySecured vs EverySecured:** placement/IPNI historically use AnySecured; indexing private skip uses EverySecured when unplaced. Document which boolean the announce fallback uses (recommend AnySecured to match Place).
+- **AnySecured vs EverySecured:** placement still uses AnySecured. The unplaced announce fallback uses EverySecured, matching indexing, so the task reads the index that was written. NULL acl is not resolved from chain on this path.
 
 ## Recommended first PR scope
 
