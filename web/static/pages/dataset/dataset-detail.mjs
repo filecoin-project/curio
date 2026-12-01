@@ -143,6 +143,8 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
     paymentsError: { type: String },
     interactionsStatus: { type: String },
     interactionsError: { type: String },
+    income: { type: Object },
+    incomeStatus: { type: String },
     confirmOpen: { type: Boolean },
     deleteBusy: { type: Boolean },
     deleteError: { type: String },
@@ -161,6 +163,8 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
     this.paymentsError = null
     this.interactionsStatus = 'idle'
     this.interactionsError = null
+    this.income = null
+    this.incomeStatus = 'idle'
     this.confirmOpen = false
     this.deleteBusy = false
     this.deleteError = null
@@ -239,9 +243,19 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
       return
     }
 
-    // Late-populate chain payments + interactions in parallel.
+    // Late-populate chain payments, income + interactions in parallel.
     this.paymentsStatus = 'loading'
     this.interactionsStatus = 'loading'
+    this.incomeStatus = 'loading'
+
+    // Without income records there is nothing to show, whatever the cause.
+    const incomeP = RPCCall('PDPDataSetIncome', [numId])
+      .then((income) => { this.income = income })
+      .catch((e) => {
+        console.warn('Dataset income load failed:', e)
+        this.income = null
+      })
+      .finally(() => { this.incomeStatus = 'ready' })
 
     const paymentsP = RPCCall('PDPDataSetPayments', [numId])
       .then((payments) => {
@@ -268,7 +282,7 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         this.interactionsStatus = 'error'
       })
 
-    await Promise.allSettled([paymentsP, interactionsP, deletionP])
+    await Promise.allSettled([paymentsP, interactionsP, incomeP, deletionP])
   }
 
   static styles = css``
@@ -465,6 +479,9 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
     const proven = p?.provenThisPeriod
     const paymentsLoading = this.paymentsStatus === 'loading'
     const interactionsLoading = this.interactionsStatus === 'loading'
+    const income = this.income
+    const incomeLoading = this.incomeStatus === 'loading'
+    const recorded = !!income?.recordedSince
     const head = d.headEpoch ?? p?.headEpoch
     const provingNote = statusSummary(d, proven)
     const deleting = this.deletion
@@ -569,6 +586,18 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
       <div class="info-block income-block">
         <h2>Income</h2>
         <div class="income-metrics">
+          <div>
+            <div class="metric-label">Recorded income</div>
+            <div class="metric">${maybeLoading(incomeLoading, recorded
+              ? html`${income.recordedIncome}<span class="metric-unit">USDFC</span>`
+              : '—')}</div>
+            ${incomeLoading ? '' : html`
+              <p class="section-note muted">${recorded ? `After fees · since ${shortDate(income.recordedSince)}` : 'Not recorded yet'}</p>
+            `}
+            ${recorded && income.missingPeriods > 0 ? html`
+              <p class="section-note muted">May be incomplete: ${income.missingPeriods} gap${income.missingPeriods === 1 ? '' : 's'} in the record</p>
+            ` : ''}
+          </div>
           <div>
             <div class="metric-label">Income per month</div>
             <div class="metric">${maybeLoading(paymentsLoading, p?.monthlyIncome
