@@ -18,6 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       # On public repositories, RunsOn reads image aliases from the default branch.
+      # Read the AMI ID from the checkout so AMI-update PRs test the proposed image before merging.
       - name: Resolve Curio AMI from checkout
         id: curio-ami
         shell: bash
