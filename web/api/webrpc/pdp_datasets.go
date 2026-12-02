@@ -79,10 +79,13 @@ type PDPDataSetPayments struct {
 	PdpRailID         string `json:"pdpRailId"`
 	PdpEndEpoch       string `json:"pdpEndEpoch"`
 	PaymentsRemaining *int64 `json:"paymentsRemaining,omitempty"`
-	AvailableFunds    string `json:"availableFunds"`
-	FundedUntilEpoch  string `json:"fundedUntilEpoch"`
-	LockupPeriod      string `json:"lockupPeriod"`
-	PaymentRate       string `json:"paymentRate"`
+	// FundingUnbounded is set when the payer's funded-until epoch is the chain
+	// sentinel for funds that do not run out. PaymentsRemaining is then unset.
+	FundingUnbounded bool   `json:"fundingUnbounded,omitempty"`
+	AvailableFunds   string `json:"availableFunds"`
+	FundedUntilEpoch string `json:"fundedUntilEpoch"`
+	LockupPeriod     string `json:"lockupPeriod"`
+	PaymentRate      string `json:"paymentRate"`
 	// MonthlyIncome is PaymentRate over 30 days in USDFC, before fees.
 	MonthlyIncome string `json:"monthlyIncome,omitempty"`
 	// FundedDays is whole days until FundedUntilEpoch, unset when the payer's funds have no end.
@@ -478,6 +481,27 @@ func monthlyIncome(rail filecoinpayment.PaymentsRailView, head int64) string {
 // turned into a date without overflowing time.Duration.
 const MAX_DATED_EPOCHS = int64(math.MaxInt64 / (time.Duration(build.BlockDelaySecs) * time.Second))
 
+// fundsHaveNoEnd reports the chain sentinel for a payer whose funds do not run
+// out: funded-until is set and does not fit in an int64.
+func fundsHaveNoEnd(fundedUntil *big.Int) bool {
+	return fundedUntil != nil && !fundedUntil.IsInt64()
+}
+
+// paymentsRemaining counts whole lockup periods from head until fundedUntil.
+// It returns nil when fundedUntil or lockup is missing, lockup is not a
+// positive int64, head is unknown, or fundedUntil is not an int64.
+func paymentsRemaining(fundedUntil, lockup *big.Int, head int64) *int64 {
+	if fundedUntil == nil || !fundedUntil.IsInt64() || lockup == nil || !lockup.IsInt64() || lockup.Sign() <= 0 || head <= 0 {
+		return nil
+	}
+	remaining := fundedUntil.Int64() - head
+	if remaining < 0 {
+		remaining = 0
+	}
+	left := remaining / lockup.Int64()
+	return &left
+}
+
 // fundedDays returns the whole days left until fundedUntil, or nil when the
 // epoch is too far out to date, as it is for a payer whose funds have no end.
 func fundedDays(fundedUntil *big.Int, head int64) *int64 {
@@ -568,24 +592,16 @@ func (a *WebRPC) enrichDataSetFWSS(ctx context.Context, id int64, out *PDPDataSe
 	if acct.AvailableFunds != nil {
 		out.AvailableFunds = formatUsdfc(acct.AvailableFunds)
 	}
-	if acct.FundedUntilEpoch != nil {
+	if fundsHaveNoEnd(acct.FundedUntilEpoch) {
+		out.FundingUnbounded = true
+	} else if acct.FundedUntilEpoch != nil {
 		out.FundedUntilEpoch = acct.FundedUntilEpoch.String()
 		out.FundedDays = fundedDays(acct.FundedUntilEpoch, out.HeadEpoch)
 		if out.FundedDays != nil {
 			blockDelay := time.Duration(build.BlockDelaySecs) * time.Second
 			out.FundedUntilAt = epochToCalendarTime(a.chainHeadTime(ctx), out.HeadEpoch, acct.FundedUntilEpoch.Int64(), blockDelay)
 		}
-	}
-
-	if acct.FundedUntilEpoch != nil && rail.LockupPeriod != nil && rail.LockupPeriod.Sign() > 0 {
-		head := big.NewInt(out.HeadEpoch)
-		remainingEpochs := new(big.Int).Sub(acct.FundedUntilEpoch, head)
-		if remainingEpochs.Sign() < 0 {
-			remainingEpochs = big.NewInt(0)
-		}
-		paymentsLeft := new(big.Int).Div(remainingEpochs, rail.LockupPeriod)
-		v := paymentsLeft.Int64()
-		out.PaymentsRemaining = &v
+		out.PaymentsRemaining = paymentsRemaining(acct.FundedUntilEpoch, rail.LockupPeriod, out.HeadEpoch)
 	}
 }
 

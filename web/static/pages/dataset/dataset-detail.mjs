@@ -21,6 +21,17 @@ function maybeLoading(loading, value) {
   return loading ? loadingSpinner() : value
 }
 
+function paymentsRemainingLabel(p) {
+  if (p?.fundingUnbounded) return 'No end'
+  if (p?.paymentsRemaining != null) return p.paymentsRemaining
+  return '—'
+}
+
+function fundedUntilLabel(p) {
+  if (p?.fundingUnbounded) return 'No end'
+  return p?.fundedUntilEpoch || '—'
+}
+
 function statusTone(status) {
   switch (status) {
     case 'unrecoverable':
@@ -116,6 +127,10 @@ function daysLabel(days) {
 
 function deletionInProgress(atRisk) {
   return atRisk?.status === 'terminating' || atRisk?.status === 'pending_delete'
+}
+
+function datasetTitle(id) {
+  return id ? `Dataset ${id}` : 'Dataset'
 }
 
 function deleteConsequence(atRisk, payments) {
@@ -461,7 +476,7 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         ${this.renderHead()}
         <div class="top-line">
           <a class="back" href="/pages/datasets/">← DataSets</a>
-          <h1 class="title">DataSet</h1>
+          <h1 class="title">${datasetTitle(new URLSearchParams(window.location.search).get('id'))}</h1>
         </div>
         ${renderDeletionBlock(this.deletion, null)}
         <p class="err">${this.loadError}</p>
@@ -502,7 +517,7 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
 
       <div class="top-line">
         <a class="back" href="/pages/datasets/">← DataSets</a>
-        <h1 class="title">DataSet</h1>
+        <h1 class="title">${datasetTitle(d.id)}</h1>
         ${d.exploreUrl ? html`<a class="back" href="${d.exploreUrl}" target="_blank" rel="noopener noreferrer">Explore pieces ↗</a>` : ''}
       </div>
 
@@ -537,12 +552,12 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
           ${paymentsLoading ? html`<p class="section-note">${loadingSpinner({ label: 'Loading from chain', size: 'sm' })}</p>` : ''}
           ${this.paymentsError && !paymentsLoading ? html`<p class="section-note err">${this.paymentsError}</p>` : ''}
           <div class="metric-label">Payments remaining</div>
-          <div class="metric">${maybeLoading(paymentsLoading, p?.paymentsRemaining != null ? p.paymentsRemaining : '—')}</div>
+          <div class="metric">${maybeLoading(paymentsLoading, paymentsRemainingLabel(p))}</div>
           <dl class="kv">
             <dt>Payer wallet</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.payer || '—')}</dd>
             <dt>Payee</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.payee || '—')}</dd>
             <dt>Available funds</dt><dd class="mono">${maybeLoading(paymentsLoading, `${p?.availableFunds || '—'} USDFC`)}</dd>
-            <dt>Funded until</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.fundedUntilEpoch || '—')}</dd>
+            <dt>Funded until</dt><dd class="mono">${maybeLoading(paymentsLoading, fundedUntilLabel(p))}</dd>
             <dt>Lockup period</dt><dd class="mono">${maybeLoading(paymentsLoading, `${p?.lockupPeriod || '—'} epochs`)}</dd>
             <dt>Payment rate</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.paymentRate || '—')}</dd>
             <dt>PDP rail</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.pdpRailId || '—')}</dd>
