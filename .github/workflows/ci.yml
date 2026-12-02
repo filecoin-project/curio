@@ -39,6 +39,9 @@ jobs:
       - name: Run actionlint
         run: actionlint -shellcheck= -pyflakes=
 
+      - name: Test Curio AMI maintenance
+        run: python3 -B scripts/ci-scripts/test_maintain_ci_images.py
+
       - name: Check shouldtest profiles are referenced in CI
         run: go test ./shouldtest/... -run TestRepoCIRegistry -count=1
 

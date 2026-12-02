@@ -3,10 +3,8 @@ name: Validate Curio Packer template
 on:
   pull_request:
     paths:
-      - .github/workflows/build-ami.yml
       - .github/workflows/validate-curio-packer.yml
       - scripts/ci-scripts/curio.pkr.hcl
-      - scripts/ci-scripts/provision-ci-image.sh
 
 permissions:
   contents: read

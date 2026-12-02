@@ -14,10 +14,10 @@ BUILD_NAME = re.compile(rf"{BUILD_PREFIX}[0-9]+-[0-9]+")
 IMAGE_CONFIG = ".github/runs-on.yml"
 
 
-def aws(*args):
+def aws(*args, timeout=None):
     output = subprocess.check_output(
         ["aws", "--region", os.environ["BUILD_REGION"], "--output", "json", *args],
-        text=True,
+        text=True, timeout=timeout,
     )
     return json.loads(output) if output else {}
 
@@ -60,16 +60,23 @@ def clean_temporary_resources(name, cutoff):
         instance["InstanceId"] for instance in instances
         if instance["State"]["Name"] != "shutting-down"
     ]
+    failed_resources = set()
     if instance_ids:
         print(f"Terminating temporary build instances: {', '.join(instance_ids)}", flush=True)
-        aws("ec2", "terminate-instances", "--instance-ids", *instance_ids)
+        try:
+            aws("ec2", "terminate-instances", "--instance-ids", *instance_ids, timeout=30)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            failed_resources.update(instance_ids)
 
-    # A previous attempt may already have issued the termination request.
-    if instances:
-        aws("ec2", "wait", "instance-terminated", "--instance-ids",
-            *(instance["InstanceId"] for instance in instances))
+    # Leave time for security group and key pair cleanup in the fallback step.
+    waiting_ids = [instance["InstanceId"] for instance in instances]
+    if waiting_ids:
+        try:
+            aws("ec2", "wait", "instance-terminated", "--instance-ids", *waiting_ids, timeout=150)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            print(f"Could not confirm instance termination: {', '.join(waiting_ids)}", flush=True)
+            failed_resources.update(waiting_ids)
 
-    failed_deletions = []
     for group in aws("ec2", "describe-security-groups", "--filters", *filters)["SecurityGroups"]:
         if is_build_resource(group, name, cutoff):
             group_id = group["GroupId"]
@@ -77,7 +84,7 @@ def clean_temporary_resources(name, cutoff):
             try:
                 aws("ec2", "delete-security-group", "--group-id", group_id)
             except subprocess.CalledProcessError:
-                failed_deletions.append(group_id)
+                failed_resources.add(group_id)
 
     for key in aws("ec2", "describe-key-pairs", "--filters", *filters)["KeyPairs"]:
         if is_build_resource(key, name, cutoff):
@@ -86,10 +93,10 @@ def clean_temporary_resources(name, cutoff):
             try:
                 aws("ec2", "delete-key-pair", "--key-pair-id", key_id)
             except subprocess.CalledProcessError:
-                failed_deletions.append(key_id)
+                failed_resources.add(key_id)
 
-    if failed_deletions:
-        raise SystemExit(f"Could not remove temporary build resources: {', '.join(failed_deletions)}")
+    if failed_resources:
+        raise SystemExit(f"Could not confirm removal of temporary build resources: {', '.join(sorted(failed_resources))}")
 
 
 def referenced_amis():
@@ -114,12 +121,14 @@ def referenced_amis():
         ).strip():
             continue
         config = subprocess.check_output(["git", "show", f"{ref}:{IMAGE_CONFIG}"], text=True)
-        ami_id = subprocess.run(
+        result = subprocess.run(
             ["yq", "-er", '.images.curio.ami | select(tag == "!!str")', "-"],
-            check=True, input=config, capture_output=True, text=True,
-        ).stdout.strip()
-        if not re.fullmatch(r"ami-[a-f0-9]+", ami_id):
-            raise SystemExit(f"Invalid Curio AMI ID in {ref}:{IMAGE_CONFIG}.")
+            input=config, capture_output=True, text=True,
+        )
+        ami_id = result.stdout.strip()
+        if result.returncode != 0 or not re.fullmatch(r"ami-[a-f0-9]+", ami_id):
+            print(f"::warning::Skipping invalid Curio AMI ID in {ref}:{IMAGE_CONFIG}.", flush=True)
+            continue
         protected.add(ami_id)
     return protected
 

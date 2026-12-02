@@ -11,7 +11,7 @@ set -Eeuo pipefail
 # - Architecture: x86_64
 # - YugabyteDB version: 2025.2.7.0-b107
 # - PostgreSQL version: 18
-# - Install path: /usr/local/yugabyte
+# - Install path: /opt/yugabyte
 # - Base dir: /var/lib/yugabytedb
 # - User/group: yugabyte:yugabyte
 # - Service name: yugabytedb.service
