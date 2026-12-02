@@ -147,6 +147,16 @@ func (p *PDPService) handleTerminateDataSet(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	live, err := p.dataSetLive(ctx, dataSetID)
+	if err != nil {
+		httpServerError(w, http.StatusInternalServerError, "Failed to check data set state", err)
+		return
+	}
+	if !live {
+		http.Error(w, "Data set is already deleted on chain", http.StatusNotFound)
+		return
+	}
+
 	fwssAddr := contract.ContractAddresses().AllowedPublicRecordKeepers.FWSService
 	supported, err := FWSS.SupportsClientTermination(contract.EthCallOpts(ctx), fwssAddr, p.ethClient)
 	if err != nil {
@@ -273,6 +283,14 @@ func (p *PDPService) getDataSetService(ctx context.Context, dataSetID uint64) (s
 		WHERE id = $1
 	`, dataSetID).Scan(&service)
 	return service, err
+}
+
+func (p *PDPService) dataSetLive(ctx context.Context, dataSetID uint64) (bool, error) {
+	verifier, err := contract.NewPDPVerifier(contract.ContractAddresses().PDPVerifier, p.ethClient)
+	if err != nil {
+		return false, err
+	}
+	return verifier.DataSetLive(contract.EthCallOpts(ctx), new(big.Int).SetUint64(dataSetID))
 }
 
 func (p *PDPService) getFWSSServiceTerminationEpoch(ctx context.Context, dataSetID uint64) (int64, bool, error) {

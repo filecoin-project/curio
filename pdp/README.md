@@ -481,7 +481,7 @@ Uploads complete synchronously. A `204 No Content` response from the known-CID P
 #### Errors
 - `400 Bad Request`: Invalid request body, missing fields, invalid extraData format, missing or empty extra data
 - `401 Unauthorized`: Missing or invalid JWT token.
-- `404 Not Found`: Data set not found
+- `404 Not Found`: Data set not found, or already deleted on chain
 - `409 Conflict`: Termination already in progress or complete
   - **Response Body:**
     ```json
