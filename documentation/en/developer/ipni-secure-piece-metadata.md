@@ -7,9 +7,9 @@ description: Plan to move the PDP IPNI secure flag from ContextID into per-piece
 Status: implemented on this branch.
 
 Shipped here:
-- `market/ipni/types`: secure Metadata is `0x0922` (`0x0920` plus 2, not in the multicodec table); public stays `transport-ipfs-gateway-http` (`0x0920`). Helpers: `BuildPieceMetadata`, `MetadataIsSecure`, `DecideIPNISecure`, `PieceAdIsPrivate`
-- PDP v0 announce: secure Metadata from `acl-pieces` (unplaced fallback is `EverySecured`, same as indexing); ContextID no longer sets `ENCRYPTED`
-- Legacy private ads (`flags=0x03`) are requeued once: one removal of that ContextID, then one replacement with payload-only ContextID and `0x0922`
+- `market/ipni/types`: a private piece ad uses metadata `0x0922` (`0x0920` plus 2, not in the multicodec table) and does not include `0x0920`. Public payload ads stay `transport-ipfs-gateway-http` (`0x0920`). Helpers: `BuildPieceMetadata`, `MetadataIsSecure`, `DecideIPNISecure`, `PieceAdIsPrivate`
+- PDP v0 announce: private piece ads come from `acl-pieces` after placement. A piece in neither hash space is released and scheduled again after one minute. ContextID no longer sets `ENCRYPTED`
+- Legacy private ads (`flags=0x03`) are requeued once: one removal of that ContextID, then one replacement whose only entry is the piece CID, whose address path is `/download`, and whose metadata is `0x0922`
 - Serve-chunker: dual-read Metadata then legacy ContextID
 - Piece info UI: latest non-removal ad by `piece_cid_v2`
 
@@ -93,10 +93,10 @@ Fallback when not yet placed (mirroring indexing): if neither space has it, trea
 
 Publish one transport protocol:
 
-- Public payload ads: `transport-ipfs-gateway-http` (`0x0920`, `IpfsGatewayHttp`)
-- Secure ads: `0x0922` (`0x0920` plus 2)
+- Public payload ads: `transport-ipfs-gateway-http` (`0x0920`, `IpfsGatewayHttp`) on the host root. Entries are the public CAR index. `/ipfs/` serves them.
+- Private piece ads: metadata `0x0922` only, address path `/download`, and a single entry (the piece CID). These ads do not publish payload multihashes and do not include `0x0920`. A piece that is also in open-pieces stays a public payload ad.
 
-`0x0930` stays `transport-filecoin-piece-http` and is not the secure signal. `0x0922` is unassigned in the multicodec table. Presence of `0x0922` is the secure signal. There is no secure bit in ContextID.
+`0x0930` stays `transport-filecoin-piece-http` and is not the private signal. `0x0922` is unassigned in the multicodec table. Presence of `0x0922` means the provider has that piece at `/download/{pieceCid}`. There is no secure bit in ContextID.
 
 ### Serve / reconstruct
 
@@ -111,11 +111,11 @@ Same private-index branch as today.
 
 `PDPV0IPNITask` needs hash-space visibility (inject `CachedPieceReader` / `PieceInSpaces`, or a narrow interface). Decision order:
 
-1. `inACL` from `PieceInSpaces` → secure Metadata.
-2. Else if unplaced → `EverySecured` (every link already has `acl = 1`; NULL is not secured and is not resolved from chain) → secure Metadata.
-3. Else public Metadata only.
+1. `inACL` from `PieceInSpaces` and not `inOpen` → private piece ad.
+2. `inOpen` → public payload ad (`0x0920`), even when an ACL copy also exists.
+3. Neither space → placement has not finished. Clear the claim, set `ipni_not_before`, and let the scheduler try again. Do not read data-set ACL.
 
-Private-index chunking matches indexing: `open-pieces` uses the public index; acl-only and unplaced-every-secured use the private index.
+Private-index chunking is not used for the ad. A private ad is the piece CID only. Indexing still uses `EverySecured` as its own unplaced fallback.
 
 ## Migration
 
@@ -136,9 +136,10 @@ Private-index chunking matches indexing: `open-pieces` uses the public index; ac
 
 2. **Announce (`task_pdp_v0_ipni.go`)**
    - Inject space check.
-   - Set secure from acl-pieces (+ unplaced ACL fallback).
-   - Build Metadata via helper; ContextID without ENCRYPTED.
-   - Keep private index selection keyed off the same secure bool.
+   - Set the private announcement from acl-pieces once the piece is placed. A private piece publishes the piece CID only, on `/download`, with metadata `0x0922`.
+   - An unplaced piece is not announced. The claim is released until `ipni_not_before`.
+   - A public piece, including one that also has an ACL copy, keeps the payload index and `0x0920`.
+   - ContextID stays `0x01 || piece CID` and does not set ENCRYPTED.
 
 3. **Serve (`serve-chunker.go`)**
    - Load `metadata` with `context_id` (or latest row fields already available).
@@ -151,12 +152,12 @@ Private-index chunking matches indexing: `open-pieces` uses the public index; ac
 
 5. **Legacy private ads**
    - Requeue piecerefs whose latest ad has context flags `0x03`.
-   - Publish one removal of that ContextID and one replacement (payload ContextID, `0x0922`, private index).
+   - Publish one removal of that ContextID and one replacement (payload ContextID, piece-CID entry, `/download`, `0x0922`).
    - Keep reading `PDP_IPNI_FLAG_ENCRYPTED`; do not write it.
 
 6. **Verification**
    - Unit: types, Metadata helpers, `encryptedPieceContext` dual-read.
-   - Task-level: announce with acl-pieces piece produces Metadata secure bit and ContextID without ENCRYPTED; public piece unchanged transport Metadata.
+   - Task-level: an acl-pieces piece produces one piece-CID entry, address path `/download`, metadata `0x0922`, and a ContextID without ENCRYPTED. A public piece keeps `0x0920` and the payload index.
    - Serve reconstruct uses private index for both legacy and new forms.
    - No schema migration required (`ipni.metadata` / `context_id` already BYTEA).
 
@@ -168,17 +169,17 @@ Private-index chunking matches indexing: `open-pieces` uses the public index; ac
 
 ## Risks
 
-- **Wrong secure source:** tying Metadata only to dataset ACL while product intent is acl-pieces can disagree for mixed or mid-placement pieces. Prefer `PieceInSpaces`.
+- **Wrong secure source:** announcing before placement can disagree with the space Place eventually chooses. Wait for `PieceInSpaces` instead of reading data-set ACL.
 - **ContextID fork:** publishing new Metadata under a new ContextID without RM leaves dual indexer records. Prefer stable payload-only ContextID + Metadata update semantics.
 - **Multicodec collision:** pick a clearly private/experimental code until upstreamed.
-- **AnySecured vs EverySecured:** placement still uses AnySecured. The unplaced announce fallback uses EverySecured, matching indexing, so the task reads the index that was written. NULL acl is not resolved from chain on this path.
+- **AnySecured vs EverySecured:** placement uses AnySecured. Indexing still uses EverySecured when a piece is unplaced. Announce does not. It waits until the piece is in a hash space. NULL acl is not resolved from chain on this path.
 
 ## Recommended first PR scope
 
 Minimal vertical slice for PDP v0 only:
 
 1. Secure Metadata protocol + helpers + tests.
-2. Announce writes Metadata secure for acl-pieces (ACL fallback when unplaced); ContextID drops ENCRYPTED.
+2. Announce writes a private piece ad for acl-pieces after placement, and waits when the piece is in neither space. ContextID drops ENCRYPTED.
 3. Serve dual-reads Metadata and legacy ContextID.
 4. Fix piece-info ContextID lookup gap if cheap in the same PR.
 

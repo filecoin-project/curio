@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ipfs/go-cid"
+	"github.com/ipld/go-ipld-prime"
 	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
 	"github.com/ipni/go-libipni/ingest/schema"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -29,7 +30,6 @@ import (
 	"github.com/filecoin-project/curio/market/ipni/chunker"
 	"github.com/filecoin-project/curio/market/ipni/ipniculib"
 	"github.com/filecoin-project/curio/market/ipni/types"
-	"github.com/filecoin-project/curio/pdp/pieceacl"
 	"github.com/filecoin-project/curio/tasks/tasknames"
 )
 
@@ -40,6 +40,15 @@ type PieceSpaceChecker interface {
 
 const (
 	PDP_v0_SP_ID = -2 // This is the SP ID for PDP in the IPNI table
+
+	// privatePieceHTTPPath is the ACL retrieval route. Public ads leave the URL
+	// path empty so clients use /ipfs/. This is market/retrieval's /download/
+	// prefix without the trailing slash, so a client appends /{pieceCid}.
+	privatePieceHTTPPath = "/download"
+
+	// unplacedIPNIWait is how long schedule leaves an unplaced piece alone.
+	// Placement has not chosen open-pieces or acl-pieces yet.
+	unplacedIPNIWait = time.Minute
 )
 
 type PDPV0IPNITask struct {
@@ -129,22 +138,29 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		return true, nil
 	}
 
-	var secureMeta, privateIndex bool
+	var privateIndex bool
 	if legacy {
-		secureMeta, privateIndex = true, true
+		privateIndex = true
 	} else {
-		secureMeta, privateIndex, err = P.pieceSecure(ctx, pcidV2, task.ID)
+		var unplaced bool
+		_, privateIndex, unplaced, err = P.pieceSecure(ctx, pcidV2)
 		if err != nil {
 			return false, err
 		}
+		if unplaced {
+			return P.deferUnplaced(ctx, taskID, task.ID, task.PieceCID)
+		}
 	}
 
-	md, err := types.BuildPieceMetadata(secureMeta)
+	// Private pieces are not served on /ipfs/. The ad says the provider has the
+	// piece, on /download, with metadata 0x0922. Public pieces keep 0x0920 and
+	// the payload index, including when an ACL copy also exists.
+	md, err := types.BuildPieceMetadata(privateIndex)
 	if err != nil {
 		return false, xerrors.Errorf("marshaling metadata: %w", err)
 	}
 
-	// ContextID carries piece identity + payload bit only. Secure lives in Metadata.
+	// ContextID stays flags 0x01 plus the piece CID so an ACL change updates one record.
 	pi := &types.PdpIpniContext{
 		PieceCID: pcidV2,
 		Flags:    types.PDP_IPNI_FLAG_PAYLOAD,
@@ -155,60 +171,14 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		return false, xerrors.Errorf("marshaling piece info: %w", err)
 	}
 
-	hashRange := P.idx.GetPieceHashRange
-	if privateIndex {
-		hashRange = P.idx.GetPrivatePieceHashRange
-	}
-
-	chk := chunker.NewInitialChunker()
-	offset := multihash.Multihash{0}
-	ostr := offset.String()
-
-	for {
-		// Get the next EntriesChunkSize+1 (16384+1) entries for chunking
-		// Use pcidv2 because indexStore resolves the appropriate v1 or v2 index
-		mhs, err := hashRange(ctx, pcidV2, offset, chunker.EntriesChunkSize+1, false)
-		if err != nil {
-			return false, xerrors.Errorf("getting piece hashes: %w", err)
-		}
-
-		if offset.String() == ostr && len(mhs) == 0 {
-			return false, xerrors.Errorf("no index record found for piece %s", pcidV2.String())
-		}
-
-		if len(mhs) <= chunker.EntriesChunkSize && len(mhs) > 0 {
-			// Send EntriesChunkSize (16384) or less entries for chunking
-			err = chk.Accept(mhs)
-			if err != nil {
-				return false, xerrors.Errorf("adding index to chunk: %w", err)
-			}
-			break
-		}
-
-		if len(mhs) == chunker.EntriesChunkSize+1 {
-			// Send EntriesChunkSize (16384) entries for chunking
-			err = chk.Accept(mhs[:len(mhs)-1])
-			if err != nil {
-				return false, xerrors.Errorf("adding index to chunk: %w", err)
-			}
-			// Use the last entry as the offset for the next iteration
-			offset = mhs[len(mhs)-1]
-			continue
-		}
-
-		return false, xerrors.Errorf("number of index records is not expected: %d", len(mhs))
-	}
-
-	// make sure we still own the task before writing to the database
-	if !stillOwned() {
-		return false, nil
-	}
-
 	// Note: Till now we were saving everything with pcid1 and from now on it would be pcid2
 	// server-chunker is backward compatible-aware so older pcid1 should still be served fine
-	lnk, err := chk.Finish(ctx, P.db, pcidV2, false)
+	lnk, err := P.chunkPieceEntries(ctx, pcidV2, privateIndex, stillOwned)
 	if err != nil {
-		return false, xerrors.Errorf("chunking CAR multihash iterator: %w", err)
+		return false, err
+	}
+	if lnk == nil {
+		return false, nil
 	}
 
 	for range ipniHeadCASRetries {
@@ -233,19 +203,23 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 			return false, xerrors.Errorf("unmarshaling private key: %w", err)
 		}
 
-		u, err := urlhelper.GetExternalURL(&P.cfg.HTTP)
+		host, err := urlhelper.GetExternalURL(&P.cfg.HTTP)
 		if err != nil {
 			return false, xerrors.Errorf("getting external URL for IPNI: %w", err)
 		}
-		addr, err := urlhelper.FromURLWithPort(u)
+		announce := *host
+		if privateIndex {
+			announce.Path = privatePieceHTTPPath
+		}
+		addr, err := urlhelper.FromURLWithPort(&announce)
 		if err != nil {
 			return false, xerrors.Errorf("converting URL to multiaddr: %w", err)
 		}
 		addrs := []string{addr.String()}
 		if legacy {
-			ilog.Infow("Replacing legacy encrypted IPNI ad", "piece", pi.PieceCID, "provider", task.Prov, "addr", addr.String(), "task", taskID)
+			ilog.Infow("Replacing legacy encrypted IPNI ad", "piece", pi.PieceCID, "provider", task.Prov, "addr", addr.String(), "task", taskID, "private", privateIndex)
 		} else {
-			ilog.Infow("Announcing piece to IPNI", "piece", pi.PieceCID, "provider", task.Prov, "addr", addr.String(), "task", taskID)
+			ilog.Infow("Announcing piece to IPNI", "piece", pi.PieceCID, "provider", task.Prov, "addr", addr.String(), "task", taskID, "private", privateIndex)
 		}
 
 		var publicMD []byte
@@ -260,13 +234,17 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 			chainPrev := prev
 			if legacy {
 				// Removal retires the encrypted ContextID. The replacement below is the fixed ad.
+				rmAddr, err := urlhelper.FromURLWithPort(host)
+				if err != nil {
+					return false, xerrors.Errorf("converting removal URL to multiaddr: %w", err)
+				}
 				rm := schema.Advertisement{
 					Provider:  task.Prov,
 					Entries:   schema.NoEntries,
 					ContextID: latestCtx,
 					Metadata:  publicMD,
 					IsRm:      true,
-					Addresses: addrs,
+					Addresses: []string{rmAddr.String()},
 				}
 				rmCID, inserted, err := insertSignedAd(tx, pkey, chainPrev, &rm, pcidV2.String(), task.PieceCID, task.Size)
 				if err != nil {
@@ -311,30 +289,103 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 	return false, xerrors.Errorf("failed to publish piece to IPNI after %d attempts", ipniHeadCASRetries)
 }
 
-// pieceSecure decides Metadata secure and private-index chunking for pcidV2.
-// Secure Metadata follows acl-pieces membership. When the piece is in neither
-// space, both flags follow indexing: every linked data set already has acl = 1.
-// NULL acl is not secured and is not resolved from chain. The caller passes a
-// piece CID v2 and the pdp_piecerefs.id used for the ACL link lookup.
-func (P *PDPV0IPNITask) pieceSecure(ctx context.Context, pcidV2 cid.Cid, pdpPieceRefID int64) (secureMeta, privateIndex bool, err error) {
-	var inOpen, inACL bool
-	if P.spaces != nil {
-		inOpen, inACL, err = P.spaces.PieceInSpaces(ctx, pcidV2)
-		if err != nil {
-			return false, false, xerrors.Errorf("checking piece hash spaces: %w", err)
+// chunkPieceEntries builds the advertisement entries for pcidV2.
+// When private is set, the only entry is the piece CID and the chunk is marked
+// as a piece announcement. Otherwise the entries are the public payload index.
+// A nil link with a nil error means the caller lost task ownership before the write.
+func (P *PDPV0IPNITask) chunkPieceEntries(ctx context.Context, pcidV2 cid.Cid, private bool, stillOwned func() bool) (ipld.Link, error) {
+	chk := chunker.NewInitialChunker()
+	if private {
+		if err := chk.Accept([]multihash.Multihash{pcidV2.Hash()}); err != nil {
+			return nil, xerrors.Errorf("adding private piece CID to chunk: %w", err)
 		}
+	} else if err := chunkPublicPayload(ctx, chk, pcidV2, P.idx.GetPieceHashRange); err != nil {
+		return nil, err
 	}
-	unplaced := !inOpen && !inACL
-	var unplacedRestricted bool
-	if unplaced {
-		links, err := pieceacl.ByPDPPieceRefID(ctx, P.db, pdpPieceRefID)
+
+	if !stillOwned() {
+		return nil, nil
+	}
+
+	lnk, err := chk.Finish(ctx, P.db, pcidV2, private)
+	if err != nil {
+		return nil, xerrors.Errorf("chunking IPNI entries: %w", err)
+	}
+	return lnk, nil
+}
+
+// chunkPublicPayload feeds the public CAR index into chk, one entries chunk at a time.
+// The caller passes a piece CID v2 and the public hash-range reader. An empty index is an error.
+func chunkPublicPayload(ctx context.Context, chk *chunker.InitialChunker, pcidV2 cid.Cid, hashRange func(context.Context, cid.Cid, multihash.Multihash, int64, bool) ([]multihash.Multihash, error)) error {
+	offset := multihash.Multihash{0}
+	ostr := offset.String()
+
+	for {
+		mhs, err := hashRange(ctx, pcidV2, offset, chunker.EntriesChunkSize+1, false)
 		if err != nil {
-			return false, false, err
+			return xerrors.Errorf("getting piece hashes: %w", err)
 		}
-		unplacedRestricted = pieceacl.EverySecured(links)
+
+		if offset.String() == ostr && len(mhs) == 0 {
+			return xerrors.Errorf("no index record found for piece %s", pcidV2.String())
+		}
+
+		if len(mhs) <= chunker.EntriesChunkSize && len(mhs) > 0 {
+			if err = chk.Accept(mhs); err != nil {
+				return xerrors.Errorf("adding index to chunk: %w", err)
+			}
+			return nil
+		}
+
+		if len(mhs) == chunker.EntriesChunkSize+1 {
+			if err = chk.Accept(mhs[:len(mhs)-1]); err != nil {
+				return xerrors.Errorf("adding index to chunk: %w", err)
+			}
+			offset = mhs[len(mhs)-1]
+			continue
+		}
+
+		return xerrors.Errorf("number of index records is not expected: %d", len(mhs))
 	}
-	secureMeta, privateIndex = types.DecideIPNISecure(inOpen, inACL, unplacedRestricted)
-	return secureMeta, privateIndex, nil
+}
+
+// pieceSecure decides whether pcidV2 is a private piece announcement.
+// unplaced is set when the piece is in neither hash space. The caller waits
+// for placement instead of guessing from data-set ACL. secureMeta is ACL
+// membership and does not select the protocol. The caller passes a piece CID v2.
+func (P *PDPV0IPNITask) pieceSecure(ctx context.Context, pcidV2 cid.Cid) (secureMeta, privateIndex, unplaced bool, err error) {
+	if P.spaces == nil {
+		return false, false, false, xerrors.Errorf("piece spaces are not configured")
+	}
+	inOpen, inACL, err := P.spaces.PieceInSpaces(ctx, pcidV2)
+	if err != nil {
+		return false, false, false, xerrors.Errorf("checking piece hash spaces: %w", err)
+	}
+	if !inOpen && !inACL {
+		return false, false, true, nil
+	}
+	secureMeta, privateIndex = types.DecideIPNISecure(inOpen, inACL)
+	return secureMeta, privateIndex, false, nil
+}
+
+// deferUnplaced releases the IPNI claim and sets ipni_not_before so schedule
+// tries again after unplacedIPNIWait. The caller owns taskID, the piece is in
+// neither hash space, and no advertisement was written. done is true when the
+// harmony task should end; the piecerefs row stays needs_ipni.
+func (P *PDPV0IPNITask) deferUnplaced(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string) (bool, error) {
+	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs
+		SET ipni_task_id = NULL,
+		    ipni_not_before = NOW() + ($3 * INTERVAL '1 second')
+		WHERE id = $1 AND ipni_task_id = $2 AND needs_ipni = TRUE`,
+		id, taskID, int64(unplacedIPNIWait.Seconds()))
+	if err != nil {
+		return false, xerrors.Errorf("deferring unplaced IPNI piece: %w", err)
+	}
+	if n != 1 {
+		return false, nil
+	}
+	ilog.Infow("IPNI waiting for piece placement", "task_id", taskID, "piece_cid", pieceCID, "wait", unplacedIPNIWait)
+	return true, nil
 }
 
 // insertSignedAd chains adv onto prev and inserts it when ipni_head is still prev.
@@ -375,7 +426,7 @@ func insertSignedAd(tx *harmonydb.Tx, pkey crypto.PrivKey, prev string, adv *sch
 }
 
 func (P *PDPV0IPNITask) recordCompletion(tx *harmonydb.Tx, taskID harmonytask.TaskID, id int64) error {
-	n, err := tx.Exec(`UPDATE pdp_piecerefs SET needs_ipni = FALSE, ipni_task_id = NULL, advertisement_created_at = NOW() 
+	n, err := tx.Exec(`UPDATE pdp_piecerefs SET needs_ipni = FALSE, ipni_task_id = NULL, ipni_not_before = NULL, advertisement_created_at = NOW() 
 									WHERE id = $1 AND ipni_task_id = $2`, id, taskID) // We don't care that ad already existed, let's mark created_at as now() for new ref
 	if err != nil {
 		return xerrors.Errorf("store indexing success: updating pipeline: %w", err)
@@ -436,6 +487,7 @@ func (P *PDPV0IPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTa
 			err := tx.Select(&pendings, `SELECT id FROM pdp_piecerefs
 												WHERE ipni_task_id IS NULL
 												AND needs_ipni = TRUE
+												AND (ipni_not_before IS NULL OR ipni_not_before <= NOW())
 												ORDER BY created_at ASC LIMIT 1;`)
 			if err != nil {
 				return false, xerrors.Errorf("getting PDP pending indexing tasks: %w", err)
@@ -453,7 +505,8 @@ func (P *PDPV0IPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTa
 
 			pending := pendings[0]
 			n, err := tx.Exec(`UPDATE pdp_piecerefs SET ipni_task_id = $1
-						 WHERE ipni_task_id IS NULL AND id = $2`, id, pending.ID)
+						 WHERE ipni_task_id IS NULL AND id = $2
+						   AND (ipni_not_before IS NULL OR ipni_not_before <= NOW())`, id, pending.ID)
 			if err != nil {
 				return false, xerrors.Errorf("updating PDP ipni task id: %w", err)
 			}

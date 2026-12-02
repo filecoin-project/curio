@@ -12,9 +12,10 @@ import (
 	"golang.org/x/xerrors"
 )
 
-// TransportPieceSecure is the IPNI Metadata protocol for an acl-pieces retrieval.
+// TransportPieceSecure is the IPNI Metadata protocol for a private piece advertisement.
 // It is transport-ipfs-gateway-http (0x0920) plus 2. Not in the multicodec table.
-// Presence means the piece needs ACL retrieval. Keep this value stable once ads are published.
+// Presence means the provider has the piece at the ACL endpoint (/download), not on /ipfs/.
+// Keep this value stable once ads are published.
 const TransportPieceSecure multicodec.Code = 0x0922
 
 var (
@@ -66,8 +67,8 @@ func (PieceSecure) ReadFrom(r io.Reader) (n int64, err error) {
 }
 
 // BuildPieceMetadata encodes retrieval Metadata for one piece advertisement.
-// Public pieces use transport-ipfs-gateway-http (0x0920). Secure pieces use
-// 0x0922. ContextID does not carry a secure flag.
+// Public payload ads use transport-ipfs-gateway-http (0x0920). A private piece
+// ad uses 0x0922 and does not include 0x0920. ContextID does not carry a secure flag.
 func BuildPieceMetadata(secure bool) ([]byte, error) {
 	var protocol metadata.Protocol = metadata.IpfsGatewayHttp{}
 	if secure {
@@ -94,17 +95,16 @@ func MetadataIsSecure(b []byte) bool {
 	return md.Get(TransportPieceSecure) != nil
 }
 
-// DecideIPNISecure returns Metadata-secure and private-index flags from
-// hash-space membership and an unplaced ACL restriction bit.
-func DecideIPNISecure(inOpen, inACL, unplacedRestricted bool) (secureMeta, privateIndex bool) {
-	secureMeta = inACL || unplacedRestricted
+// DecideIPNISecure reports ACL membership and whether the ad is a private piece announcement.
+// privateIndex is true only when the piece is in acl-pieces and not in open-pieces. That ad
+// is the piece CID on /download with metadata 0x0922. A piece in open-pieces stays a public
+// payload ad (0x0920), including when an ACL copy also exists. The caller has already
+// established that placement has run; an unplaced piece is not decided here.
+func DecideIPNISecure(inOpen, inACL bool) (secureMeta, privateIndex bool) {
 	if inOpen {
-		return secureMeta, false
+		return inACL, false
 	}
-	if inACL {
-		return secureMeta, true
-	}
-	return secureMeta, unplacedRestricted
+	return inACL, inACL
 }
 
 // PieceAdIsPrivate reports whether the latest IPNI ad for piece should use the

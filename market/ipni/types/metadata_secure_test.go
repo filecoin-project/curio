@@ -35,23 +35,19 @@ func TestMetadataIsSecureRejectsGarbage(t *testing.T) {
 }
 
 func TestDecideIPNISecure(t *testing.T) {
-	secureMeta, privateIndex := DecideIPNISecure(false, true, false)
+	secureMeta, privateIndex := DecideIPNISecure(false, true)
 	require.True(t, secureMeta)
 	require.True(t, privateIndex)
 
-	secureMeta, privateIndex = DecideIPNISecure(true, true, true)
+	secureMeta, privateIndex = DecideIPNISecure(true, true)
 	require.True(t, secureMeta)
 	require.False(t, privateIndex)
 
-	secureMeta, privateIndex = DecideIPNISecure(true, false, false)
+	secureMeta, privateIndex = DecideIPNISecure(true, false)
 	require.False(t, secureMeta)
 	require.False(t, privateIndex)
 
-	secureMeta, privateIndex = DecideIPNISecure(false, false, true)
-	require.True(t, secureMeta)
-	require.True(t, privateIndex)
-
-	secureMeta, privateIndex = DecideIPNISecure(false, false, false)
+	secureMeta, privateIndex = DecideIPNISecure(false, false)
 	require.False(t, secureMeta)
 	require.False(t, privateIndex)
 }
