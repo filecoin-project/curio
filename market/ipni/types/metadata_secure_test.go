@@ -24,7 +24,7 @@ func TestBuildPieceMetadataRoundTrip(t *testing.T) {
 
 	md := pieceMetadata.New()
 	require.NoError(t, md.UnmarshalBinary(secure))
-	require.NotNil(t, md.Get(metadata.IpfsGatewayHttp{}.ID()))
+	require.Nil(t, md.Get(metadata.IpfsGatewayHttp{}.ID()))
 	require.NotNil(t, md.Get(TransportPieceSecure))
 }
 

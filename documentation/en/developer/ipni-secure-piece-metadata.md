@@ -7,9 +7,9 @@ description: Plan to move the PDP IPNI secure flag from ContextID into per-piece
 Status: implemented on this branch.
 
 Shipped here:
-- `market/ipni/types`: `PieceSecure` Metadata protocol (`0x3F0001`), `BuildPieceMetadata`, `MetadataIsSecure`, `DecideIPNISecure`, `PieceAdIsPrivate`
+- `market/ipni/types`: secure Metadata is `0x0922` (`0x0920` plus 2, not in the multicodec table); public stays `transport-ipfs-gateway-http` (`0x0920`). Helpers: `BuildPieceMetadata`, `MetadataIsSecure`, `DecideIPNISecure`, `PieceAdIsPrivate`
 - PDP v0 announce: secure Metadata from `acl-pieces` (unplaced fallback is `EverySecured`, same as indexing); ContextID no longer sets `ENCRYPTED`
-- Legacy private ads (`flags=0x03`) are requeued once: one removal of that ContextID, then one replacement with payload-only ContextID and `PieceSecure`
+- Legacy private ads (`flags=0x03`) are requeued once: one removal of that ContextID, then one replacement with payload-only ContextID and `0x0922`
 - Serve-chunker: dual-read Metadata then legacy ContextID
 - Piece info UI: latest non-removal ad by `piece_cid_v2`
 
@@ -91,20 +91,12 @@ Fallback when not yet placed (mirroring indexing): if neither space has it, trea
 
 ### Metadata (new ads)
 
-Compose Metadata as a protocol list via `metadata.Default.New(...)` (or a Curio `MetadataContext` with an extra protocol), not a lone `IpfsGatewayHttp{}.MarshalBinary()`.
+Publish one transport protocol:
 
-Always include the transport protocol already used today:
+- Public payload ads: `transport-ipfs-gateway-http` (`0x0920`, `IpfsGatewayHttp`)
+- Secure ads: `0x0922` (`0x0920` plus 2)
 
-- Payload ads: `IpfsGatewayHttp`
-- Piece ads (if/when PDP v0 announces them): `FilecoinPieceHttp`
-
-When secure, also include a **secure / ACL retrieval protocol**:
-
-- Option A (recommended for first cut): Curio-local protocol registered with `WithProtocol`, empty or minimal payload, presence means secure.
-- Option B: `metadata.Unknown` with a chosen multicodec code and optional payload.
-- Option C (later): upstream a named protocol into `go-libipni` / multicodec table once the wire format is stable.
-
-Open decision: allocate / reserve a multicodec code (private range vs proposed public code). Presence-only is enough for Curio's serve path; payload can stay empty initially.
+`0x0930` stays `transport-filecoin-piece-http` and is not the secure signal. `0x0922` is unassigned in the multicodec table. Presence of `0x0922` is the secure signal. There is no secure bit in ContextID.
 
 ### Serve / reconstruct
 
@@ -159,7 +151,7 @@ Private-index chunking matches indexing: `open-pieces` uses the public index; ac
 
 5. **Legacy private ads**
    - Requeue piecerefs whose latest ad has context flags `0x03`.
-   - Publish one removal of that ContextID and one replacement (payload ContextID, `PieceSecure`, private index).
+   - Publish one removal of that ContextID and one replacement (payload ContextID, `0x0922`, private index).
    - Keep reading `PDP_IPNI_FLAG_ENCRYPTED`; do not write it.
 
 6. **Verification**

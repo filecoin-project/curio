@@ -12,10 +12,10 @@ import (
 	"golang.org/x/xerrors"
 )
 
-// TransportPieceSecure is a Curio-local IPNI Metadata protocol ID.
-// Presence means the piece is in acl-pieces and needs ACL retrieval.
-// Not in the multicodec table yet; keep this value stable once ads are published.
-const TransportPieceSecure multicodec.Code = 0x3F0001
+// TransportPieceSecure is the IPNI Metadata protocol for an acl-pieces retrieval.
+// It is transport-ipfs-gateway-http (0x0920) plus 2. Not in the multicodec table.
+// Presence means the piece needs ACL retrieval. Keep this value stable once ads are published.
+const TransportPieceSecure multicodec.Code = 0x0922
 
 var (
 	pieceSecureBytes           = append(varint.ToUvarint(uint64(TransportPieceSecure)), pieceSecurePayloadLenBytes...)
@@ -65,13 +65,15 @@ func (PieceSecure) ReadFrom(r io.Reader) (n int64, err error) {
 	return bRead, nil
 }
 
-// BuildPieceMetadata encodes gateway HTTP transport Metadata, with PieceSecure when secure.
+// BuildPieceMetadata encodes retrieval Metadata for one piece advertisement.
+// Public pieces use transport-ipfs-gateway-http (0x0920). Secure pieces use
+// 0x0922. ContextID does not carry a secure flag.
 func BuildPieceMetadata(secure bool) ([]byte, error) {
-	protocols := []metadata.Protocol{&metadata.IpfsGatewayHttp{}}
+	var protocol metadata.Protocol = metadata.IpfsGatewayHttp{}
 	if secure {
-		protocols = append(protocols, &PieceSecure{})
+		protocol = &PieceSecure{}
 	}
-	md := pieceMetadata.New(protocols...)
+	md := pieceMetadata.New(protocol)
 	b, err := md.MarshalBinary()
 	if err != nil {
 		return nil, xerrors.Errorf("marshaling piece metadata: %w", err)
@@ -79,7 +81,7 @@ func BuildPieceMetadata(secure bool) ([]byte, error) {
 	return b, nil
 }
 
-// MetadataIsSecure reports whether Metadata includes the PieceSecure protocol.
+// MetadataIsSecure reports whether Metadata includes the 0x0922 protocol.
 // Malformed Metadata is not secure.
 func MetadataIsSecure(b []byte) bool {
 	if len(b) == 0 {
@@ -106,7 +108,7 @@ func DecideIPNISecure(inOpen, inACL, unplacedRestricted bool) (secureMeta, priva
 }
 
 // PieceAdIsPrivate reports whether the latest IPNI ad for piece should use the
-// private index. Metadata PieceSecure wins; legacy ContextID ENCRYPTED is the fallback.
+// private index. 0x0922 Metadata wins; legacy ContextID ENCRYPTED is the fallback.
 func PieceAdIsPrivate(adMetadata, contextID []byte, piece cid.Cid) bool {
 	return MetadataIsSecure(adMetadata) || ContextEncrypted(contextID, piece)
 }
