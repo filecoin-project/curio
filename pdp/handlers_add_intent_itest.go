@@ -85,4 +85,3 @@ func TestIntegration_AddIntent_DeduplicatesOnUniqueKey(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, hash, verified)
 }
-
