@@ -140,13 +140,22 @@ func ReplaceWorkerKey(ctx context.Context, db *harmonydb.DB, eclient ethchain.Et
 	if err != nil {
 		return "", err
 	}
-	if info.ProviderId == nil || info.ProviderId.Sign() == 0 || !info.Info.IsActive {
-		return "", fmt.Errorf("provider is not registered")
-	}
-	if info.Info.ServiceProvider != common.HexToAddress(address) {
-		return "", fmt.Errorf("on-chain worker is %s, not %s; wait for the owner signature to confirm", info.Info.ServiceProvider.Hex(), address)
+	if err := checkWorkerKey(info, common.HexToAddress(address)); err != nil {
+		return "", err
 	}
 	return pdpwallet.ReplacePDPKey(ctx, db, keyMaterial)
+}
+
+// checkWorkerKey accepts addr as the worker key only if info is an active
+// registered provider whose on-chain worker is addr.
+func checkWorkerKey(info contract.ServiceProviderRegistryServiceProviderInfoView, addr common.Address) error {
+	if info.ProviderId == nil || info.ProviderId.Sign() == 0 || !info.Info.IsActive {
+		return fmt.Errorf("provider is not registered")
+	}
+	if info.Info.ServiceProvider != addr {
+		return fmt.Errorf("on-chain worker is %s, not %s; wait for the owner signature to confirm", info.Info.ServiceProvider.Hex(), addr.Hex())
+	}
+	return nil
 }
 
 // StalePayeeDataSets lists local data sets whose live FWSS payee is not payee,
