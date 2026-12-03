@@ -713,17 +713,13 @@ func (p *PDPService) computePayerCost(ctx context.Context, dataSetId uint64, pie
 	if totalRaw == 0 {
 		return nil, nil, nil, "", fmt.Errorf("zero total size")
 	}
-	// Read FWSS service pricing.
+	// Read FWSS service pricing from the service contract.
 	addrs := contract.ContractAddresses()
-	viewAddr, err := contract.ResolveViewAddress(ctx, addrs.AllowedPublicRecordKeepers.FWSService, p.ethClient)
+	fwssSvc, err := FWSS.NewFilecoinWarmStorageServiceCaller(addrs.AllowedPublicRecordKeepers.FWSService, p.ethClient)
 	if err != nil {
-		return nil, nil, nil, "", fmt.Errorf("resolve FWSS view: %w", err)
+		return nil, nil, nil, "", fmt.Errorf("bind FWSS service: %w", err)
 	}
-	fwss, err := FWSS.NewFilecoinWarmStorageServiceStateView(viewAddr, p.ethClient)
-	if err != nil {
-		return nil, nil, nil, "", fmt.Errorf("bind FWSS view: %w", err)
-	}
-	pricing, err := fwss.GetServicePrice(contract.EthCallOpts(ctx))
+	pricing, err := fwssSvc.GetServicePrice(contract.EthCallOpts(ctx))
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("FWSS.getServicePrice: %w", err)
 	}
