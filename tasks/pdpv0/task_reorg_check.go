@@ -532,6 +532,15 @@ func (t *ReorgCheckTask) rollbackAddPiecesTx(ctx context.Context, tx *harmonydb.
 	if err := t.markWaitReorged(ctx, tx, txHash); err != nil {
 		return "", err
 	}
+	// Schedule retry for the matching intent so resend can repair missing adds.
+	if _, err := tx.Exec(`
+		UPDATE pdp_piece_add_intents
+		SET next_retry_at = CURRENT_TIMESTAMP
+		WHERE LOWER(TRIM(BOTH FROM signed_hash)) = $1
+		  AND terminal = FALSE
+	`, txHash); err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("addPieces rollback log-only would_delete_pieces=%d would_delete_add_rows=%d", nPieces, nAdds), nil
 }
 
