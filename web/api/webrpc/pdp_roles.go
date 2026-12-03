@@ -6,16 +6,11 @@ import (
 	"math/big"
 	"strings"
 
-	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/yugabyte/pgx/v5"
-	"golang.org/x/sync/errgroup"
 	"golang.org/x/xerrors"
 
-	"github.com/filecoin-project/curio/lib/ethchain"
 	"github.com/filecoin-project/curio/pdp/contract"
-	"github.com/filecoin-project/curio/pdp/contract/FWSS"
+	"github.com/filecoin-project/curio/pdp/roles"
 	pdpwallet "github.com/filecoin-project/curio/pdp/wallet"
 )
 
@@ -39,18 +34,10 @@ type PDPRoleStatus struct {
 }
 
 // PDPPayeeRetargetFailure is one data set whose retargetDataSetPayee could not be queued.
-type PDPPayeeRetargetFailure struct {
-	DataSetID int64  `json:"dataSetId"`
-	Error     string `json:"error"`
-}
+type PDPPayeeRetargetFailure = roles.RetargetFailure
 
 // PDPPayeeRetargetResult is the outcome of one move-rails pass.
-// Submitted are transaction hashes that were queued. Failed are data sets that
-// were left on the previous payee; a later pass tries them again.
-type PDPPayeeRetargetResult struct {
-	Submitted []string                  `json:"submitted"`
-	Failed    []PDPPayeeRetargetFailure `json:"failed"`
-}
+type PDPPayeeRetargetResult = roles.RetargetResult
 
 // PDPPayeeRetargetEstimate is a gas estimate for retargeting rails after an on-chain payee change.
 type PDPPayeeRetargetEstimate struct {
@@ -113,7 +100,7 @@ func (a *WebRPC) PDPRoleStatus(ctx context.Context) (*PDPRoleStatus, error) {
 		}
 	}
 
-	stale, current, scanErr := a.findDatasetPayeesNotEqualTo(ctx, eclient, common.HexToAddress(payee))
+	stale, current, scanErr := roles.StalePayeeDataSets(ctx, a.Deps.DB, eclient, common.HexToAddress(payee))
 	if scanErr != nil {
 		out.RailsNote = "Could not check whether payment rails match the payee: " + scanErr.Error()
 	} else {
@@ -126,81 +113,6 @@ func (a *WebRPC) PDPRoleStatus(ctx context.Context) (*PDPRoleStatus, error) {
 		}
 	}
 	return out, nil
-}
-
-// findDatasetPayeesNotEqualTo lists local data sets whose live FWSS payee is not registryPayee.
-// Terminated data sets and data sets with no PDP rail are omitted. The caller has
-// a reachable Ethereum client; registryPayee is the current registry payee.
-func (a *WebRPC) findDatasetPayeesNotEqualTo(ctx context.Context, eclient ethchain.EthClient, registryPayee common.Address) ([]int64, int64, error) {
-	var ids []int64
-	if err := a.Deps.DB.Select(ctx, &ids, `SELECT id FROM pdp_data_sets ORDER BY id ASC`); err != nil {
-		return nil, 0, xerrors.Errorf("list data sets: %w", err)
-	}
-	if len(ids) == 0 {
-		return nil, 0, nil
-	}
-	view, err := a.fwssStateView(ctx, eclient)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	results := make([]struct {
-		id    int64
-		stale bool
-	}, len(ids))
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(8)
-	for i, id := range ids {
-		g.Go(func() error {
-			info, err := view.GetDataSet(contract.EthCallOpts(gctx), big.NewInt(id))
-			if err != nil {
-				return xerrors.Errorf("data set %d: %w", id, err)
-			}
-			if info.PdpRailId == nil || info.PdpRailId.Sign() == 0 {
-				return nil
-			}
-			if info.PdpEndEpoch != nil && info.PdpEndEpoch.Sign() > 0 {
-				return nil
-			}
-			results[i].id = id
-			results[i].stale = info.Payee != registryPayee
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return nil, 0, err
-	}
-
-	stale := make([]int64, 0)
-	var current int64
-	for _, result := range results {
-		if result.id == 0 {
-			continue
-		}
-		if result.stale {
-			stale = append(stale, result.id)
-			continue
-		}
-		current++
-	}
-	return stale, current, nil
-}
-
-// fwssStateView binds the FWSS read contract. The caller supplies the Ethereum client.
-func (a *WebRPC) fwssStateView(ctx context.Context, eclient ethchain.EthClient) (*FWSS.FilecoinWarmStorageServiceStateView, error) {
-	fwss := contract.ContractAddresses().AllowedPublicRecordKeepers.FWSService
-	if fwss == (common.Address{}) {
-		return nil, fmt.Errorf("FWSS address not configured")
-	}
-	viewAddr, err := contract.ResolveViewAddress(ctx, fwss, eclient)
-	if err != nil {
-		return nil, err
-	}
-	view, err := FWSS.NewFilecoinWarmStorageServiceStateView(viewAddr, eclient)
-	if err != nil {
-		return nil, err
-	}
-	return view, nil
 }
 
 // PDPWorkerWalletTx is calldata for the payee browser wallet to submit changeServiceProvider.
@@ -228,33 +140,11 @@ func (a *WebRPC) PDPKeyAddress(ctx context.Context, keyMaterial string) (string,
 // ReplacePDPWorkerKey stores keyMaterial as the PDP worker in eth_keys.
 // The caller has observed that this address is already the on-chain worker.
 func (a *WebRPC) ReplacePDPWorkerKey(ctx context.Context, keyMaterial string) (string, error) {
-	privateKey, err := pdpwallet.ParsePrivateKeyMaterial(keyMaterial)
-	if err != nil {
-		return "", err
-	}
-	address, err := pdpwallet.AddressFromPrivateKeyBytes(privateKey)
-	if err != nil {
-		return "", err
-	}
 	eclient, err := a.Deps.EthClient.Val()
 	if err != nil {
 		return "", fmt.Errorf("eth client: %w", err)
 	}
-	info, err := a.providerRecord(ctx, eclient)
-	if err != nil {
-		return "", err
-	}
-	if info.ProviderId == nil || info.ProviderId.Sign() == 0 || !info.Info.IsActive {
-		return "", fmt.Errorf("provider is not registered")
-	}
-	if info.Info.ServiceProvider != common.HexToAddress(address) {
-		return "", fmt.Errorf("on-chain worker is %s, not %s; wait for the owner signature to confirm", info.Info.ServiceProvider.Hex(), address)
-	}
-	stored, err := pdpwallet.ReplacePDPKey(ctx, a.Deps.DB, keyMaterial)
-	if err != nil {
-		return "", err
-	}
-	return stored, nil
+	return roles.ReplaceWorkerKey(ctx, a.Deps.DB, eclient, keyMaterial)
 }
 
 // BuildChangeWorkerTx packs registry calldata for an owner (payee) browser wallet.
@@ -268,64 +158,29 @@ func (a *WebRPC) BuildChangeWorkerTx(ctx context.Context, newWorker string) (*PD
 	if err != nil {
 		return nil, fmt.Errorf("eth client: %w", err)
 	}
-	info, err := a.providerRecord(ctx, eclient)
+	tx, err := roles.BuildChangeWorker(ctx, a.Deps.DB, eclient, common.HexToAddress(newWorker))
 	if err != nil {
 		return nil, err
 	}
-	if info.ProviderId == nil || info.ProviderId.Sign() == 0 || !info.Info.IsActive {
-		return nil, fmt.Errorf("provider is not registered")
-	}
-	want := common.HexToAddress(newWorker)
-	if info.Info.ServiceProvider == want {
+	if tx.AlreadyOnChain {
 		return &PDPWorkerWalletTx{
-			FromMustBe:     info.Info.Payee.Hex(),
-			ProviderID:     info.ProviderId.Int64(),
-			NewWorker:      want.Hex(),
+			FromMustBe:     tx.Payee.Hex(),
+			ProviderID:     tx.ProviderID.Int64(),
+			NewWorker:      tx.NewWorker.Hex(),
 			AlreadyOnChain: true,
 			Note:           "The registry worker is already this address. Curio can store the key.",
 		}, nil
 	}
-	registryAddr, err := contract.ServiceRegistryAddress()
-	if err != nil {
-		return nil, err
-	}
-	chainID, err := eclient.NetworkID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	calldata, err := contract.PackChangeServiceProvider(info.ProviderId, want)
-	if err != nil {
-		return nil, err
-	}
 	return &PDPWorkerWalletTx{
-		To:             registryAddr.Hex(),
-		Data:           "0x" + common.Bytes2Hex(calldata),
-		ChainID:        chainID.String(),
-		FromMustBe:     info.Info.Payee.Hex(),
-		ProviderID:     info.ProviderId.Int64(),
-		NewWorker:      want.Hex(),
+		To:             tx.To.Hex(),
+		Data:           "0x" + common.Bytes2Hex(tx.Data),
+		ChainID:        tx.ChainID.String(),
+		FromMustBe:     tx.Payee.Hex(),
+		ProviderID:     tx.ProviderID.Int64(),
+		NewWorker:      tx.NewWorker.Hex(),
 		AlreadyOnChain: false,
 		Note:           "Sign with the owner (payee) wallet in MetaMask or Glif. That key is not stored in Curio. After confirmation, Curio stores the new worker key.",
 	}, nil
-}
-
-// providerRecord reads the registry record indexed by the local PDP key.
-// The caller has a reachable Ethereum client. The local key may be a former worker;
-// Info.ServiceProvider is the current on-chain worker. A zero provider ID means the key is not mapped.
-func (a *WebRPC) providerRecord(ctx context.Context, eclient ethchain.EthClient) (contract.ServiceProviderRegistryServiceProviderInfoView, error) {
-	local, err := a.getPDPAddress(ctx)
-	if err != nil {
-		return contract.ServiceProviderRegistryServiceProviderInfoView{}, err
-	}
-	registryAddr, err := contract.ServiceRegistryAddress()
-	if err != nil {
-		return contract.ServiceProviderRegistryServiceProviderInfoView{}, err
-	}
-	registry, err := contract.NewServiceProviderRegistry(registryAddr, eclient)
-	if err != nil {
-		return contract.ServiceProviderRegistryServiceProviderInfoView{}, err
-	}
-	return registry.GetProviderByAddress(&bind.CallOpts{Context: ctx}, local)
 }
 
 // EstimatePayeeRetargetGas estimates FIL gas for one retargetDataSetPayee per data set
@@ -343,43 +198,23 @@ func (a *WebRPC) EstimatePayeeRetargetGas(ctx context.Context) (*PDPPayeeRetarge
 	if err != nil {
 		return nil, err
 	}
-	stale, _, err := a.findDatasetPayeesNotEqualTo(ctx, eclient, common.HexToAddress(status.Payee))
+	est, err := roles.EstimateRetarget(ctx, a.Deps.DB, eclient, common.HexToAddress(status.Address), common.HexToAddress(status.Payee))
 	if err != nil {
 		return nil, err
 	}
 
-	var perRail uint64
-	if len(stale) > 0 {
-		worker := common.HexToAddress(status.Address)
-		perRail, err = contract.EstimateRetargetGas(ctx, eclient, worker, big.NewInt(stale[0]))
-		if err != nil {
-			perRail = 400_000
-		}
-	}
-
-	header, err := eclient.HeaderByNumber(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	baseFee := header.BaseFee
-	if baseFee == nil {
-		baseFee = big.NewInt(0)
-	}
-
-	totalGas := perRail * uint64(len(stale))
-	cost := new(big.Int).Mul(baseFee, new(big.Int).SetUint64(totalGas))
 	note := "Payment rails already pay the current payee."
-	if len(stale) > 0 {
+	if est.DataSets > 0 {
 		note = "Estimate only. The worker wallet pays gas for each data set that still pays the previous payee. A data set whose payer cannot cover lockup keeps the old rail until retried."
 	}
 
 	return &PDPPayeeRetargetEstimate{
-		LiveDataSets:     int64(len(stale)),
-		PerRailGas:       perRail,
-		TotalGas:         totalGas,
-		BaseFeeWei:       baseFee.String(),
-		EstimatedCostWei: cost.String(),
-		EstimatedCostFil: formatAttoFil(cost),
+		LiveDataSets:     est.DataSets,
+		PerRailGas:       est.PerRailGas,
+		TotalGas:         est.TotalGas,
+		BaseFeeWei:       est.BaseFee.String(),
+		EstimatedCostWei: est.Cost.String(),
+		EstimatedCostFil: formatAttoFil(est.Cost),
 		Note:             note,
 	}, nil
 }
@@ -396,81 +231,11 @@ func (a *WebRPC) RetargetAllDatasetPayees(ctx context.Context) (*PDPPayeeRetarge
 	if status == nil {
 		return nil, fmt.Errorf("provider is not registered")
 	}
-	var localWorker string
-	if err := a.Deps.DB.QueryRow(ctx, `SELECT address FROM eth_keys WHERE role = 'pdp' LIMIT 1`).Scan(&localWorker); err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, fmt.Errorf("no local pdp key; import the on-chain worker %s", status.Address)
-		}
-		return nil, xerrors.Errorf("reading local pdp key: %w", err)
-	}
-	if !strings.EqualFold(localWorker, status.Address) {
-		return nil, fmt.Errorf("local pdp key %s is not the on-chain worker %s", localWorker, status.Address)
-	}
 	eclient, err := a.Deps.EthClient.Val()
 	if err != nil {
 		return nil, err
 	}
-	stale, _, err := a.findDatasetPayeesNotEqualTo(ctx, eclient, common.HexToAddress(status.Payee))
-	if err != nil {
-		return nil, err
-	}
-	if len(stale) == 0 {
-		return nil, fmt.Errorf("payment rails already pay the current payee")
-	}
-	fwss := contract.ContractAddresses().AllowedPublicRecordKeepers.FWSService
-	if fwss == (common.Address{}) {
-		return nil, fmt.Errorf("FWSS address not configured")
-	}
-	if a.Deps.EthSender == nil {
-		return nil, fmt.Errorf("ethereum sender is not available")
-	}
-
-	from := common.HexToAddress(localWorker)
-	result := &PDPPayeeRetargetResult{
-		Submitted: []string{},
-		Failed:    []PDPPayeeRetargetFailure{},
-	}
-	for _, id := range stale {
-		if err := ctx.Err(); err != nil {
-			recordRetargetFailure(result, id, err)
-			break
-		}
-		calldata, err := contract.PackRetargetDataSetPayee(big.NewInt(id))
-		if err != nil {
-			recordRetargetFailure(result, id, err)
-			continue
-		}
-		tx := types.NewTransaction(0, fwss, big.NewInt(0), 0, nil, calldata)
-		txHash, err := a.Deps.EthSender.Send(ctx, from, tx, "pdp-retarget-payee")
-		if err != nil {
-			recordRetargetFailure(result, id, err)
-			continue
-		}
-		result.Submitted = append(result.Submitted, txHash.Hex())
-	}
-	return result, nil
-}
-
-// recordRetargetFailure keeps one data set on the previous payee and leaves the
-// rest of the pass free to continue. err is the send or pack failure.
-func recordRetargetFailure(result *PDPPayeeRetargetResult, dataSetID int64, err error) {
-	note := shortenRetargetErr(err)
-	result.Failed = append(result.Failed, PDPPayeeRetargetFailure{
-		DataSetID: dataSetID,
-		Error:     note,
-	})
-	log.Warnw("skipped payee retarget for data set", "dataSetId", dataSetID, "error", note)
-}
-
-// shortenRetargetErr returns an operator-readable form of a retarget send error.
-// The caller has a non-nil error from packing or sending one data set.
-func shortenRetargetErr(err error) string {
-	msg := err.Error()
-	const max = 300
-	if len(msg) > max {
-		return msg[:max]
-	}
-	return msg
+	return roles.RetargetStalePayees(ctx, a.Deps.DB, eclient, a.Deps.EthSender, common.HexToAddress(status.Address), common.HexToAddress(status.Payee))
 }
 
 func formatAttoFil(wei *big.Int) string {
