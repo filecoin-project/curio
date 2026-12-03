@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
@@ -42,19 +41,30 @@ const DefaultRetargetGas uint64 = 400_000
 // on-chain worker and Info.Payee the payee. A zero provider ID means the key is
 // not mapped.
 func ProviderByLocalKey(ctx context.Context, db *harmonydb.DB, eclient ethchain.EthClient) (contract.ServiceProviderRegistryServiceProviderInfoView, error) {
+	_, info, err := localProvider(ctx, db, eclient)
+	return info, err
+}
+
+// localProvider returns the local PDP address and the registry record indexed
+// by it.
+func localProvider(ctx context.Context, db *harmonydb.DB, eclient ethchain.EthClient) (common.Address, contract.ServiceProviderRegistryServiceProviderInfoView, error) {
 	local, err := localPDPAddress(ctx, db)
 	if err != nil {
-		return contract.ServiceProviderRegistryServiceProviderInfoView{}, err
+		return common.Address{}, contract.ServiceProviderRegistryServiceProviderInfoView{}, err
 	}
 	registryAddr, err := contract.ServiceRegistryAddress()
 	if err != nil {
-		return contract.ServiceProviderRegistryServiceProviderInfoView{}, err
+		return common.Address{}, contract.ServiceProviderRegistryServiceProviderInfoView{}, err
 	}
 	registry, err := contract.NewServiceProviderRegistry(registryAddr, eclient)
 	if err != nil {
-		return contract.ServiceProviderRegistryServiceProviderInfoView{}, err
+		return common.Address{}, contract.ServiceProviderRegistryServiceProviderInfoView{}, err
 	}
-	return registry.GetProviderByAddress(&bind.CallOpts{Context: ctx}, local)
+	info, err := registry.GetProviderByAddress(&bind.CallOpts{Context: ctx}, local)
+	if err != nil {
+		return common.Address{}, contract.ServiceProviderRegistryServiceProviderInfoView{}, err
+	}
+	return local, info, nil
 }
 
 func localPDPAddress(ctx context.Context, db *harmonydb.DB) (common.Address, error) {
@@ -91,7 +101,7 @@ func BuildChangeWorker(ctx context.Context, db *harmonydb.DB, eclient ethchain.E
 	if err != nil {
 		return nil, err
 	}
-	if info.ProviderId == nil || info.ProviderId.Sign() == 0 || !info.Info.IsActive {
+	if !isRegistered(info) {
 		return nil, fmt.Errorf("provider is not registered")
 	}
 	if info.Info.ServiceProvider == newWorker {
@@ -149,13 +159,32 @@ func ReplaceWorkerKey(ctx context.Context, db *harmonydb.DB, eclient ethchain.Et
 // checkWorkerKey accepts addr as the worker key only if info is an active
 // registered provider whose on-chain worker is addr.
 func checkWorkerKey(info contract.ServiceProviderRegistryServiceProviderInfoView, addr common.Address) error {
-	if info.ProviderId == nil || info.ProviderId.Sign() == 0 || !info.Info.IsActive {
+	if !isRegistered(info) {
 		return fmt.Errorf("provider is not registered")
 	}
 	if info.Info.ServiceProvider != addr {
 		return fmt.Errorf("on-chain worker is %s, not %s; wait for the owner signature to confirm", info.Info.ServiceProvider.Hex(), addr.Hex())
 	}
 	return nil
+}
+
+// checkLocalWorker accepts the local PDP key for sending worker calls only if
+// info is an active registered provider whose on-chain worker is local. After
+// the payee rotates the worker, the local key still maps to the provider but is
+// no longer its worker until the new key is imported.
+func checkLocalWorker(info contract.ServiceProviderRegistryServiceProviderInfoView, local common.Address) error {
+	if !isRegistered(info) {
+		return fmt.Errorf("provider is not registered")
+	}
+	if info.Info.ServiceProvider != local {
+		return fmt.Errorf("local pdp key %s is not the on-chain worker %s; import the on-chain worker key", local.Hex(), info.Info.ServiceProvider.Hex())
+	}
+	return nil
+}
+
+// isRegistered reports whether info is an active provider with a provider ID.
+func isRegistered(info contract.ServiceProviderRegistryServiceProviderInfoView) bool {
+	return info.ProviderId != nil && info.ProviderId.Sign() != 0 && info.Info.IsActive
 }
 
 // StalePayeeDataSets lists local data sets whose live FWSS payee is not payee,
@@ -242,12 +271,21 @@ type RetargetEstimate struct {
 	Cost       *big.Int
 }
 
-// EstimateRetarget estimates the gas the worker pays to move every stale rail to
-// payee. PerRailGas comes from estimating the first stale data set, or is
+// EstimateRetarget estimates the gas the on-chain worker pays to move every stale
+// rail to the registry payee. The provider is found through the local PDP key.
+// PerRailGas comes from estimating the first stale data set, or is
 // DefaultRetargetGas if that estimate fails. Cost is TotalGas at the current
 // base fee.
-func EstimateRetarget(ctx context.Context, db *harmonydb.DB, eclient ethchain.EthClient, worker, payee common.Address) (*RetargetEstimate, error) {
-	stale, _, err := StalePayeeDataSets(ctx, db, eclient, payee)
+func EstimateRetarget(ctx context.Context, db *harmonydb.DB, eclient ethchain.EthClient) (*RetargetEstimate, error) {
+	info, err := ProviderByLocalKey(ctx, db, eclient)
+	if err != nil {
+		return nil, err
+	}
+	if !isRegistered(info) {
+		return nil, fmt.Errorf("provider is not registered")
+	}
+	worker := info.Info.ServiceProvider
+	stale, _, err := StalePayeeDataSets(ctx, db, eclient, info.Info.Payee)
 	if err != nil {
 		return nil, err
 	}
@@ -294,22 +332,20 @@ type RetargetResult struct {
 }
 
 // RetargetStalePayees submits retargetDataSetPayee for every data set whose rail
-// still pays a previous payee. worker is the on-chain worker and must be the
-// local pdp key, which pays the gas; payee is the registry payee. The Ethereum
-// sender assigns the nonce. A data set that cannot be queued is recorded and the
-// pass continues, so one payer or one settled rail does not block the rest.
-func RetargetStalePayees(ctx context.Context, db *harmonydb.DB, eclient ethchain.EthClient, sender *message.SenderETH, worker, payee common.Address) (*RetargetResult, error) {
-	var localWorker string
-	if err := db.QueryRow(ctx, `SELECT address FROM eth_keys WHERE role = 'pdp' LIMIT 1`).Scan(&localWorker); err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, fmt.Errorf("no local pdp key; import the on-chain worker %s", worker.Hex())
-		}
-		return nil, xerrors.Errorf("reading local pdp key: %w", err)
+// still pays a previous payee. The provider is found through the
+// local pdp key, which must be the on-chain worker and pays the gas. The
+// Ethereum sender assigns the nonce. A data set that cannot be queued is
+// recorded and the pass continues, so one payer or one settled rail does not
+// block the rest.
+func RetargetStalePayees(ctx context.Context, db *harmonydb.DB, eclient ethchain.EthClient, sender *message.SenderETH) (*RetargetResult, error) {
+	local, info, err := localProvider(ctx, db, eclient)
+	if err != nil {
+		return nil, err
 	}
-	if !strings.EqualFold(localWorker, worker.Hex()) {
-		return nil, fmt.Errorf("local pdp key %s is not the on-chain worker %s", localWorker, worker.Hex())
+	if err := checkLocalWorker(info, local); err != nil {
+		return nil, err
 	}
-	stale, _, err := StalePayeeDataSets(ctx, db, eclient, payee)
+	stale, _, err := StalePayeeDataSets(ctx, db, eclient, info.Info.Payee)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +360,7 @@ func RetargetStalePayees(ctx context.Context, db *harmonydb.DB, eclient ethchain
 		return nil, fmt.Errorf("ethereum sender is not available")
 	}
 
-	from := common.HexToAddress(localWorker)
+	from := local
 	result := &RetargetResult{
 		Submitted: []string{},
 		Failed:    []RetargetFailure{},

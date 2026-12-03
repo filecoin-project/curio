@@ -79,7 +79,13 @@ func (a *WebRPC) PDPRoleStatus(ctx context.Context) (*PDPRoleStatus, error) {
 		return nil, xerrors.Errorf("count data sets: %w", err)
 	}
 
-	worker := status.Address
+	// The local key may be a former worker after a rotation; the registry
+	// record it maps to names the current worker.
+	provider, err := roles.ProviderByLocalKey(ctx, a.Deps.DB, eclient)
+	if err != nil {
+		return nil, xerrors.Errorf("read provider: %w", err)
+	}
+	worker := provider.Info.ServiceProvider.Hex()
 	payee := status.Payee
 	out.Configured = true
 	out.ProviderID = status.ID
@@ -198,7 +204,7 @@ func (a *WebRPC) EstimatePayeeRetargetGas(ctx context.Context) (*PDPPayeeRetarge
 	if err != nil {
 		return nil, err
 	}
-	est, err := roles.EstimateRetarget(ctx, a.Deps.DB, eclient, common.HexToAddress(status.Address), common.HexToAddress(status.Payee))
+	est, err := roles.EstimateRetarget(ctx, a.Deps.DB, eclient)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +241,7 @@ func (a *WebRPC) RetargetAllDatasetPayees(ctx context.Context) (*PDPPayeeRetarge
 	if err != nil {
 		return nil, err
 	}
-	return roles.RetargetStalePayees(ctx, a.Deps.DB, eclient, a.Deps.EthSender, common.HexToAddress(status.Address), common.HexToAddress(status.Payee))
+	return roles.RetargetStalePayees(ctx, a.Deps.DB, eclient, a.Deps.EthSender)
 }
 
 func formatAttoFil(wei *big.Int) string {

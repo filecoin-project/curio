@@ -49,3 +49,26 @@ func TestCheckWorkerKey(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckLocalWorkerAfterRotation(t *testing.T) {
+	oldWorker := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	newWorker := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	// The registry still maps the old worker to the provider, whose worker is
+	// now newWorker.
+	info := contract.ServiceProviderRegistryServiceProviderInfoView{
+		ProviderId: big.NewInt(7),
+		Info: contract.ServiceProviderRegistryStorageServiceProviderInfo{
+			ServiceProvider: newWorker,
+			IsActive:        true,
+		},
+	}
+
+	err := checkLocalWorker(info, oldWorker)
+	want := "local pdp key " + oldWorker.Hex() + " is not the on-chain worker " + newWorker.Hex()
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+	if err := checkLocalWorker(info, newWorker); err != nil {
+		t.Fatalf("unexpected error for the on-chain worker: %v", err)
+	}
+}
