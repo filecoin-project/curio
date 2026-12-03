@@ -355,11 +355,7 @@ func FSRegisterWithPayee(ctx context.Context, db *harmonydb.DB, ethClient ethcha
 		return xerrors.Errorf("failed to get service registry ABI: %w", err)
 	}
 
-	if payee == (common.Address{}) {
-		payee = common.Address(walletEvm)
-	}
-
-	calldata, err := packRegisterProvider(srAbi, payee, name, description, keys, values)
+	calldata, err := packRegisterProvider(srAbi, common.Address(walletEvm), payee, name, description, keys, values)
 	if err != nil {
 		return err
 	}
@@ -380,7 +376,11 @@ func FSRegisterWithPayee(ctx context.Context, db *harmonydb.DB, ethClient ethcha
 
 // packRegisterProvider builds calldata for
 // registerProvider(address payee, string name, string description, ProductType productType, string[] capabilityKeys, bytes[] capabilityValues).
-func packRegisterProvider(srAbi *abi.ABI, payee common.Address, name, description string, keys []string, values [][]byte) ([]byte, error) {
+// A zero payee registers wallet, the sending wallet, as its own payee.
+func packRegisterProvider(srAbi *abi.ABI, wallet, payee common.Address, name, description string, keys []string, values [][]byte) ([]byte, error) {
+	if payee == (common.Address{}) {
+		payee = wallet
+	}
 	calldata, err := srAbi.Pack("registerProvider", payee, name, description, uint8(0), keys, values)
 	if err != nil {
 		return nil, fmt.Errorf("failed to serialize parameters for registerProvider: %w", err)
