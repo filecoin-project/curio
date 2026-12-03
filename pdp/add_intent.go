@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -53,13 +54,15 @@ func (p *PDPService) claimAddIntent(
 	dataSetID uint64,
 	extraDataHash []byte,
 	extraData []byte,
+	payerLockup, payerRate, payerOneTime *big.Int,
+	payerToken string,
 	pieces []AddPieceRequest,
 	subPieceInfoMap map[string]*SubPieceInfo,
 	mustIndex bool,
 ) (intentID int64, signed sql.NullString, owns bool, err error) {
 	_, err = p.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
 		var claimErr error
-		intentID, signed, owns, claimErr = p.claimAddIntentTx(tx, serviceLabel, dataSetID, extraDataHash, extraData, pieces, subPieceInfoMap, mustIndex)
+		intentID, signed, owns, claimErr = p.claimAddIntentTx(tx, serviceLabel, dataSetID, extraDataHash, extraData, payerLockup, payerRate, payerOneTime, payerToken, pieces, subPieceInfoMap, mustIndex)
 		if claimErr != nil {
 			return false, claimErr
 		}
@@ -79,12 +82,14 @@ func (p *PDPService) claimAddIntentTx(
 	dataSetID uint64,
 	extraDataHash []byte,
 	extraData []byte,
+	payerLockup, payerRate, payerOneTime *big.Int,
+	payerToken string,
 	pieces []AddPieceRequest,
 	subPieceInfoMap map[string]*SubPieceInfo,
 	mustIndex bool,
 ) (int64, sql.NullString, bool, error) {
 	for range 2 {
-		id, signed, inserted, err := insertAddIntent(tx, serviceLabel, dataSetID, extraDataHash, extraData)
+		id, signed, inserted, err := insertAddIntent(tx, serviceLabel, dataSetID, extraDataHash, extraData, payerLockup, payerRate, payerOneTime, payerToken)
 		if err != nil {
 			return 0, sql.NullString{}, false, err
 		}
@@ -161,15 +166,20 @@ func (p *PDPService) recordIntentPieceAdds(
 }
 
 // insertAddIntent inserts the idempotency row. inserted is false when the unique key already exists.
-func insertAddIntent(tx *harmonydb.Tx, serviceLabel string, dataSetID uint64, extraDataHash []byte, extraData []byte) (int64, sql.NullString, bool, error) {
+func insertAddIntent(tx *harmonydb.Tx, serviceLabel string, dataSetID uint64, extraDataHash, extraData []byte, payerLockup, payerRate, payerOneTime *big.Int, payerToken string) (int64, sql.NullString, bool, error) {
 	var id int64
 	var signed sql.NullString
 	err := tx.QueryRow(`
-		INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash, extra_data)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO pdp_piece_add_intents (
+			service, data_set, extra_data_hash, extra_data,
+			payer_lockup_delta, payer_rate_delta, payer_one_time, payer_token
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (service, data_set, extra_data_hash) DO NOTHING
 		RETURNING id, signed_hash
-	`, serviceLabel, dataSetID, extraDataHash, nullableBytes(extraData)).Scan(&id, &signed)
+	`, serviceLabel, dataSetID, extraDataHash, nullableBytes(extraData),
+		bigIntArgOrNull(payerLockup), bigIntArgOrNull(payerRate), bigIntArgOrNull(payerOneTime), nullableString(payerToken),
+	).Scan(&id, &signed)
 	if err == nil {
 		return id, signed, true, nil
 	}
