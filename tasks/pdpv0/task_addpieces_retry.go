@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"golang.org/x/xerrors"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
-	"github.com/filecoin-project/curio/harmony/taskhelp"
 	"github.com/filecoin-project/curio/lib/ethchain"
 	"github.com/filecoin-project/curio/pdp/contract"
 	"github.com/filecoin-project/curio/tasks/message"
@@ -93,7 +93,8 @@ func (t *AddPiecesRetryTask) retryOne(ctx context.Context, intentID int64, servi
 		return fmt.Errorf("pack addPieces: %w", err)
 	}
 	// eth_call
-	_, callErr := t.ethClient.CallContract(ctx, ethCallMsg(contract.ContractAddresses().PDPVerifier, calldata), nil)
+	to := contract.ContractAddresses().PDPVerifier
+	_, callErr := t.ethClient.CallContract(ctx, ethereum.CallMsg{To: &to, Data: calldata}, nil)
 	if callErr != nil {
 		terminal := isTerminalAddRevert(callErr)
 		next := backoffAfter(retryCount)
@@ -199,10 +200,6 @@ func (t *AddPiecesRetryTask) loadPieceDataBytes(ctx context.Context, addHash str
 		out = append(out, contract.CidsCid{Data: v2.CidV2.Bytes()})
 	}
 	return out, nil
-}
-
-func ethCallMsg(to common.Address, data []byte) (msg types.Message) {
-	return types.NewMessage(common.Address{}, &to, 0, big.NewInt(0), 0, big.NewInt(0), big.NewInt(0), big.NewInt(0), data, nil, false)
 }
 
 func extractRevertSelector(err error) string {
