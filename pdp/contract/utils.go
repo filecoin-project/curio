@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	etypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -277,7 +278,17 @@ func GetDataSetMetadataAtKey(ctx context.Context, listenerAddr common.Address, e
 	return out.Exists, out.Value, nil
 }
 
+// FSRegister registers the local PDP wallet as a service provider and names that
+// same wallet as the payee.
 func FSRegister(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient, name, description string, pdpOffering PDPOfferingData, capabilities map[string]string) error {
+	return FSRegisterWithPayee(ctx, db, ethClient, common.Address{}, name, description, pdpOffering, capabilities)
+}
+
+// FSRegisterWithPayee registers the local PDP wallet as a service provider and
+// names payee as the address that receives its payments. The local wallet sends
+// the transaction and becomes the provider's worker. A zero payee means the
+// local wallet.
+func FSRegisterWithPayee(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient, payee common.Address, name, description string, pdpOffering PDPOfferingData, capabilities map[string]string) error {
 	if len(name) > 128 {
 		return xerrors.Errorf("name is too long, max 128 characters allowed")
 	}
@@ -344,10 +355,13 @@ func FSRegister(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthCli
 		return xerrors.Errorf("failed to get service registry ABI: %w", err)
 	}
 
-	// Prepare EVM calldata - registerProvider(address payee, string name, string description, ProductType productType, string[] capabilityKeys, bytes[] capabilityValues)
-	calldata, err := srAbi.Pack("registerProvider", common.Address(walletEvm), name, description, uint8(0), keys, values)
+	if payee == (common.Address{}) {
+		payee = common.Address(walletEvm)
+	}
+
+	calldata, err := packRegisterProvider(srAbi, payee, name, description, keys, values)
 	if err != nil {
-		return fmt.Errorf("failed to serialize parameters for registerProvider: %w", err)
+		return err
 	}
 
 	signedTx, err := createSignedTransaction(ctx, ethClient, privateKey, sender, contractAddr, amount.Int, calldata)
@@ -362,6 +376,16 @@ func FSRegister(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthCli
 
 	log.Infof("Sent Register Service Provider transaction %s at %s", signedTx.Hash().String(), time.Now().Format(time.RFC3339Nano))
 	return nil
+}
+
+// packRegisterProvider builds calldata for
+// registerProvider(address payee, string name, string description, ProductType productType, string[] capabilityKeys, bytes[] capabilityValues).
+func packRegisterProvider(srAbi *abi.ABI, payee common.Address, name, description string, keys []string, values [][]byte) ([]byte, error) {
+	calldata, err := srAbi.Pack("registerProvider", payee, name, description, uint8(0), keys, values)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize parameters for registerProvider: %w", err)
+	}
+	return calldata, nil
 }
 
 func getSender(ctx context.Context, db *harmonydb.DB) (common.Address, address.Address, *ecdsa.PrivateKey, error) {
