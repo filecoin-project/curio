@@ -339,6 +339,20 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	if err = verifyDataSetForService(ctx, p.db, serviceLabel, dataSetIdUint64); err != nil {
 		switch {
 		case errors.Is(err, ErrDataSetNotFound), errors.Is(err, ErrDataSetTerminated):
+			// If the dataset is missing, but a create is pending for this service, return 409 without discarding pieces.
+			if errors.Is(err, ErrDataSetNotFound) {
+				var createPending bool
+				_ = p.db.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM pdp_data_set_creates c
+						WHERE c.service = $1 AND c.ok IS NULL
+					)`, serviceLabel).Scan(&createPending)
+				if createPending {
+					http.Error(w, "data set create is pending; retry add after it lands", http.StatusConflict)
+					return
+				}
+			}
+			// Record offense and discard orphan pieces for truly bad adds.
 			if p.recordIPOffense(w, r, OffenseBadDataSetAdd) {
 				return
 			}
