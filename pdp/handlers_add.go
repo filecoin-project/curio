@@ -409,6 +409,25 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 
 	// Preflight: contract validation via eth_call so we can return 4xx on authorization/session-key/funds reverts.
 	if err := p.ethCallValidateAddPieces(workCtx, dataSetId, pieceDataAsCids(pieceDataArray), extraDataBytes); err != nil {
+		// Worker rotation attention: OnlyStorageProvider selector or text.
+		errStr := strings.ToLower(err.Error())
+		if strings.Contains(errStr, "onlystorageprovider") {
+			al := curioalerting.NewAlertingSystem(p.db)
+			_ = al.EmitEvent(workCtx, curioalerting.AlertEvent{
+				System:    "PDP",
+				Subsystem: "AddPieces",
+				Title:     "addPieces rejected: current signer is not the dataset storage provider",
+				Body:      fmt.Sprintf("Signer %s is not authorized for dataset %d; rotate keys or update role", fromAddress.Hex(), dataSetIdUint64),
+				Context:   map[string]string{"from": fromAddress.Hex(), "dataset": strconv.FormatUint(dataSetIdUint64, 10)},
+			})
+			// Nudge retry: set next_retry_at=NOW() for any matching pending intent.
+			_, _ = p.db.Exec(workCtx, `
+				UPDATE pdp_piece_add_intents
+				SET next_retry_at = CURRENT_TIMESTAMP
+				WHERE service = $1 AND data_set = $2
+				  AND signed_hash IS NULL
+			`, serviceLabel, dataSetIdUint64)
+		}
 		http.Error(w, "addPieces validation failed: "+err.Error(), http.StatusConflict)
 		return
 	}
