@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/go-chi/chi/v5"
 	"github.com/ipfs/go-cid"
@@ -392,6 +393,12 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Preflight: contract validation via eth_call so we can return 4xx on authorization/session-key/funds reverts.
+	if err := p.ethCallValidateAddPieces(workCtx, dataSetId, pieceDataAsCids(pieceDataArray), extraDataBytes); err != nil {
+		http.Error(w, "addPieces validation failed: "+err.Error(), http.StatusConflict)
+		return
+	}
+
 	// Step 7: Get the sender address from 'eth_keys' table where role = 'pdp' limit 1
 	fromAddress, err := p.getSenderAddress(ctx)
 	if err != nil {
@@ -652,6 +659,24 @@ func (p *PDPService) insertPieceAdds(txdb *harmonydb.Tx, dataSetId *uint64, txHa
 		}
 	}
 	return nil
+}
+
+// ethCallValidateAddPieces runs a readonly addPieces to surface reverts at request time.
+func (p *PDPService) ethCallValidateAddPieces(ctx context.Context, setId *big.Int, pieces []contract.CidsCid, extra []byte) error {
+	abiData, err := contract.PDPVerifierMetaData.GetAbi()
+	if err != nil {
+		return err
+	}
+	calldata, err := abiData.Pack("addPieces", setId, common.Address{}, pieces, extra)
+	if err != nil {
+		return err
+	}
+	msg := ethereum.CallMsg{
+		To:   &[]common.Address{contract.ContractAddresses().PDPVerifier}[0],
+		Data: calldata,
+	}
+	_, err = p.ethClient.CallContract(ctx, msg, nil)
+	return err
 }
 
 // placePieceRefs copies each parked piece into the hash space its data sets require.
