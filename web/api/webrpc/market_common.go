@@ -21,7 +21,6 @@ import (
 	"github.com/filecoin-project/go-state-types/abi"
 
 	"github.com/filecoin-project/curio/lib/commcidv2"
-	itype "github.com/filecoin-project/curio/market/ipni/types"
 	"github.com/filecoin-project/curio/market/mk20"
 	"github.com/filecoin-project/curio/tasks/indexing"
 )
@@ -182,20 +181,19 @@ func (a *WebRPC) PieceInfo(ctx context.Context, pieceCid string) (*PieceInfo, er
 	size := abi.PaddedPieceSize(ret.Size)
 
 	if ret.PieceCidv2 != "" {
-		for _, flags := range []itype.PdpIpniFlags{0, itype.PDP_IPNI_FLAG_PAYLOAD} {
-			pdpContext := itype.PdpIpniContext{PieceCID: piece, Flags: flags}
-			contextID, err := pdpContext.Marshal()
-			if err != nil {
-				return nil, xerrors.Errorf("failed to marshal PDP piece info: %w", err)
-			}
-			var ad string
-			err = a.Deps.DB.QueryRow(ctx, `SELECT ad_cid FROM ipni WHERE context_id = $1 ORDER BY order_number DESC LIMIT 1`, contextID).Scan(&ad)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return nil, xerrors.Errorf("failed to get ad ID by piece CID for PDP: %w", err)
-			}
-			if err == nil {
-				ret.IPNIAd = append(ret.IPNIAd, ad)
-			}
+		// Latest non-removal ad. piece_cid_v2 matches both legacy ENCRYPTED
+		// ContextIDs and payload-only ContextIDs with secure Metadata.
+		var ad string
+		err = a.Deps.DB.QueryRow(ctx, `
+			SELECT ad_cid FROM ipni
+			WHERE piece_cid_v2 = $1 AND is_rm = false
+			ORDER BY order_number DESC
+			LIMIT 1`, ret.PieceCidv2).Scan(&ad)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, xerrors.Errorf("failed to get ad ID by piece CID for PDP: %w", err)
+		}
+		if err == nil {
+			ret.IPNIAd = append(ret.IPNIAd, ad)
 		}
 	}
 

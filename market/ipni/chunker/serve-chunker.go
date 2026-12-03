@@ -320,19 +320,19 @@ func (p *ServeChunker) getEntry(rctx context.Context, block cid.Cid, speculated 
 
 	p.noSkipCache.Add(pieceCidv2, time.Now().Add(NoSkipCacheTTL))
 
-	var contextID []byte
+	var contextID, adMetadata []byte
 	qerr := p.db.QueryRow(ctx, `
-		SELECT context_id FROM ipni
+		SELECT context_id, metadata FROM ipni
 		WHERE piece_cid_v2 = $1
 		ORDER BY order_number DESC
-		LIMIT 1`, pieceCidv2.String()).Scan(&contextID)
+		LIMIT 1`, pieceCidv2.String()).Scan(&contextID, &adMetadata)
 	var private bool
 	switch {
 	case errors.Is(qerr, pgx.ErrNoRows): // no advertisement: the piece is public
 	case qerr != nil:
 		return nil, xerrors.Errorf("reading latest IPNI context for piece %s: %w", pieceCidv2, qerr)
 	default:
-		private = encryptedPieceContext(contextID, pieceCidv2)
+		private = types.PieceAdIsPrivate(adMetadata, contextID, pieceCidv2)
 	}
 
 	var next ipld.Link
@@ -552,13 +552,9 @@ func (p *ServeChunker) reconstructChunkFromDB(ctx context.Context, chunk, piecev
 }
 
 // encryptedPieceContext reports whether contextID is piece's PDP context with the encrypted flag set.
-// A context that does not decode as that piece is false. The caller passes the piece CID on the chunk.
+// Kept as a thin wrapper for existing tests; prefer types.PieceAdIsPrivate / ContextEncrypted.
 func encryptedPieceContext(contextID []byte, piece cid.Cid) bool {
-	var pi types.PdpIpniContext
-	if err := pi.Unmarshal(contextID); err != nil {
-		return false
-	}
-	return pi.Encrypted() && pi.PieceCID.Equals(piece)
+	return types.ContextEncrypted(contextID, piece)
 }
 
 func (p *ServeChunker) checkIsEntrySkip(ctx context.Context, entry cid.Cid) (bool, error) {
