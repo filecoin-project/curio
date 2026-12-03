@@ -15,6 +15,10 @@ var (
 	ErrDataSetNotFound = errors.New("data set not found")
 	// ErrDataSetTerminated indicates the data set was terminated due to unrecoverable proving failure.
 	ErrDataSetTerminated = errors.New("data set has been terminated due to unrecoverable proving failure")
+	// ErrDataSetDeletePending indicates a delete/termination is pending on the data set.
+	ErrDataSetDeletePending = errors.New("data set has a pending delete or termination")
+	// ErrDataSetPieceDeletePending indicates piece deletions are pending on the data set.
+	ErrDataSetPieceDeletePending = errors.New("data set has pending piece deletions")
 )
 
 // verifyDataSetForService checks that dataSetId exists in pdp_data_sets, belongs to service,
@@ -40,6 +44,34 @@ func verifyDataSetForService(ctx context.Context, db *harmonydb.DB, service stri
 
 	if unrecoverable != nil {
 		return ErrDataSetTerminated
+	}
+
+	// Block adds when a dataset-level delete/termination is pending.
+	var deletePending bool
+	if err := db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pdp_data_set_delete d
+			WHERE d.set_id = $1
+		)
+	`, dataSetId).Scan(&deletePending); err != nil {
+		return fmt.Errorf("failed to check pending delete: %w", err)
+	}
+	if deletePending {
+		return ErrDataSetDeletePending
+	}
+
+	// Block adds while piece deletions are in flight.
+	var pieceDeletePending bool
+	if err := db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pdp_data_set_pieces p
+			WHERE p.data_set = $1 AND p.rm_message_hash IS NOT NULL AND p.removed = FALSE
+		)
+	`, dataSetId).Scan(&pieceDeletePending); err != nil {
+		return fmt.Errorf("failed to check pending piece deletions: %w", err)
+	}
+	if pieceDeletePending {
+		return ErrDataSetPieceDeletePending
 	}
 
 	return nil
