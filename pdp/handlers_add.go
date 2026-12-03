@@ -26,6 +26,7 @@ import (
 	"github.com/filecoin-project/go-state-types/abi"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
+	"github.com/filecoin-project/curio/alertmanager/curioalerting"
 	"github.com/filecoin-project/curio/lib/keysmith"
 	"github.com/filecoin-project/curio/pdp/contract"
 	"github.com/filecoin-project/curio/tasks/hashspace"
@@ -430,6 +431,23 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		data,
 	)
 
+	// Request-time wallet balance safety margin check (Concern 6b)
+	if low, need, have, chkErr := p.checkSenderBalanceMargin(workCtx, fromAddress, txEth); chkErr != nil {
+		httpServerError(w, http.StatusInternalServerError, "Failed to check sender balance: "+chkErr.Error(), chkErr)
+		return
+	} else if low {
+		al := curioalerting.NewAlertingSystem(p.db)
+		_ = al.EmitEvent(workCtx, curioalerting.AlertEvent{
+			System:    "PDP",
+			Subsystem: "AddPieces",
+			Title:     "Low sender wallet balance blocks addPieces",
+			Body:      fmt.Sprintf("Sender %s balance %s below safety margin requirement %s", fromAddress.Hex(), have.String(), need.String()),
+			Context:   map[string]string{"from": fromAddress.Hex()},
+		})
+		http.Error(w, "sender wallet balance below safety margin", http.StatusConflict)
+		return
+	}
+
 	// Step 8: Resolve indexing and ACL intent from cached pdp_data_sets columns (chain-fill if NULL).
 	mustIndex, err := ResolveDatasetIPFSIndexing(workCtx, p.db, p.ethClient, dataSetIdUint64)
 	if err != nil {
@@ -691,6 +709,46 @@ func (p *PDPService) ethCallValidateAddPieces(ctx context.Context, setId *big.In
 	}
 	_, err = p.ethClient.CallContract(ctx, msg, nil)
 	return err
+}
+
+// checkSenderBalanceMargin estimates gas/fees and verifies that the sender balance
+// exceeds a safety margin for this tx. Returns (lowBalance, need, have, err).
+func (p *PDPService) checkSenderBalanceMargin(ctx context.Context, from common.Address, unsigned *types.Transaction) (bool, *big.Int, *big.Int, error) {
+	// Estimate gas like SenderETH does.
+	msg := ethereum.CallMsg{
+		From:  from,
+		To:    unsigned.To(),
+		Value: unsigned.Value(),
+		Data:  unsigned.Data(),
+	}
+	gasLimit, err := p.ethClient.EstimateGas(ctx, msg)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	header, err := p.ethClient.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	baseFee := header.BaseFee
+	if baseFee == nil {
+		return false, nil, nil, fmt.Errorf("base fee unavailable")
+	}
+	tip, err := p.ethClient.SuggestGasTipCap(ctx)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	feeCap := new(big.Int).Add(new(big.Int).Mul(baseFee, big.NewInt(2)), tip)
+	// Apply the same 1.25x overestimate as send path.
+	gasLimit = uint64(float64(gasLimit) * 1.25)
+	need := new(big.Int).Mul(feeCap, new(big.Int).SetUint64(gasLimit))
+	// Add 20% safety headroom.
+	headroom := new(big.Int).Div(need, big.NewInt(5))
+	need.Add(need, headroom)
+	have, err := p.ethClient.PendingBalanceAt(ctx, from)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	return have.Cmp(need) < 0, need, have, nil
 }
 
 // placePieceRefs copies each parked piece into the hash space its data sets require.
