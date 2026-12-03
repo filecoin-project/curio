@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/go-chi/chi/v5"
 	"github.com/ipfs/go-cid"
@@ -413,6 +413,13 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Session key validity margin (Concern 6a): best-effort — when extraData encodes create identity metadata,
+	// enforce at least 1h left if sessionKeyValidBefore(Unix) is present.
+	if tooSoon, until, chkErr := requireSessionKeyAtLeastHour(workCtx, extraDataBytes); chkErr == nil && tooSoon {
+		http.Error(w, fmt.Sprintf("session key expires too soon; requires >=1h, validUntil=%s", until.UTC().Format(time.RFC3339)), http.StatusConflict)
+		return
+	}
+
 	// Step 7: Get the sender address from 'eth_keys' table where role = 'pdp' limit 1
 	fromAddress, err := p.getSenderAddress(ctx)
 	if err != nil {
@@ -691,6 +698,33 @@ func (p *PDPService) ethCallValidateAddPieces(ctx context.Context, setId *big.In
 	}
 	_, err = p.ethClient.CallContract(ctx, msg, nil)
 	return err
+}
+
+// requireSessionKeyAtLeastHour tries to parse sessionKeyValidBefore or sessionKeyValidBeforeUnix
+// from FWSS create identity metadata and enforces >= 1 hour of validity remaining.
+func requireSessionKeyAtLeastHour(ctx context.Context, extra []byte) (tooSoon bool, validUntil time.Time, err error) {
+	id, err := DecodeFWSSCreateIdentity(extra)
+	if err != nil || id == nil {
+		return false, time.Time{}, nil // not applicable
+	}
+	var vb string
+	for i, k := range id.MetadataKeys {
+		if strings.EqualFold(k, "sessionKeyValidBefore") && i < len(id.MetadataValues) {
+			vb = id.MetadataValues[i]
+			t, pErr := time.Parse(time.RFC3339, vb)
+			if pErr == nil {
+				return time.Until(t) < time.Hour, t, nil
+			}
+		}
+		if strings.EqualFold(k, "sessionKeyValidBeforeUnix") && i < len(id.MetadataValues) {
+			vb = id.MetadataValues[i]
+			if sec, pErr := strconv.ParseInt(vb, 10, 64); pErr == nil {
+				t := time.Unix(sec, 0).UTC()
+				return time.Until(t) < time.Hour, t, nil
+			}
+		}
+	}
+	return false, time.Time{}, nil
 }
 
 // placePieceRefs copies each parked piece into the hash space its data sets require.
