@@ -2,6 +2,8 @@ package pdp
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/go-chi/chi/v5"
 	"github.com/ipfs/go-cid"
+	"github.com/yugabyte/pgx/v5"
 
 	commputils "github.com/filecoin-project/go-commp-utils/v2"
 	commcid "github.com/filecoin-project/go-fil-commcid"
@@ -433,16 +436,108 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	// Step 9: Send the transaction
+	// Step 9: Record the add intent DURABLY before broadcast, and pre-insert piece_adds bound to the intent.
+	intentID := int64(0)
+	var existingSignedHash sql.NullString
+	// Whether this request owns the newly-created intent (responsible for sending).
+	ownsIntent := false
+	{
+		// Compute idempotency key as sha256(extraData) + (service, dataSetId).
+		sum := sha256.Sum256(append([]byte(nil), extraDataBytes...))
+		extraDataHash := sum[:]
+
+		_, ierr := p.db.BeginTransaction(workCtx, func(txdb *harmonydb.Tx) (bool, error) {
+			// Attempt to insert a fresh intent.
+			var insID int64
+			var insSigned sql.NullString
+			err := txdb.QueryRow(`
+				INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash)
+				VALUES ($1, $2, $3)
+				ON CONFLICT (service, data_set, extra_data_hash) DO NOTHING
+				RETURNING id, signed_hash
+			`, serviceLabel, dataSetIdUint64, extraDataHash).Scan(&insID, &insSigned)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) && !strings.Contains(strings.ToLower(err.Error()), "no rows") {
+				return false, fmt.Errorf("insert add intent: %w", err)
+			}
+
+			if insID != 0 {
+				// We own the new intent.
+				intentID = insID
+				existingSignedHash = insSigned
+				ownsIntent = true
+			} else {
+				// Fetch existing intent.
+				var id int64
+				var signedHash sql.NullString
+				row := txdb.QueryRow(`
+					SELECT id, signed_hash
+					FROM pdp_piece_add_intents
+					WHERE service = $1 AND data_set = $2 AND extra_data_hash = $3
+					LIMIT 1
+				`, serviceLabel, dataSetIdUint64, extraDataHash)
+				if err := row.Scan(&id, &signedHash); err != nil {
+					return false, fmt.Errorf("select existing add intent: %w", err)
+				}
+				intentID = id
+				existingSignedHash = signedHash
+				ownsIntent = false
+			}
+
+			// If already sent, short-circuit (respond with existing tx).
+			if existingSignedHash.Valid && existingSignedHash.String != "" {
+				return true, nil
+			}
+
+			// Only the owner pre-inserts piece_adds.
+			if ownsIntent {
+				placeholder := fmt.Sprintf("intent:%d", intentID)
+				if err := p.insertPieceAdds(txdb, &dataSetIdUint64, placeholder, payload.Pieces, subPieceInfoMap); err != nil {
+					return false, err
+				}
+				if mustIndex {
+					log.Debugw("Data set metadata exists, marking all subpieces as needing indexing", "dataSetId", dataSetId)
+					subPieceRefIDs := make([]int64, 0, len(subPieceInfoMap))
+					for _, info := range subPieceInfoMap {
+						subPieceRefIDs = append(subPieceRefIDs, info.PDPPieceRefID)
+					}
+					if err := EnableIndexingForPiecesInTx(txdb, serviceLabel, subPieceRefIDs); err != nil {
+						return false, err
+					}
+				}
+			}
+			return true, nil
+		}, harmonydb.OptionRetry())
+		if ierr != nil {
+			httpServerError(w, http.StatusInternalServerError, "Internal server error", ierr)
+			return
+		}
+	}
+
+	// If we found an existing signed hash, return idempotent success.
+	if existingSignedHash.Valid && existingSignedHash.String != "" {
+		loc := path.Join("/pdp/data-sets", dataSetIdStr, "pieces/added", strings.ToLower(existingSignedHash.String))
+		w.Header().Set("Location", loc)
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+
+	// If another request owns the in-progress intent, return 409 (idempotent in-flight).
+	if !ownsIntent {
+		http.Error(w, "addPieces already pending for this data set and extraData", http.StatusConflict)
+		return
+	}
+
+	// Step 10: Send the transaction after durable intent is recorded
 	reason := "pdp-addpieces"
 	txHash, err := p.sender.Send(workCtx, fromAddress, txEth, reason)
 	if err != nil {
 		log.Errorf("Failed to send transaction: %+v", err)
+		// Leave the intent and placeholder rows; client may retry and see 409 until resend succeeds.
 		httpServerError(w, http.StatusInternalServerError, "Failed to send transaction: "+err.Error(), err)
 		return
 	}
 
-	// Step 10: Insert database tracking records
+	// Step 11: Insert database tracking records and bind placeholder rows to the signed hash.
 	txHashLower := strings.ToLower(txHash.Hex())
 	log.Infow("PDP AddPieces: Inserting transaction tracking",
 		"txHash", txHashLower,
@@ -473,21 +568,25 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 			return false, fmt.Errorf("expected 1 row to be inserted, got %d", n)
 		}
 
-		// Insert into pdp_data_set_pieces
-		err = p.insertPieceAdds(txdb, &dataSetIdUint64, txHashLower, payload.Pieces, subPieceInfoMap)
+		// Bind placeholder rows to the final signed tx hash.
+		placeholder := fmt.Sprintf("intent:%d", intentID)
+		_, err = txdb.Exec(`
+			UPDATE pdp_data_set_piece_adds
+			SET add_message_hash = $1
+			WHERE data_set = $2 AND add_message_hash = $3
+		`, txHashLower, dataSetIdUint64, placeholder)
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("binding intent placeholder to signed hash: %w", err)
 		}
 
-		if mustIndex {
-			log.Debugw("Data set metadata exists, marking all subpieces as needing indexing", "dataSetId", dataSetId)
-			subPieceRefIDs := make([]int64, 0, len(subPieceInfoMap))
-			for _, info := range subPieceInfoMap {
-				subPieceRefIDs = append(subPieceRefIDs, info.PDPPieceRefID)
-			}
-			if err := EnableIndexingForPiecesInTx(txdb, serviceLabel, subPieceRefIDs); err != nil {
-				return false, err
-			}
+		// Record the signed hash on the intent.
+		_, err = txdb.Exec(`
+			UPDATE pdp_piece_add_intents
+			SET signed_hash = $1
+			WHERE id = $2
+		`, txHashLower, intentID)
+		if err != nil {
+			return false, fmt.Errorf("updating add intent with signed hash: %w", err)
 		}
 
 		// Return true to commit the transaction
