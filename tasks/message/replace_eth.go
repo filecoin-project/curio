@@ -494,7 +494,16 @@ func (t *ethMessageReplacer) prepareFeeReplacementEthMessage(ctx context.Context
 	if latest.Gas() == 0 {
 		return nil, false, fmt.Errorf("latest signed eth message gas limit is zero for %s nonce %d", from.Hex(), candidate.Nonce)
 	}
+	// Cap total fee exposure; warn when clamped.
+	beforeTotal := new(big.Int).Mul(gasFeeCap, new(big.Int).SetUint64(latest.Gas()))
 	gasFeeCap, gasTipCap = capEthMessageGasFee(gasFeeCap, gasTipCap, latest.Gas())
+	afterTotal := new(big.Int).Mul(gasFeeCap, new(big.Int).SetUint64(latest.Gas()))
+	if afterTotal.Cmp(beforeTotal) < 0 {
+		log.Warnw("replacement gas fee capped by EthMessageReplaceMaxFee",
+			"from", from.Hex(), "nonce", candidate.Nonce,
+			"beforeTotal", beforeTotal.String(), "afterTotal", afterTotal.String(),
+			"gasLimit", latest.Gas())
+	}
 
 	return gethtypes.NewTx(&gethtypes.DynamicFeeTx{
 		ChainID:    new(big.Int).Set(latest.ChainId()),
