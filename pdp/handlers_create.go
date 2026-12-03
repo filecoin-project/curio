@@ -149,7 +149,8 @@ func (p *PDPService) handleCreateDataSetAndAddPieces(w http.ResponseWriter, r *h
 	)
 
 	reason := "pdp-create-and-add"
-	txHash, err := p.sender.Send(workCtx, fromAddress, tx, reason)
+	const addPiecesGasOverestimate = 1.25
+	txHash, err := p.sender.SendWithGasOverestimate(workCtx, fromAddress, tx, reason, addPiecesGasOverestimate)
 	if err != nil {
 		httpServerError(w, http.StatusInternalServerError, "Failed to send transaction: "+err.Error(), err)
 		log.Errorf("Failed to send transaction: %+v", err)
