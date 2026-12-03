@@ -222,6 +222,33 @@ func TestConfirmationForCheck_sendOnlyReceipt(t *testing.T) {
 	}
 }
 
+func TestRollbackAddPieces_SchedulesRetry(t *testing.T) {
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+	// Seed waiter and intent.
+	txh := "0x" + common.Hash{2}.Hex()[2:]
+	_, err = db.Exec(ctx, `INSERT INTO message_waits_eth (signed_tx_hash, tx_status) VALUES ($1, 'confirmed')`, txh)
+	require.NoError(t, err)
+	_, err = db.Exec(ctx, `
+		INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash, signed_hash)
+		VALUES ('public', 123, decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), $1)
+	`, txh)
+	require.NoError(t, err)
+	rt := &ReorgCheckTask{db: db}
+	_, err = db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+		if _, err := rt.rollbackAddPiecesTx(ctx, tx, strings.ToLower(txh)); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+	require.NoError(t, err)
+	var due bool
+	err = db.QueryRow(ctx, `SELECT next_retry_at <= CURRENT_TIMESTAMP FROM pdp_piece_add_intents WHERE signed_hash = $1`, strings.ToLower(txh)).Scan(&due)
+	require.NoError(t, err)
+	require.True(t, due)
+}
+
 func TestConfirmationForCheck_sendOnlyNotFound(t *testing.T) {
 	rt := &ReorgCheckTask{eth: &mockEthReorg{rcptErr: ethereum.NotFound}}
 	_, _, ready, dropped, err := rt.confirmationForCheck(context.Background(), reorgCheckCandidate{
