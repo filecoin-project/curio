@@ -261,6 +261,11 @@ func (f ethTxSenderFunc) Send(ctx context.Context, from common.Address, tx *etht
 	return f(ctx, from, tx, reason)
 }
 
+// Satisfy pdp.ETHTxSender on branches where it includes SendWithGasOverestimate.
+func (f ethTxSenderFunc) SendWithGasOverestimate(ctx context.Context, from common.Address, tx *ethtypes.Transaction, reason string, overestimate float64) (common.Hash, error) {
+	return f(ctx, from, tx, reason)
+}
+
 func httpBody(t *testing.T, res *http.Response) string {
 	t.Helper()
 	b, err := io.ReadAll(res.Body)
