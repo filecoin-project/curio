@@ -516,8 +516,7 @@ func (t *ethMessageReplacer) prepareFeeReplacementEthMessage(ctx context.Context
 			_ = al.EmitEvent(context.Background(), curioalerting.AlertEvent{
 				System:    "PDP",
 				Subsystem: "AddPieces",
-				Title:     "replacement fee capped at max; add may stall",
-				Body:      fmt.Sprintf("From %s nonce %d replacement total fee was capped; consider raising EthMessageReplaceMaxFee", from.Hex(), candidate.Nonce),
+				Message:   fmt.Sprintf("replacement fee capped at max for %s nonce %d; add may stall. Consider raising EthMessageReplaceMaxFee", from.Hex(), candidate.Nonce),
 				Context:   map[string]string{"from": from.Hex()},
 			})
 		}
