@@ -1,4 +1,4 @@
-package webrpc
+package roles
 
 import (
 	"errors"
@@ -7,9 +7,9 @@ import (
 )
 
 func TestRetargetPassKeepsGoingAfterOneDataSetFails(t *testing.T) {
-	result := &PDPPayeeRetargetResult{
+	result := &RetargetResult{
 		Submitted: []string{},
-		Failed:    []PDPPayeeRetargetFailure{},
+		Failed:    []RetargetFailure{},
 	}
 
 	recordRetargetFailure(result, 1144, errors.New("execution reverted: LockupNotSettledRateChangeNotAllowed"))
