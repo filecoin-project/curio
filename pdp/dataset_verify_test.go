@@ -42,4 +42,3 @@ func TestVerifyDataSetForService_DeleteAndPieceDeletePending(t *testing.T) {
 	err = verifyDataSetForService(ctx, db, "svc", 42)
 	require.ErrorIs(t, err, ErrDataSetPieceDeletePending)
 }
-
