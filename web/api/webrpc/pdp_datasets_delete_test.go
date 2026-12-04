@@ -72,3 +72,33 @@ func TestIntegration_PDPDataSetRequestDeletion(t *testing.T) {
 		clientRequestedDataSet: {client: true},
 	}, got)
 }
+
+func TestIntegration_PDPDataSetRequestDeletion_RecordsRequestTime(t *testing.T) {
+	const (
+		freshDataSet          = int64(920_000_000_011)
+		unrequestedRowDataSet = int64(920_000_000_012)
+	)
+
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+	rpc := &WebRPC{Deps: &deps.Deps{DB: db}}
+
+	for _, id := range []int64{freshDataSet, unrequestedRowDataSet} {
+		insertRequestDeletionDataSet(t, ctx, db, id)
+	}
+	_, err = db.Exec(ctx, `INSERT INTO pdp_delete_data_set (id) VALUES ($1)`, unrequestedRowDataSet)
+	require.NoError(t, err)
+
+	require.NoError(t, rpc.PDPDataSetRequestDeletion(ctx, freshDataSet))
+	require.NoError(t, rpc.PDPDataSetRequestDeletion(ctx, unrequestedRowDataSet))
+
+	var timed int
+	require.NoError(t, db.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM pdp_delete_data_set
+		WHERE operator_requested_deletion
+		  AND termination_requested_at IS NOT NULL
+	`).Scan(&timed))
+	require.Equal(t, 2, timed, "a new request and a taken-over row both record when the operator asked")
+}

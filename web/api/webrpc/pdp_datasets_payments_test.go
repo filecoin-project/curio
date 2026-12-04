@@ -27,6 +27,33 @@ func TestMonthlyIncome(t *testing.T) {
 	require.Empty(t, monthlyIncome(rail(rate, head+1), 0), "terminated, chain head unknown")
 }
 
+func TestPaymentsRemaining(t *testing.T) {
+	const head = int64(1_000_000)
+	const lockup = int64(86400)
+	noEnd := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+
+	require.True(t, fundsHaveNoEnd(noEnd))
+	require.False(t, fundsHaveNoEnd(big.NewInt(head+lockup)))
+	require.False(t, fundsHaveNoEnd(nil))
+
+	one := paymentsRemaining(big.NewInt(head+lockup), big.NewInt(lockup), head)
+	require.NotNil(t, one)
+	require.Equal(t, int64(1), *one)
+
+	zero := paymentsRemaining(big.NewInt(head-1), big.NewInt(lockup), head)
+	require.NotNil(t, zero)
+	require.Equal(t, int64(0), *zero)
+
+	partial := paymentsRemaining(big.NewInt(head+lockup-1), big.NewInt(lockup), head)
+	require.NotNil(t, partial)
+	require.Equal(t, int64(0), *partial)
+
+	require.Nil(t, paymentsRemaining(noEnd, big.NewInt(lockup), head))
+	require.Nil(t, paymentsRemaining(nil, big.NewInt(lockup), head))
+	require.Nil(t, paymentsRemaining(big.NewInt(head+lockup), big.NewInt(0), head))
+	require.Nil(t, paymentsRemaining(big.NewInt(head+lockup), big.NewInt(lockup), 0))
+}
+
 func TestFundedDays(t *testing.T) {
 	const head = int64(1_000_000)
 	noEnd := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))

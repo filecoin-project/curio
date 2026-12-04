@@ -54,6 +54,9 @@ type Snapshot struct {
 	Status               string
 	Reason               string
 	DeleteDatePending    bool
+	// RailFinalized: FilecoinPay zeroed the rail at its final settlement, so
+	// SettledUpTo and RailEndEpoch are unset.
+	RailFinalized bool
 }
 
 func bigIntEpoch(v *big.Int) *int64 {
