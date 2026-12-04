@@ -6,8 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/go-chi/chi/v5"
 	"context"
+	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
@@ -71,4 +71,3 @@ func TestAddStatusEchoesPayerCost(t *testing.T) {
 	require.Equal(t, "0", body.PayerCost.OneTime)
 	require.Equal(t, "0xdeadbeef", body.PayerCost.Token)
 }
-
