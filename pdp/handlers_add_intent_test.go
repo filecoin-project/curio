@@ -1,5 +1,3 @@
-//go:build harmony_itest
-
 package pdp
 
 import (
