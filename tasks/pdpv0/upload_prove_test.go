@@ -438,6 +438,11 @@ func (f uploadProveEthSender) Send(ctx context.Context, from common.Address, tx 
 	return f(ctx, from, tx, reason)
 }
 
+// Satisfy pdp.ETHTxSender when it includes SendWithGasOverestimate.
+func (f uploadProveEthSender) SendWithGasOverestimate(ctx context.Context, from common.Address, tx *ethtypes.Transaction, reason string, overestimate float64) (common.Hash, error) {
+	return f(ctx, from, tx, reason)
+}
+
 type uploadProveEthClient struct{}
 
 var _ ethchain.EthClient = uploadProveEthClient{}
