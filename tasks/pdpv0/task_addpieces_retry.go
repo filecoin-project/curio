@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
-	"time"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 	"github.com/filecoin-project/curio/lib/ethchain"
+	pdputil "github.com/filecoin-project/curio/pdp"
 	"github.com/filecoin-project/curio/pdp/contract"
 	"github.com/filecoin-project/curio/tasks/message"
 )
@@ -189,11 +189,11 @@ func (t *AddPiecesRetryTask) loadPieceDataBytes(ctx context.Context, addHash str
 	}
 	out := make([]contract.CidsCid, 0, len(rows))
 	for _, r := range rows {
-		v1, err := ParsePieceCid(r.PieceV1)
+		v1, err := pdputil.ParsePieceCid(r.PieceV1)
 		if err != nil {
 			return nil, err
 		}
-		v2, err := PieceCidV2FromV1(v1.CidV1, r.RawSize)
+		v2, err := pdputil.PieceCidV2FromV1(v1.CidV1, r.RawSize)
 		if err != nil {
 			return nil, err
 		}
