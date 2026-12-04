@@ -1,12 +1,13 @@
 package pdp
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
-	"context"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
 
@@ -16,7 +17,7 @@ import (
 func TestAddStatusEchoesPayerCost(t *testing.T) {
 	db, err := harmonydb.NewFromConfigWithITestID(t)
 	require.NoError(t, err)
-	p := NewPDPService(t.Context(), db, nil, nil, nil, nil, nil, nil, nil)
+	p := NewPDPService(t.Context(), db, nil, nil, nil, nil, nil, nil, nil, nil)
 
 	ctx := t.Context()
 	// Seed data set and message wait + intent with payer cost.
@@ -24,7 +25,8 @@ func TestAddStatusEchoesPayerCost(t *testing.T) {
 	require.NoError(t, err)
 	_, err = db.Exec(ctx, `INSERT INTO pdp_data_sets (id, service, create_message_hash) VALUES (42,'public','0xhash')`)
 	require.NoError(t, err)
-	txh := "0xabc"
+	// Status lookup requires 0x plus 64 hex characters.
+	txh := "0x" + strings.Repeat("ab", 32)
 	_, err = db.Exec(ctx, `INSERT INTO message_waits_eth (signed_tx_hash, tx_status) VALUES ($1, 'pending')`, txh)
 	require.NoError(t, err)
 	_, err = db.Exec(ctx, `
