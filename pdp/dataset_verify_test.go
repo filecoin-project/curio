@@ -19,12 +19,13 @@ func TestVerifyDataSetForService_DeleteAndPieceDeletePending(t *testing.T) {
 	_, err = db.Exec(ctx, `INSERT INTO pdp_data_sets (id, service, create_message_hash) VALUES (42,'svc','0xhash')`)
 	require.NoError(t, err)
 
-	// Pending dataset delete blocks adds
-	_, err = db.Exec(ctx, `INSERT INTO pdp_data_set_delete (id, client, set_id) VALUES (1, '0x0', 42)`)
+	// Pending dataset delete blocks adds. id is TEXT, so the key must be a string.
+	_, err = db.Exec(ctx, `INSERT INTO pdp_data_set_delete (id, client, set_id) VALUES ('1', '0x0', 42)`)
 	require.NoError(t, err)
 	err = verifyDataSetForService(ctx, db, "svc", 42)
 	require.ErrorIs(t, err, ErrDataSetDeletePending)
-	_, _ = db.Exec(ctx, `DELETE FROM pdp_data_set_delete WHERE id = 1`)
+	_, err = db.Exec(ctx, `DELETE FROM pdp_data_set_delete WHERE id = '1'`)
+	require.NoError(t, err)
 
 	// Pending piece delete blocks adds
 	_, err = db.Exec(ctx, `
