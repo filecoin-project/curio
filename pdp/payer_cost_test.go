@@ -14,4 +14,3 @@ func TestCeilDiv(t *testing.T) {
 	require.Equal(t, "2", ceilDiv(big.NewInt(11), big.NewInt(10)).String())
 	require.Equal(t, "3", ceilDiv(big.NewInt(21), big.NewInt(10)).String())
 }
-
