@@ -16,6 +16,7 @@ import (
 	"github.com/filecoin-project/lotus/storage/sealer/fsutil"
 )
 
+//safetylint:concurrentsafe the path string is not mutated; storage lives in the JSON file.
 type BasicLocalStorage struct {
 	PathToJSON string
 }

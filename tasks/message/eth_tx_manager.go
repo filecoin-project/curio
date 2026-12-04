@@ -7,6 +7,7 @@ import (
 )
 
 // EthTransactionManager provides a simple interface for managing Ethereum transactions in the database
+//safetylint:concurrentsafe implementations must be safe for concurrent use.
 type EthTransactionManager interface {
 	// AssignPendingToMachine assigns pending transactions to a machine for processing
 	AssignPendingToMachine(ctx context.Context, machineID int64) (int, error)

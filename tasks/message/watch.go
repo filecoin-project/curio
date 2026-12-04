@@ -21,6 +21,7 @@ import (
 
 const MinConfidence = 5
 
+//safetylint:concurrentsafe chain API: implementations must be safe for concurrent use.
 type MessageWaiterApi interface {
 	StateGetActor(ctx context.Context, actor address.Address, tsk types.TipSetKey) (*types.Actor, error)
 	ChainGetTipSetByHeight(context.Context, abi.ChainEpoch, types.TipSetKey) (*types.TipSet, error)

@@ -30,6 +30,7 @@ const (
 )
 
 // EthClient is an interface for the Ethereum client operations we need
+//safetylint:concurrentsafe chain client: implementations must be safe for concurrent use.
 type EthClient interface {
 	TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error)
 	TransactionByHash(ctx context.Context, txHash common.Hash) (tx *types.Transaction, isPending bool, err error)
@@ -37,6 +38,7 @@ type EthClient interface {
 }
 
 // TaskEngine is an interface for the parts of harmonytask.TaskEngine we need
+//safetylint:concurrentsafe narrow view of harmonytask.TaskEngine; implementations must be safe for concurrent use.
 type TaskEngine interface {
 	ResourcesAvailable() resources.Resources
 }

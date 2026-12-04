@@ -45,6 +45,7 @@ func init() {
 	}
 }
 
+//safetylint:concurrentsafe implementations must be safe for concurrent use.
 type LocalStorage interface {
 	GetStorage() (storiface.StorageConfig, error)
 	SetStorage(func(*storiface.StorageConfig)) error

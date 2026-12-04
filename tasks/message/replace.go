@@ -62,6 +62,7 @@ func capMessageGasFee(msg *types.Message, sendSpec *api.MessageSendSpec) {
 
 //go:generate go run github.com/golang/mock/mockgen -source=replace.go -destination=replace_mock/mock.go -package=replace_mock MessageReplaceAPI
 
+//safetylint:concurrentsafe chain API: implementations must be safe for concurrent use.
 type MessageReplaceAPI interface {
 	StateMinerInfo(ctx context.Context, actor address.Address, tsk types.TipSetKey) (api.MinerInfo, error)
 	StateAccountKey(ctx context.Context, addr address.Address, tsk types.TipSetKey) (address.Address, error)

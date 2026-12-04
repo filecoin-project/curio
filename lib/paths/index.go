@@ -29,6 +29,7 @@ type findSectorCacheKey struct{}
 
 var FindSectorCacheKey = findSectorCacheKey{}
 
+//safetylint:concurrentsafe implementations must be safe for concurrent use.
 type SectorIndex interface { // part of storage-miner api
 	StorageAttach(context.Context, storiface.StorageInfo, fsutil.FsStat) error
 	StorageDetach(ctx context.Context, id storiface.ID, url string) error

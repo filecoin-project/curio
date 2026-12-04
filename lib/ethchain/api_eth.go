@@ -12,6 +12,7 @@ import (
 	"github.com/filecoin-project/curio/api"
 )
 
+//safetylint:concurrentsafe chain client: implementations must be safe for concurrent use.
 type EthClient interface {
 	BalanceAt(ctx context.Context, account common.Address, blockNumber *big.Int) (*big.Int, error)
 	BalanceAtHash(ctx context.Context, account common.Address, blockHash common.Hash) (*big.Int, error)

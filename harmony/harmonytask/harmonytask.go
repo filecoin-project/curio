@@ -188,6 +188,7 @@ type AddTaskFunc func(extraInfo func(TaskID, *harmonydb.Tx) (shouldCommit bool, 
 // themselves immutable after New(); they carry their own concurrency
 // discipline either via delegation (peering) or via the single-threaded
 // scheduler-goroutine invariant (schedulerChannel consumer).
+//safetylint:concurrentsafe field partition above is the concurrency contract.
 type TaskEngine struct {
 	cfg     taskEngineConfig
 	atomics taskEngineAtomics

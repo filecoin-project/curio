@@ -45,6 +45,7 @@ func init() {
 	}
 }
 
+//safetylint:concurrentsafe chain API: implementations must be safe for concurrent use.
 type SenderAPI interface {
 	StateAccountKey(ctx context.Context, addr address.Address, tsk types.TipSetKey) (address.Address, error)
 	GasEstimateMessageGas(ctx context.Context, msg *types.Message, spec *api.MessageSendSpec, tsk types.TipSetKey) (*types.Message, error)
@@ -54,6 +55,7 @@ type SenderAPI interface {
 	MpoolPush(context.Context, *types.SignedMessage) (cid.Cid, error)
 }
 
+//safetylint:concurrentsafe implementations must be safe for concurrent use.
 type SignerAPI interface {
 	WalletSignMessage(context.Context, address.Address, *types.Message) (*types.SignedMessage, error)
 }

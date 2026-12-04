@@ -18,6 +18,7 @@ const (
 	messageWaitsEthGCRetention = int64(builtin.EpochsInDay * 30) // 30 days
 )
 
+//safetylint:concurrentsafe chain client: implementations must be safe for concurrent use.
 type ethMsgWaitsGC interface {
 	BlockNumber(ctx context.Context) (uint64, error)
 }

@@ -41,6 +41,7 @@ const (
 
 var errAlreadyLocked = errors.New("already locked")
 
+//safetylint:concurrentsafe holds only a DB pool and an alerting client; no local mutable memory.
 type DBIndex struct {
 	alerting curioalerting.AlertingInterface
 
