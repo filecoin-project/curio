@@ -23,4 +23,3 @@ func TestExtractRevertSelector(t *testing.T) {
 type errSelector string
 
 func (e errSelector) Error() string { return string(e) }
-
