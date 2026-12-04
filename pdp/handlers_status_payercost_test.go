@@ -20,9 +20,7 @@ func TestAddStatusEchoesPayerCost(t *testing.T) {
 	p := NewPDPService(t.Context(), db, nil, nil, nil, nil, nil, nil, nil, nil)
 
 	ctx := t.Context()
-	// Seed data set and message wait + intent with payer cost.
-	_, err = db.Exec(ctx, `INSERT INTO pdp_services (pubkey, service_label) VALUES (decode('01','hex'),'public')`)
-	require.NoError(t, err)
+	// The public service row is created by migration. Seed the data set, message wait, and intent.
 	_, err = db.Exec(ctx, `INSERT INTO pdp_data_sets (id, service, create_message_hash) VALUES (42,'public','0xhash')`)
 	require.NoError(t, err)
 	// Status lookup requires 0x plus 64 hex characters.
