@@ -183,6 +183,7 @@ func reconcileStaleReceipt(ctx context.Context, db *harmonydb.DB, eth ethchain.E
 				WHERE LOWER(TRIM(BOTH FROM signed_hash)) = $1
 				  AND terminal = FALSE
 			`, normalizeTxHash(wait.TxHash))
+			kickAddPiecesRetry()
 		}
 		return nil
 	case receiptLost:
@@ -213,6 +214,7 @@ func reconcileStaleReceipt(ctx context.Context, db *harmonydb.DB, eth ethchain.E
 				WHERE LOWER(TRIM(BOTH FROM signed_hash)) = $1
 				  AND terminal = FALSE
 			`, normalizeTxHash(wait.TxHash))
+			kickAddPiecesRetry()
 		}
 		return nil
 	case receiptDeferred:

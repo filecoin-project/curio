@@ -283,6 +283,14 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	workCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
+	// Send failure starts the bounded addPieces retry. The callback uses its own context.
+	var addFailure bool
+	defer func() {
+		if addFailure {
+			notifyAddPiecesFailed(context.WithoutCancel(workCtx))
+		}
+	}()
+
 	// Step 1: Verify that the request is authorized using ECDSA JWT
 	serviceLabel, err := p.AuthService(r)
 	if err != nil {
@@ -462,6 +470,7 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	txHash, err := p.sender.Send(workCtx, fromAddress, txEth, reason)
 	if err != nil {
 		log.Errorf("Failed to send transaction: %+v", err)
+		addFailure = true
 		p.releaseAddIntentAfterSendError(dataSetIdUint64, intentID)
 		httpServerError(w, http.StatusInternalServerError, "Failed to send transaction: "+err.Error(), err)
 		return
