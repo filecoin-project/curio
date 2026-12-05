@@ -83,3 +83,74 @@ func TestIntegration_AddIntent_DeduplicatesOnUniqueKey(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, hash, verified)
 }
+
+func TestIntegration_AddIntent_ReusesFailedAndDeletedAdds(t *testing.T) {
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+
+	svc := "add-intent-reuse-" + time.Now().Format("150405.000000")
+	_, err = db.Exec(ctx, `INSERT INTO pdp_services (pubkey, service_label) VALUES ($1, $2)`, []byte(svc), svc)
+	require.NoError(t, err)
+
+	var dataSetID uint64
+	err = db.QueryRow(ctx, `SELECT COALESCE(MAX(id), 1000000) + 1 FROM pdp_data_sets`).Scan(&dataSetID)
+	require.NoError(t, err)
+	_, err = db.Exec(ctx, `
+		INSERT INTO pdp_data_sets (id, service, create_message_hash)
+		VALUES ($1, $2, $3)
+	`, dataSetID, svc, "0xcreatedummy-"+svc)
+	require.NoError(t, err)
+
+	insertIntent := func(hash string, extra byte) int64 {
+		t.Helper()
+		var id int64
+		err := db.QueryRow(ctx, `
+			INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash, signed_hash)
+			VALUES ($1, $2, $3, $4)
+			RETURNING id
+		`, svc, dataSetID, []byte{extra}, hash).Scan(&id)
+		require.NoError(t, err)
+		return id
+	}
+
+	pendingHash := "0xpending-" + svc
+	failedHash := "0xfailed-" + svc
+	deletedHash := "0xdeleted-" + svc
+
+	pendingID := insertIntent(pendingHash, 1)
+	_, err = db.Exec(ctx, `INSERT INTO message_waits_eth (signed_tx_hash, tx_status) VALUES ($1, 'pending')`, pendingHash)
+	require.NoError(t, err)
+
+	failedID := insertIntent(failedHash, 2)
+	_, err = db.Exec(ctx, `INSERT INTO message_waits_eth (signed_tx_hash, tx_status, tx_success) VALUES ($1, 'confirmed', FALSE)`, failedHash)
+	require.NoError(t, err)
+
+	deletedID := insertIntent(deletedHash, 3)
+	_, err = db.Exec(ctx, `INSERT INTO message_waits_eth (signed_tx_hash, tx_status, tx_success) VALUES ($1, 'confirmed', TRUE)`, deletedHash)
+	require.NoError(t, err)
+
+	_, err = db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+		action, err := classifyAddIntent(tx, pendingID)
+		require.NoError(t, err)
+		require.Equal(t, addIntentReplay, action)
+
+		action, err = classifyAddIntent(tx, failedID)
+		require.NoError(t, err)
+		require.Equal(t, addIntentReuse, action)
+
+		action, err = classifyAddIntent(tx, deletedID)
+		require.NoError(t, err)
+		require.Equal(t, addIntentReuse, action)
+
+		require.NoError(t, releaseAddIntent(tx, dataSetID, failedID, failedHash))
+		require.NoError(t, releaseAddIntent(tx, dataSetID, deletedID, deletedHash))
+		return true, nil
+	}, harmonydb.OptionRetry())
+	require.NoError(t, err)
+
+	var left int64
+	err = db.QueryRow(ctx, `SELECT COUNT(*) FROM pdp_piece_add_intents WHERE id = ANY($1)`, []int64{pendingID, failedID, deletedID}).Scan(&left)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), left)
+}

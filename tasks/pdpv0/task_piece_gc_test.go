@@ -22,6 +22,7 @@ import (
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 	"github.com/filecoin-project/curio/market/ipni/ipniculib"
 	ipnitypes "github.com/filecoin-project/curio/market/ipni/types"
+	"github.com/filecoin-project/curio/pdp"
 	"github.com/filecoin-project/curio/tasks/tasknames"
 )
 
@@ -326,4 +327,64 @@ func TestPieceGCPendingAddProtectsReferencesBetweenPhases(t *testing.T) {
 	pieces, err = processIPNICleanup(t.Context(), db, &config.HTTPConfig{}, config.NewDynamic(2))
 	require.NoError(t, err)
 	require.Empty(t, pieces)
+}
+
+func TestClearAddIntentWhenRemovedPieceIsLast(t *testing.T) {
+	db, piece := newPieceGCFixture(t)
+	ctx := t.Context()
+	svc := "intent-gc"
+	_, err := db.Exec(ctx, `INSERT INTO pdp_services (pubkey, service_label) VALUES ($1, $2)`, []byte("intent-gc-key"), svc)
+	require.NoError(t, err)
+
+	var dataSetID int64
+	err = db.QueryRow(ctx, `SELECT COALESCE(MAX(id), 1000000) + 1 FROM pdp_data_sets`).Scan(&dataSetID)
+	require.NoError(t, err)
+	_, err = db.Exec(ctx, `INSERT INTO pdp_data_sets (id, service, create_message_hash) VALUES ($1, $2, $3)`, dataSetID, svc, "0xintent-gc-create")
+	require.NoError(t, err)
+
+	const hash = "0xintentremoved"
+	_, err = db.Exec(ctx, `
+		INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash, signed_hash)
+		VALUES ($1, $2, $3, $4)
+	`, svc, dataSetID, []byte{9}, hash)
+	require.NoError(t, err)
+
+	insertPiece := func(pieceID int64, removed bool) {
+		t.Helper()
+		_, err := db.Exec(ctx, `
+			INSERT INTO pdp_data_set_pieces (
+				data_set, piece, add_message_hash, add_message_index, piece_id,
+				sub_piece, sub_piece_offset, sub_piece_size, pdp_pieceref, removed
+			) VALUES ($1, $2, $3, 0, $4, $2, 0, $5, $6, $7)
+		`, dataSetID, piece.v1.String(), hash, pieceID, notifyTestPaddedSize, piece.pdpRef, removed)
+		require.NoError(t, err)
+	}
+	insertPiece(1, true)
+	insertPiece(2, false)
+
+	_, err = db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+		return true, pdp.ClearAddIntentForRemovedPiece(tx, dataSetID, 1)
+	}, harmonydb.OptionRetry())
+	require.NoError(t, err)
+
+	var intents int64
+	err = db.QueryRow(ctx, `SELECT COUNT(*) FROM pdp_piece_add_intents WHERE signed_hash = $1`, hash).Scan(&intents)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), intents)
+
+	_, err = db.Exec(ctx, `UPDATE pdp_data_set_pieces SET removed = TRUE WHERE data_set = $1 AND piece_id = 2`, dataSetID)
+	require.NoError(t, err)
+	_, err = db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+		return true, pdp.ClearAddIntentForRemovedPiece(tx, dataSetID, 2)
+	}, harmonydb.OptionRetry())
+	require.NoError(t, err)
+
+	err = db.QueryRow(ctx, `SELECT COUNT(*) FROM pdp_piece_add_intents WHERE signed_hash = $1`, hash).Scan(&intents)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), intents)
+
+	var piecesLeft int64
+	err = db.QueryRow(ctx, `SELECT COUNT(*) FROM pdp_data_set_pieces WHERE data_set = $1`, dataSetID).Scan(&piecesLeft)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), piecesLeft)
 }

@@ -3,7 +3,6 @@ package pdp
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +17,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/go-chi/chi/v5"
 	"github.com/ipfs/go-cid"
-	"github.com/yugabyte/pgx/v5"
 
 	commputils "github.com/filecoin-project/go-commp-utils/v2"
 	commcid "github.com/filecoin-project/go-fil-commcid"
@@ -436,81 +434,13 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	// Step 9: Record the add intent DURABLY before broadcast, and pre-insert piece_adds bound to the intent.
-	intentID := int64(0)
-	var existingSignedHash sql.NullString
-	// Whether this request owns the newly-created intent (responsible for sending).
-	ownsIntent := false
-	{
-		// Compute idempotency key as sha256(extraData) + (service, dataSetId).
-		sum := sha256.Sum256(append([]byte(nil), extraDataBytes...))
-		extraDataHash := sum[:]
-
-		_, ierr := p.db.BeginTransaction(workCtx, func(txdb *harmonydb.Tx) (bool, error) {
-			// Attempt to insert a fresh intent.
-			var insID int64
-			var insSigned sql.NullString
-			err := txdb.QueryRow(`
-				INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash)
-				VALUES ($1, $2, $3)
-				ON CONFLICT (service, data_set, extra_data_hash) DO NOTHING
-				RETURNING id, signed_hash
-			`, serviceLabel, dataSetIdUint64, extraDataHash).Scan(&insID, &insSigned)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) && !strings.Contains(strings.ToLower(err.Error()), "no rows") {
-				return false, fmt.Errorf("insert add intent: %w", err)
-			}
-
-			if insID != 0 {
-				// We own the new intent.
-				intentID = insID
-				existingSignedHash = insSigned
-				ownsIntent = true
-			} else {
-				// Fetch existing intent.
-				var id int64
-				var signedHash sql.NullString
-				row := txdb.QueryRow(`
-					SELECT id, signed_hash
-					FROM pdp_piece_add_intents
-					WHERE service = $1 AND data_set = $2 AND extra_data_hash = $3
-					LIMIT 1
-				`, serviceLabel, dataSetIdUint64, extraDataHash)
-				if err := row.Scan(&id, &signedHash); err != nil {
-					return false, fmt.Errorf("select existing add intent: %w", err)
-				}
-				intentID = id
-				existingSignedHash = signedHash
-				ownsIntent = false
-			}
-
-			// If already sent, short-circuit (respond with existing tx).
-			if existingSignedHash.Valid && existingSignedHash.String != "" {
-				return true, nil
-			}
-
-			// Only the owner pre-inserts piece_adds.
-			if ownsIntent {
-				placeholder := fmt.Sprintf("intent:%d", intentID)
-				if err := p.insertPieceAdds(txdb, &dataSetIdUint64, placeholder, payload.Pieces, subPieceInfoMap); err != nil {
-					return false, err
-				}
-				if mustIndex {
-					log.Debugw("Data set metadata exists, marking all subpieces as needing indexing", "dataSetId", dataSetId)
-					subPieceRefIDs := make([]int64, 0, len(subPieceInfoMap))
-					for _, info := range subPieceInfoMap {
-						subPieceRefIDs = append(subPieceRefIDs, info.PDPPieceRefID)
-					}
-					if err := EnableIndexingForPiecesInTx(txdb, serviceLabel, subPieceRefIDs); err != nil {
-						return false, err
-					}
-				}
-			}
-			return true, nil
-		}, harmonydb.OptionRetry())
-		if ierr != nil {
-			httpServerError(w, http.StatusInternalServerError, "Internal server error", ierr)
-			return
-		}
+	// Step 9: Record the add intent before broadcast, and pre-insert piece_adds bound to the intent.
+	// An intent whose pieces were deleted, or whose send failed, is removed so the piece can be added again.
+	sum := sha256.Sum256(append([]byte(nil), extraDataBytes...))
+	intentID, existingSignedHash, ownsIntent, ierr := p.claimAddIntent(workCtx, serviceLabel, dataSetIdUint64, sum[:], payload.Pieces, subPieceInfoMap, mustIndex)
+	if ierr != nil {
+		httpServerError(w, http.StatusInternalServerError, "Internal server error", ierr)
+		return
 	}
 
 	// If we found an existing signed hash, return idempotent success.
@@ -532,7 +462,7 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	txHash, err := p.sender.Send(workCtx, fromAddress, txEth, reason)
 	if err != nil {
 		log.Errorf("Failed to send transaction: %+v", err)
-		// Leave the intent and placeholder rows; client may retry and see 409 until resend succeeds.
+		p.releaseAddIntentAfterSendError(dataSetIdUint64, intentID)
 		httpServerError(w, http.StatusInternalServerError, "Failed to send transaction: "+err.Error(), err)
 		return
 	}
@@ -569,7 +499,7 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		}
 
 		// Bind placeholder rows to the final signed tx hash.
-		placeholder := fmt.Sprintf("intent:%d", intentID)
+		placeholder := addIntentPlaceholder(intentID)
 		_, err = txdb.Exec(`
 			UPDATE pdp_data_set_piece_adds
 			SET add_message_hash = $1
