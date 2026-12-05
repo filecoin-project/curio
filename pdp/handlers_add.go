@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/go-chi/chi/v5"
@@ -344,6 +345,20 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	if err = verifyDataSetForService(ctx, p.db, serviceLabel, dataSetIdUint64); err != nil {
 		switch {
 		case errors.Is(err, ErrDataSetNotFound), errors.Is(err, ErrDataSetTerminated):
+			// If the dataset is missing, but a create is pending for this service, return 409 without discarding pieces.
+			if errors.Is(err, ErrDataSetNotFound) {
+				var createPending bool
+				_ = p.db.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM pdp_data_set_creates c
+						WHERE c.service = $1 AND c.ok IS NULL
+					)`, serviceLabel).Scan(&createPending)
+				if createPending {
+					http.Error(w, "data set create is pending; retry add after it lands", http.StatusConflict)
+					return
+				}
+			}
+			// Record offense and discard orphan pieces for truly bad adds.
 			if p.recordIPOffense(w, r, OffenseBadDataSetAdd) {
 				return
 			}
@@ -395,6 +410,12 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		httpServerError(w, http.StatusInternalServerError, "Failed to pack method call: "+err.Error(), err)
+		return
+	}
+
+	// Preflight: contract validation via eth_call so we can return 4xx on authorization/session-key/funds reverts.
+	if err := p.ethCallValidateAddPieces(workCtx, dataSetId, pieceDataAsCids(pieceDataArray), extraDataBytes); err != nil {
+		http.Error(w, "addPieces validation failed: "+err.Error(), http.StatusConflict)
 		return
 	}
 
@@ -592,6 +613,24 @@ func (p *PDPService) insertPieceAdds(txdb *harmonydb.Tx, dataSetId *uint64, txHa
 		}
 	}
 	return nil
+}
+
+// ethCallValidateAddPieces runs a readonly addPieces to surface reverts at request time.
+func (p *PDPService) ethCallValidateAddPieces(ctx context.Context, setId *big.Int, pieces []contract.CidsCid, extra []byte) error {
+	abiData, err := contract.PDPVerifierMetaData.GetAbi()
+	if err != nil {
+		return err
+	}
+	calldata, err := abiData.Pack("addPieces", setId, common.Address{}, pieces, extra)
+	if err != nil {
+		return err
+	}
+	msg := ethereum.CallMsg{
+		To:   &[]common.Address{contract.ContractAddresses().PDPVerifier}[0],
+		Data: calldata,
+	}
+	_, err = p.ethClient.CallContract(ctx, msg, nil)
+	return err
 }
 
 func nullableBytes(b []byte) any {

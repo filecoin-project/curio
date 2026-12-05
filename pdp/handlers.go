@@ -196,6 +196,8 @@ func Routes(r chi.Router, p *PDPService) {
 
 					// GET /pdp/data-sets/{set-id}/pieces/added/{txHash}
 					r.Get("/added/{txHash}", p.handleGetPieceAdditionStatus)
+					// GET /pdp/data-sets/{set-id}/pieces/added/intent/{intentHash}
+					r.Get("/added/intent/{intentHash}", p.handleGetPieceAdditionStatusByIntent)
 
 					// Individual piece routes
 					r.Route("/{pieceID}", func(r chi.Router) {
@@ -936,6 +938,7 @@ func (p *PDPService) handleGetPieceAdditionStatus(w http.ResponseWriter, r *http
 	response := struct {
 		TxHash            string   `json:"txHash"`
 		TxStatus          string   `json:"txStatus"`
+		Outcome           string   `json:"outcome,omitempty"` // reverted|lost|reorged|confirmed|pending
 		DataSetId         uint64   `json:"dataSetId"`
 		PieceCount        int      `json:"pieceCount"`
 		AddMessageOK      *bool    `json:"addMessageOk"`
@@ -944,6 +947,9 @@ func (p *PDPService) handleGetPieceAdditionStatus(w http.ResponseWriter, r *http
 		// ConfirmedTxHash is the hash that landed on chain. It differs from
 		// txHash when Curio replaced the original send by fee.
 		ConfirmedTxHash string `json:"confirmedTxHash,omitempty"`
+		RetryCount      *int   `json:"retryCount,omitempty"`
+		Retrying        *bool  `json:"retrying,omitempty"`
+		RevertReason    string `json:"revertReason,omitempty"`
 	}{
 		TxHash:            txHash,
 		TxStatus:          txStatus,
@@ -956,12 +962,102 @@ func (p *PDPService) handleGetPieceAdditionStatus(w http.ResponseWriter, r *http
 	if confirmedTxHash.Valid {
 		response.ConfirmedTxHash = confirmedTxHash.String
 	}
+	switch txStatus {
+	case "confirmed":
+		if pieceAdds[0].AddMessageOK != nil && !*pieceAdds[0].AddMessageOK {
+			response.Outcome = "reverted"
+		} else {
+			response.Outcome = "confirmed"
+		}
+	case "failed":
+		response.Outcome = "lost"
+	case "reorged":
+		response.Outcome = "reorged"
+	default:
+		response.Outcome = "pending"
+	}
+	// Enrich with retry info from intent (best-effort).
+	var rc sql.NullInt64
+	var rr sql.NullString
+	var next sql.NullTime
+	_ = p.db.QueryRow(ctx, `
+		SELECT retry_count, revert_reason, next_retry_at
+		FROM pdp_piece_add_intents WHERE LOWER(TRIM(BOTH FROM signed_hash)) = $1
+	`, txHash).Scan(&rc, &rr, &next)
+	if rc.Valid {
+		c := int(rc.Int64)
+		response.RetryCount = &c
+	}
+	if next.Valid {
+		retrying := time.Now().UTC().Before(next.Time)
+		response.Retrying = &retrying
+	}
+	if rr.Valid {
+		response.RevertReason = rr.String
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(response); err != nil {
 		http.Error(w, "Failed to encode response: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+}
+
+// handleGetPieceAdditionStatusByIntent resolves add status by (dataset, intentHash=sha256(extraData)).
+func (p *PDPService) handleGetPieceAdditionStatusByIntent(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	serviceLabel, err := p.AuthService(r)
+	if err != nil {
+		http.Error(w, "Unauthorized: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+	dataSetIdStr := chi.URLParam(r, "dataSetId")
+	intentHash := chi.URLParam(r, "intentHash")
+	if dataSetIdStr == "" || intentHash == "" {
+		http.Error(w, "Missing parameters", http.StatusBadRequest)
+		return
+	}
+	dataSetId, err := strconv.ParseUint(dataSetIdStr, 10, 64)
+	if err != nil {
+		http.Error(w, "Invalid data set ID format", http.StatusBadRequest)
+		return
+	}
+	// Accept both with/without 0x; normalize to raw hex
+	intentHash = strings.TrimPrefix(strings.ToLower(intentHash), "0x")
+	raw, err := hex.DecodeString(intentHash)
+	if err != nil || len(raw) != 32 {
+		http.Error(w, "Invalid intentHash", http.StatusBadRequest)
+		return
+	}
+	var txHash sql.NullString
+	err = p.db.QueryRow(ctx, `
+		SELECT signed_hash FROM pdp_piece_add_intents
+		WHERE service = $1 AND data_set = $2 AND extra_data_hash = $3
+	`, serviceLabel, dataSetId, raw).Scan(&txHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "Intent not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		httpServerError(w, http.StatusInternalServerError, "Failed to query intent", err)
+		return
+	}
+	if !txHash.Valid || txHash.String == "" {
+		// Intent recorded but not yet sent
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"txStatus":   "pending",
+			"outcome":    "pending",
+			"dataSetId":  dataSetId,
+			"intentHash": "0x" + intentHash,
+		})
+		return
+	}
+	// Delegate to hash-based status handler
+	r = r.Clone(ctx)
+	rctx := chi.RouteContext(r.Context())
+	rctx.URLParams.Add("txHash", txHash.String)
+	p.handleGetPieceAdditionStatus(w, r)
 }
 
 func normalizeDeletePieceIDs(ids []uint64) ([]int64, error) {
@@ -1085,6 +1181,23 @@ func (p *PDPService) handleDeleteDataSetPiece(w http.ResponseWriter, r *http.Req
 	}
 	if foundCount != len(pieceIDsI64) {
 		http.Error(w, "One or more piece not found", http.StatusNotFound)
+		return
+	}
+
+	// Hold deletes while adds are in flight for this dataset.
+	var addsInFlight bool
+	if err := p.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pdp_data_set_piece_adds a
+			JOIN message_waits_eth mwe ON mwe.signed_tx_hash = a.add_message_hash
+			WHERE a.data_set = $1 AND a.pieces_added = FALSE AND mwe.tx_status = 'pending'
+		)
+	`, dataSetId).Scan(&addsInFlight); err != nil {
+		httpServerError(w, http.StatusInternalServerError, "Failed to check in-flight adds", err)
+		return
+	}
+	if addsInFlight {
+		http.Error(w, "addPieces in flight for this dataset; delete is temporarily blocked", http.StatusConflict)
 		return
 	}
 
