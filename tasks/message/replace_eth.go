@@ -18,6 +18,7 @@ import (
 
 	"github.com/filecoin-project/go-state-types/abi"
 
+	"github.com/filecoin-project/curio/alertmanager/curioalerting"
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 	"github.com/filecoin-project/curio/lib/ethchain"
 )
@@ -503,6 +504,22 @@ func (t *ethMessageReplacer) prepareFeeReplacementEthMessage(ctx context.Context
 			"from", from.Hex(), "nonce", candidate.Nonce,
 			"beforeTotal", beforeTotal.String(), "afterTotal", afterTotal.String(),
 			"gasLimit", latest.Gas())
+		// Alert for PDP add replacements when capped.
+		var reason sql.NullString
+		_ = t.db.QueryRow(context.Background(), `
+			SELECT send_reason FROM message_sends_eth
+			WHERE LOWER(TRIM(BOTH FROM signed_hash)) = $1
+			LIMIT 1
+		`, strings.ToLower(strings.TrimSpace(candidate.LatestSignedHash))).Scan(&reason)
+		if reason.Valid && (strings.Contains(reason.String, "pdp-addpieces") || strings.Contains(reason.String, "pdp-create-and-add")) {
+			al := curioalerting.NewAlertingSystem(t.db)
+			_ = al.EmitEvent(context.Background(), curioalerting.AlertEvent{
+				System:    "PDP",
+				Subsystem: "AddPieces",
+				Message:   fmt.Sprintf("replacement fee capped at max for %s nonce %d; add may stall. Consider raising EthMessageReplaceMaxFee", from.Hex(), candidate.Nonce),
+				Context:   map[string]string{"from": from.Hex()},
+			})
+		}
 	}
 
 	return gethtypes.NewTx(&gethtypes.DynamicFeeTx{
