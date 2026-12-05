@@ -29,6 +29,27 @@ const (
 	MinEthConfidence      = 1
 )
 
+// ethTxFailedHook runs after a wait is stored as a failed receipt. Nil skips it.
+var ethTxFailedHook atomic.Value
+
+// RegisterEthTxFailed sets the callback for a confirmed transaction whose receipt failed.
+// The callback runs after the wait row is updated. Nil clears it.
+func RegisterEthTxFailed(fn func(context.Context)) {
+	if fn == nil {
+		ethTxFailedHook.Store(func(context.Context) {})
+		return
+	}
+	ethTxFailedHook.Store(fn)
+}
+
+func notifyEthTxFailed(ctx context.Context) {
+	fn, _ := ethTxFailedHook.Load().(func(context.Context))
+	if fn == nil {
+		return
+	}
+	fn(ctx)
+}
+
 // EthClient is an interface for the Ethereum client operations we need
 type EthClient interface {
 	TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error)
@@ -265,6 +286,9 @@ func (mw *MessageWatcherEth) update() {
 				"lookupHash", lookupHash.Hex(),
 				"error", err)
 			continue
+		}
+		if !txSuccess {
+			notifyEthTxFailed(ctx)
 		}
 
 		confirmed++
