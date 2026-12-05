@@ -75,6 +75,8 @@ const (
 // *message.SenderETH implements this; tests may substitute an instant mock.
 type ETHTxSender interface {
 	Send(ctx context.Context, fromAddress common.Address, tx *types.Transaction, reason string) (common.Hash, error)
+	// SendWithGasOverestimate is like Send but multiplies the estimated gas limit by overestimate (capped).
+	SendWithGasOverestimate(ctx context.Context, fromAddress common.Address, tx *types.Transaction, reason string, overestimate float64) (common.Hash, error)
 }
 
 // PDPService represents the service for managing data sets and pieces
