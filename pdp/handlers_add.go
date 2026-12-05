@@ -283,6 +283,14 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	workCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
+	// Send failure starts the bounded addPieces retry. The callback uses its own context.
+	var addFailure bool
+	defer func() {
+		if addFailure {
+			notifyAddPiecesFailed(context.WithoutCancel(workCtx))
+		}
+	}()
+
 	// Step 1: Verify that the request is authorized using ECDSA JWT
 	serviceLabel, err := p.AuthService(r)
 	if err != nil {
@@ -437,7 +445,7 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	// Step 9: Record the add intent before broadcast, and pre-insert piece_adds bound to the intent.
 	// An intent whose pieces were deleted, or whose send failed, is removed so the piece can be added again.
 	sum := sha256.Sum256(append([]byte(nil), extraDataBytes...))
-	intentID, existingSignedHash, ownsIntent, ierr := p.claimAddIntent(workCtx, serviceLabel, dataSetIdUint64, sum[:], payload.Pieces, subPieceInfoMap, mustIndex)
+	intentID, existingSignedHash, ownsIntent, ierr := p.claimAddIntent(workCtx, serviceLabel, dataSetIdUint64, sum[:], extraDataBytes, payload.Pieces, subPieceInfoMap, mustIndex)
 	if ierr != nil {
 		httpServerError(w, http.StatusInternalServerError, "Internal server error", ierr)
 		return
@@ -462,6 +470,7 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	txHash, err := p.sender.Send(workCtx, fromAddress, txEth, reason)
 	if err != nil {
 		log.Errorf("Failed to send transaction: %+v", err)
+		addFailure = true
 		p.releaseAddIntentAfterSendError(dataSetIdUint64, intentID)
 		httpServerError(w, http.StatusInternalServerError, "Failed to send transaction: "+err.Error(), err)
 		return
@@ -582,6 +591,13 @@ func (p *PDPService) insertPieceAdds(txdb *harmonydb.Tx, dataSetId *uint64, txHa
 		}
 	}
 	return nil
+}
+
+func nullableBytes(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
 }
 
 // placePieceRefs copies each parked piece into the hash space its data sets require.
