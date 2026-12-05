@@ -935,6 +935,21 @@ func (p *PDPService) handleGetPieceAdditionStatus(w http.ResponseWriter, r *http
 		allPiecesProcessed = pieceAdds[0].PiecesAdded
 	}
 
+	// Optional payerCost from intent, if present.
+	var payerLockup, payerRate, payerOneTime sql.NullString
+	var payerToken sql.NullString
+	_ = p.db.QueryRow(ctx, `
+		SELECT payer_lockup_delta::text, payer_rate_delta::text, payer_one_time::text, payer_token
+		FROM pdp_piece_add_intents
+		WHERE LOWER(TRIM(BOTH FROM signed_hash)) = $1
+	`, txHash).Scan(&payerLockup, &payerRate, &payerOneTime, &payerToken)
+
+	type payerCostJSON struct {
+		LockupDelta string `json:"lockupDelta"`
+		RateDelta   string `json:"rateDelta"`
+		OneTime     string `json:"oneTime"`
+		Token       string `json:"token"`
+	}
 	response := struct {
 		TxHash            string   `json:"txHash"`
 		TxStatus          string   `json:"txStatus"`
@@ -946,10 +961,11 @@ func (p *PDPService) handleGetPieceAdditionStatus(w http.ResponseWriter, r *http
 		ConfirmedPieceIds []uint64 `json:"confirmedPieceIds,omitempty"`
 		// ConfirmedTxHash is the hash that landed on chain. It differs from
 		// txHash when Curio replaced the original send by fee.
-		ConfirmedTxHash string `json:"confirmedTxHash,omitempty"`
-		RetryCount      *int   `json:"retryCount,omitempty"`
-		Retrying        *bool  `json:"retrying,omitempty"`
-		RevertReason    string `json:"revertReason,omitempty"`
+		ConfirmedTxHash string         `json:"confirmedTxHash,omitempty"`
+		RetryCount      *int           `json:"retryCount,omitempty"`
+		Retrying        *bool          `json:"retrying,omitempty"`
+		RevertReason    string         `json:"revertReason,omitempty"`
+		PayerCost       *payerCostJSON `json:"payerCost,omitempty"`
 	}{
 		TxHash:            txHash,
 		TxStatus:          txStatus,
@@ -961,6 +977,14 @@ func (p *PDPService) handleGetPieceAdditionStatus(w http.ResponseWriter, r *http
 	}
 	if confirmedTxHash.Valid {
 		response.ConfirmedTxHash = confirmedTxHash.String
+	}
+	if payerToken.Valid && payerRate.Valid && payerLockup.Valid && payerOneTime.Valid {
+		response.PayerCost = &payerCostJSON{
+			LockupDelta: payerLockup.String,
+			RateDelta:   payerRate.String,
+			OneTime:     payerOneTime.String,
+			Token:       strings.ToLower(payerToken.String),
+		}
 	}
 	switch txStatus {
 	case "confirmed":
