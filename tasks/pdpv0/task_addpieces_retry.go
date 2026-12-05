@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
@@ -20,16 +23,148 @@ import (
 	"github.com/filecoin-project/curio/tasks/message"
 )
 
+// maxAddPiecesRetryPasses is how many scans one follow-up runs before it stops.
+// Backoff waits between those scans. A later startup or add failure can start another follow-up.
+const maxAddPiecesRetryPasses = 5
+
 // AddPiecesRetryTask retries addPieces after revert, reorg, or marked-lost outcomes
 // using the intent and piece_adds rows recorded before the original send.
 type AddPiecesRetryTask struct {
 	db        *harmonydb.DB
 	ethClient ethchain.EthClient
 	sender    *message.SenderETH
+
+	baseCtx context.Context
+
+	// mu guards scheduled and pending. scheduled stays set from the first Kick
+	// until follow returns, including the time before that goroutine runs.
+	mu        sync.Mutex
+	scheduled bool
+	pending   bool
 }
+
+var addRetry atomic.Pointer[AddPiecesRetryTask]
 
 func NewAddPiecesRetryTask(db *harmonydb.DB, ethClient ethchain.EthClient, sender *message.SenderETH) *AddPiecesRetryTask {
 	return &AddPiecesRetryTask{db: db, ethClient: ethClient, sender: sender}
+}
+
+// Start keeps this task for later kicks, runs one recovery scan, and registers the failure callbacks.
+// Call once, after the database and ETH sender exist. ctx is cancelled on process shutdown.
+func (t *AddPiecesRetryTask) Start(ctx context.Context) {
+	t.baseCtx = ctx
+	addRetry.Store(t)
+	message.RegisterEthTxFailed(func(context.Context) { t.Kick() })
+	pdputil.RegisterAddPiecesFailed(func(context.Context) { t.Kick() })
+	t.Kick()
+}
+
+// Kick starts one follow-up, or marks it pending when one is already running or scheduled.
+// A string of failures before that goroutine runs does not start another.
+// The caller has already recorded the failed add, or this is process startup.
+func (t *AddPiecesRetryTask) Kick() {
+	if !t.arm() {
+		return
+	}
+	ctx := t.baseCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go t.follow(ctx)
+}
+
+// arm records one kick. start is true only when the caller must launch the follow-up goroutine.
+func (t *AddPiecesRetryTask) arm() (start bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pending = true
+	if t.scheduled {
+		return false
+	}
+	t.scheduled = true
+	return true
+}
+
+// kickAddPiecesRetry starts the follow-up when a failed add was recorded outside the handler.
+// No task has been started yet is a no-op.
+func kickAddPiecesRetry() {
+	if t := addRetry.Load(); t != nil {
+		t.Kick()
+	}
+}
+
+// follow scans due intents at most maxAddPiecesRetryPasses times, sleeping until the next scheduled retry.
+// Kicks that arrive before or during the scan stay on this goroutine.
+func (t *AddPiecesRetryTask) follow(ctx context.Context) {
+	defer t.endFollow(ctx)
+	for pass := 0; pass < maxAddPiecesRetryPasses; pass++ {
+		if ctx.Err() != nil {
+			return
+		}
+		t.mu.Lock()
+		t.pending = false
+		t.mu.Unlock()
+		if err := t.Run(ctx); err != nil {
+			log.Errorw("addPieces retry pass failed", "error", err)
+		}
+		wait, ok, err := t.soonestRetryWait(ctx)
+		if err != nil {
+			log.Errorw("addPieces retry wait", "error", err)
+			return
+		}
+		t.mu.Lock()
+		pending := t.pending
+		t.mu.Unlock()
+		if pending {
+			continue
+		}
+		if !ok {
+			return
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// endFollow clears the scheduled flag. One kick that landed after the last scan starts one new follow-up.
+// ctx is the follow-up context; a cancelled ctx does not start another.
+func (t *AddPiecesRetryTask) endFollow(ctx context.Context) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.scheduled = false
+	if !t.pending || ctx.Err() != nil {
+		return
+	}
+	t.scheduled = true
+	go t.follow(ctx)
+}
+
+// soonestRetryWait returns how long until the next scheduled retry.
+// ok is false when no non-terminal intent has a future next_retry_at.
+func (t *AddPiecesRetryTask) soonestRetryWait(ctx context.Context) (time.Duration, bool, error) {
+	var next sql.NullTime
+	err := t.db.QueryRow(ctx, `
+		SELECT MIN(next_retry_at)
+		FROM pdp_piece_add_intents
+		WHERE terminal = FALSE
+		  AND next_retry_at > CURRENT_TIMESTAMP
+	`).Scan(&next)
+	if err != nil {
+		return 0, false, err
+	}
+	if !next.Valid {
+		return 0, false, nil
+	}
+	d := time.Until(next.Time)
+	if d < 0 {
+		d = 0
+	}
+	return d, true, nil
 }
 
 // Run scans retryable intents and resends when their backoff elapses.
@@ -59,7 +194,8 @@ func (t *AddPiecesRetryTask) Run(ctx context.Context) error {
 		  AND (
 		    (mwe.tx_status = 'confirmed' AND mwe.tx_success = FALSE) OR
 		    (mwe.tx_status = 'reorged') OR
-		    (mwe.tx_status = 'failed')
+		    (mwe.tx_status = 'failed') OR
+		    (mwe.tx_status = 'pending' AND i.next_retry_at IS NOT NULL)
 		  )
 		  AND (i.next_retry_at IS NULL OR i.next_retry_at <= CURRENT_TIMESTAMP)
 		LIMIT 128`)
@@ -75,6 +211,15 @@ func (t *AddPiecesRetryTask) Run(ctx context.Context) error {
 }
 
 func (t *AddPiecesRetryTask) retryOne(ctx context.Context, intentID int64, service string, dataSet int64, extraData []byte, lastHash string, retryCount int) error {
+	if retryCount >= maxAddPiecesRetryPasses {
+		_, err := t.db.Exec(ctx, `
+			UPDATE pdp_piece_add_intents
+			SET terminal = TRUE, next_retry_at = NULL
+			WHERE id = $1 AND terminal = FALSE AND retry_count = $2
+		`, intentID, retryCount)
+		return err
+	}
+
 	setId := big.NewInt(dataSet)
 
 	// Build pieceData from the last attempt rows (grouped by add_message_index).
@@ -92,28 +237,46 @@ func (t *AddPiecesRetryTask) retryOne(ctx context.Context, intentID int64, servi
 	if err != nil {
 		return fmt.Errorf("pack addPieces: %w", err)
 	}
-	// eth_call
+	from, err := getPDPSenderAddress(ctx, t.db)
+	if err != nil {
+		return err
+	}
+	// eth_call as the PDP sender. addPieces checks that caller.
 	to := contract.ContractAddresses().PDPVerifier
-	_, callErr := t.ethClient.CallContract(ctx, ethereum.CallMsg{To: &to, Data: calldata}, nil)
+	_, callErr := t.ethClient.CallContract(ctx, ethereum.CallMsg{From: from, To: &to, Data: calldata}, nil)
 	if callErr != nil {
 		terminal := isTerminalAddRevert(callErr)
-		next := backoffAfter(retryCount)
+		retrySeconds := backoffAfter(retryCount)
 		selector := extractRevertSelector(callErr)
-		// Record classification and schedule next attempt (or terminal).
-		_, _ = t.db.Exec(ctx, `
-			UPDATE pdp_piece_add_intents
-			SET revert_reason = $1, revert_selector = $2,
-			    terminal = $3,
-			    retry_count = CASE WHEN $3 THEN retry_count ELSE retry_count + 1 END,
-			    next_retry_at = CASE WHEN $3 THEN NULL ELSE CURRENT_TIMESTAMP + $4::INTERVAL END
-			WHERE id = $5`, truncateErr(callErr), selector, terminal, next, intentID)
-		if terminal {
-			return nil
+		// A zero wait is the one immediate resend. Anything later waits, and the cap stops the series.
+		if terminal || retrySeconds != 0 {
+			if !terminal && retryCount+1 >= maxAddPiecesRetryPasses {
+				terminal = true
+			}
+			_, err := t.db.Exec(ctx, `
+				UPDATE pdp_piece_add_intents
+				SET revert_reason = $1, revert_selector = $2,
+				    terminal = $3,
+				    retry_count = CASE WHEN $3 THEN retry_count ELSE retry_count + 1 END,
+				    next_retry_at = CASE WHEN $3 THEN NULL ELSE CURRENT_TIMESTAMP + ($4 * INTERVAL '1 second') END
+				WHERE id = $5 AND retry_count = $6 AND terminal = FALSE`,
+				truncateErr(callErr), selector, terminal, retrySeconds, intentID, retryCount)
+			return err
 		}
-		// Defer resend until backoff if not yet due.
-		if next != "0 seconds" {
-			return nil
-		}
+	}
+
+	// One node owns this resend. The compare is the retry_count observed by Run.
+	claimed, err := t.db.Exec(ctx, `
+		UPDATE pdp_piece_add_intents
+		SET retry_count = retry_count + 1, next_retry_at = NULL
+		WHERE id = $1 AND retry_count = $2 AND terminal = FALSE
+		  AND LOWER(TRIM(BOTH FROM signed_hash)) = LOWER(TRIM(BOTH FROM $3))
+	`, intentID, retryCount, lastHash)
+	if err != nil {
+		return err
+	}
+	if claimed == 0 {
+		return nil
 	}
 
 	// Prepare unsigned tx (gas estimated later with overestimate).
@@ -127,12 +290,8 @@ func (t *AddPiecesRetryTask) retryOne(ctx context.Context, intentID int64, servi
 	)
 
 	// Send with gas overestimate for robustness.
-	from, err := getPDPSenderAddress(ctx, t.db)
-	if err != nil {
-		return err
-	}
 	const addPiecesGasOverestimate = 1.25
-	hash, err := t.sender.SendWithGasOverestimate(ctx, from, tx, "pdp-addpieces-retry", addPiecesGasOverestimate)
+	hash, err := t.sender.SendWithGasOverestimate(ctx, from, tx, reasonPDPAddPieces, addPiecesGasOverestimate)
 	if err != nil {
 		return err
 	}
@@ -240,20 +399,20 @@ func isTerminalAddRevert(err error) bool {
 		strings.Contains(es, "nonceused")
 }
 
-// Backoff progression: 0s (immediate retry once), 5m, 15m, 45m, 2h (cap).
-func backoffAfter(retryCount int) string {
-	switch retryCount {
-	case 0:
-		return "0 seconds"
-	case 1:
-		return "5 minutes"
-	case 2:
-		return "15 minutes"
-	case 3:
-		return "45 minutes"
-	default:
-		return "2 hours"
+// backoffAfter returns seconds to wait before another attempt.
+// The first failure is immediate. Later waits start at 5 minutes and triple, capped at 2 hours.
+func backoffAfter(retryCount int) int {
+	if retryCount <= 0 {
+		return 0
 	}
+	seconds := 5 * 60
+	for n := 1; n < retryCount; n++ {
+		seconds *= 3
+		if seconds >= 2*60*60 {
+			return 2 * 60 * 60
+		}
+	}
+	return seconds
 }
 
 // getPDPSenderAddress returns the first ETH key with role 'pdp'.
