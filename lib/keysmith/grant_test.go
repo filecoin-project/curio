@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"math/big"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,11 +195,22 @@ func TestVerifyPresentation(t *testing.T) {
 	pieceLabels := alice
 	pieceLabels.Salt = "0x" + "9F3C41D2E07B6A58C1F20E4D7B93A6C5"
 	require.NoError(t, check(present(pieceGrant, bKey, piece, testNow+120), pieceLabels, testNow, testBlockChain))
+	badPieceGroup := pieceLabels
+	badPieceGroup.Group = groupPtr("Team")
+	require.ErrorContains(t, check(present(pieceGrant, bKey, piece, testNow+120), badPieceGroup, testNow, testBlockChain), "A group name is 1 to 32")
 
-	decomposed := alice
-	decomposed.Group = groupPtr("team/alice/cafe\u0301")
-	nfc := delegate(team, aKey, "group:team/alice/caf\u00e9", b, 0)
-	require.NoError(t, check(present(nfc, bKey, piece, testNow+120), decomposed, testNow, testBlockChain))
+	badGroup := alice
+	badGroup.Group = groupPtr("team/alice/cafe\u0301")
+	require.ErrorContains(t, check(present(two, bKey, piece, testNow+120), badGroup, testNow, testBlockChain), "A group name is 1 to 32")
+	nonASCII := delegate(team, aKey, "group:team/alice/caf\u00e9", b, 0)
+	require.ErrorContains(t, check(present(nonASCII, bKey, piece, testNow+120), alice, testNow, testBlockChain), "A group name is 1 to 32")
+
+	groupKeyGrant := root("groupKey", a, 0, expires)
+	require.NoError(t, check(present(groupKeyGrant, aKey, piece, testNow+120), alice, testNow, testBlockChain))
+	require.ErrorContains(t, check(present(groupKeyGrant, aKey, piece, testNow+120), badGroup, testNow, testBlockChain), "A group name is 1 to 32")
+	ungatedBad := ungated
+	ungatedBad.Group = groupPtr("Team")
+	require.NoError(t, check(present(two, bKey, piece, testNow+120), ungatedBad, testNow, testBlockChain))
 
 	same := delegate(team, aKey, "group:team/alice", b, 0)
 	var decoded any
@@ -343,26 +355,45 @@ func TestDecodePresentationRejectsMalformedLinks(t *testing.T) {
 	bad, err = presEnc.Marshal([]any{uint64(FOC_VERSION), []any{root, badNode}, items[2]})
 	require.NoError(t, err)
 	_, err = VerifyPresentation(bad, []byte{1}, PieceLabels{}, grant.blockChain, testNowTime())
-	require.ErrorContains(t, err, "A group name must be non-empty")
+	require.ErrorContains(t, err, "A group name is 1 to 32")
 }
 
 func TestGroupName(t *testing.T) {
-	for _, r := range []rune{'\t', '\n', '\v', '\f', '\r', ' ', '\u00a0', '\u1680', '\u2000', '\u2005', '\u200a', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff'} {
-		pad := string(r)
-		_, err := groupName(pad + "a")
-		require.ErrorContains(t, err, "A group name must be non-empty")
-		_, err = groupName("a" + pad)
-		require.ErrorContains(t, err, "A group name must be non-empty")
-	}
-	for _, name := range []string{"a", "a b", "a\u0085", "a\u200bb"} {
+	for _, name := range []string{"a", "0", "agent-memory", "a.b_c-d", strings.Repeat("a", 32)} {
 		got, err := groupName(name)
 		require.NoError(t, err)
 		require.Equal(t, name, got)
 	}
-	for _, name := range []string{"", " ", "a/b", "/a"} {
+	for _, name := range []string{
+		"", " ", "a b", "a/b", "/a", "A", "Team", ".a", "_a", "-a",
+		"a\u0085", "a\u200bb", "caf\u00e9", "cafe\u0301", strings.Repeat("a", 33),
+	} {
 		_, err := groupName(name)
-		require.ErrorContains(t, err, "A group name must be non-empty")
+		require.ErrorContains(t, err, "A group name is 1 to 32")
 	}
+
+	eight := strings.Repeat("a/b/", 3) + "a/b"
+	require.Equal(t, 8, strings.Count(eight, "/")+1)
+	got, err := groupPath(eight)
+	require.NoError(t, err)
+	require.Equal(t, eight, got)
+	_, err = groupPath(eight + "/c")
+	require.ErrorContains(t, err, "at most 8 names")
+
+	longest := strings.Repeat("a", 32) + "/" + strings.Repeat("b", 32) + "/" + strings.Repeat("c", 32) + "/" + strings.Repeat("d", 29)
+	require.Equal(t, maxGroupPathLength, len(longest))
+	got, err = groupPath(longest)
+	require.NoError(t, err)
+	require.Equal(t, longest, got)
+	_, err = groupPath(longest + "d")
+	require.ErrorContains(t, err, "at most 128 bytes")
+	node, err := canonicalNode("group:" + longest)
+	require.NoError(t, err)
+	require.Equal(t, "group:"+longest, node)
+	_, err = canonicalNode("group:" + longest + "d")
+	require.ErrorContains(t, err, "at most 128 bytes")
+	_, err = groupPath(strings.Repeat("a/", 10_000))
+	require.ErrorContains(t, err, "at most 128 bytes")
 }
 
 func bytes16(fill byte) []byte {

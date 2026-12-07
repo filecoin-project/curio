@@ -110,6 +110,15 @@ func place(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, local 
 	publicLinks := pieceacl.AnyPublic(links)
 	wantACL, wantOpen := placementDecision(forceACL, forceOpen, secured, publicLinks)
 
+	beforeOpen, err := hs.Public.HasFile(ctx, pc)
+	if err != nil {
+		return xerrors.Errorf("checking open-pieces before placement of %s: %w", pc, err)
+	}
+	beforeACL, err := hs.ACL.HasFile(ctx, pc)
+	if err != nil {
+		return xerrors.Errorf("checking acl-pieces before placement of %s: %w", pc, err)
+	}
+
 	ensure := func(space *hashfolder.ClusterSpace) error {
 		placed, err := space.HasFile(ctx, pc)
 		if err != nil {
@@ -235,6 +244,10 @@ func place(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, local 
 		}
 	}
 
+	if err := syncIPNIAfterPlacement(ctx, db, hs, pc, pp.PieceCID, beforeOpen, beforeACL); err != nil {
+		return err
+	}
+
 	// Market, sealing and aggregation read the parked piece through their
 	// own parked_piece_refs. While they hold one, the piece-park copy stays
 	// and the regular piece-park cleanup removes it once every ref, PDP's
@@ -282,6 +295,51 @@ func place(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, local 
 				return xerrors.Errorf("restoring piece-park copy of %s for a new non-PDP ref: %w", pc, lastErr)
 			}
 		}
+	}
+	return nil
+}
+
+// syncIPNIAfterPlacement queues another IPNI pass when an indexed piece's hash
+// spaces changed. beforeOpen and beforeACL are membership before this placement.
+// The caller has finished writing and deleting hash-space files for pieceCID (v1)
+// and pc (v2). A piece that has not been indexed yet is left for the indexing task.
+// Gaining open-pieces also marks the piece for indexing so the public payload ad
+// has an index. ipni_task_id and indexing_task_id are left to the tasks that hold them.
+func syncIPNIAfterPlacement(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pc cid.Cid, pieceCID string, beforeOpen, beforeACL bool) error {
+	afterOpen, err := hs.Public.HasFile(ctx, pc)
+	if err != nil {
+		return xerrors.Errorf("checking open-pieces after placement of %s: %w", pc, err)
+	}
+	afterACL, err := hs.ACL.HasFile(ctx, pc)
+	if err != nil {
+		return xerrors.Errorf("checking acl-pieces after placement of %s: %w", pc, err)
+	}
+	if beforeOpen == afterOpen && beforeACL == afterACL {
+		return nil
+	}
+	if afterOpen && !beforeOpen {
+		_, err = db.Exec(ctx, `UPDATE pdp_piecerefs
+			SET needs_indexing = TRUE,
+			    needs_ipni = TRUE,
+			    ipni_not_before = NULL
+			WHERE piece_cid = $1
+			  AND indexed_at IS NOT NULL
+			  AND indexing_task_id IS NULL
+			  AND ipni_task_id IS NULL`, pieceCID)
+		if err != nil {
+			return xerrors.Errorf("requeueing indexing after %s joined open-pieces: %w", pc, err)
+		}
+		return nil
+	}
+	_, err = db.Exec(ctx, `UPDATE pdp_piecerefs
+		SET needs_ipni = TRUE,
+		    ipni_not_before = NULL
+		WHERE piece_cid = $1
+		  AND indexed_at IS NOT NULL
+		  AND needs_indexing = FALSE
+		  AND ipni_task_id IS NULL`, pieceCID)
+	if err != nil {
+		return xerrors.Errorf("requeueing IPNI after hash space change of %s: %w", pc, err)
 	}
 	return nil
 }

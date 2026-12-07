@@ -3,8 +3,10 @@ package pdp
 import (
 	"encoding/base64"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -64,4 +66,50 @@ func TestValidatePullSourceURLGrantUserinfo(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, ValidatePullSourceURL(raw))
 	require.ErrorContains(t, ValidatePullSourceURL("https://alice:secret@sp.example/download/cid"), "not an FOC grant")
+	require.NotContains(t, ValidatePullSourceURL("https://alice:secret@sp.example/download/cid").Error(), "secret")
 }
+
+func TestGrantIsAbsentFromURLErrors(t *testing.T) {
+	const token = "super-secret-grant-token"
+	malformed := []string{
+		"https://FOC%20Grant:" + token + "@sp.example/%zz",
+		"https://FOC Grant:" + token + "@sp.example/download",
+		"https://FOC%20Grant:" + token + "@sp.example/\n",
+		"https://sp.example/download?foc_grant=" + token + "/%zz",
+	}
+	for i, raw := range malformed {
+		t.Run(string(rune('a'+i)), func(t *testing.T) {
+			_, err := SplitPullGrantURL(raw)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), token)
+
+			_, err = WithFOCGrantUserinfo(raw, token)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), token)
+
+			err = ValidatePullSourceURL(raw)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), token)
+
+			require.NotContains(t, RedactPullSourceURL(raw), token)
+		})
+	}
+
+	reqErr := &url.Error{
+		Op:  "Get",
+		URL: "https://sp.example/download?foc_grant=" + token + "&x=1",
+		Err: &net.OpError{Op: "dial", Err: timeoutNetErr{}},
+	}
+	cleaned := RedactError(reqErr)
+	require.NotContains(t, cleaned.Error(), token)
+	require.Contains(t, cleaned.Error(), "foc_grant=***")
+	var netErr net.Error
+	require.ErrorAs(t, cleaned, &netErr)
+	require.True(t, netErr.Timeout())
+}
+
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "i/o timeout" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return true }

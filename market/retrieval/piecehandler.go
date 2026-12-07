@@ -164,28 +164,29 @@ func (rp *Provider) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
+		safeErr := keysmith.Redact(err.Error())
 		if errors.Is(err, errBlockChainUnset) {
 			log.Warnw("acl download refused: blockchain is not configured", "piece", pieceCid)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		if errors.Is(err, keysmith.ErrNoGrant) {
-			log.Debugw("acl download refused", "piece", pieceCid, "error", err)
+			log.Debugw("acl download refused", "piece", pieceCid, "error", safeErr)
 			w.Header().Set("WWW-Authenticate", "FOC-Grant")
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		if errors.Is(err, keysmith.ErrInvalidGrant) {
-			log.Debugw("acl download refused", "piece", pieceCid, "error", err)
-			http.Error(w, err.Error(), http.StatusForbidden)
+			log.Debugw("acl download refused", "piece", pieceCid, "error", safeErr)
+			http.Error(w, safeErr, http.StatusForbidden)
 			return
 		}
 		if errors.Is(err, keysmith.ErrInvalidEnvelope) {
-			log.Debugw("acl download refused", "piece", pieceCid, "error", err)
+			log.Debugw("acl download refused", "piece", pieceCid, "error", safeErr)
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		log.Errorw("acl download could not read the piece", "piece", pieceCid, "error", err)
+		log.Errorw("acl download could not read the piece", "piece", pieceCid, "error", safeErr)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}

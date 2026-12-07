@@ -16,13 +16,17 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
 	maxGrantChainLength = 8
 	maxRequestLifetime  = int64(300)
 	clockSkew           = int64(60)
+
+	// maxGroupDepth is the most names a group path may have.
+	maxGroupDepth = 8
+	// maxGroupPathLength is the longest group path in bytes, counting each "/" and not a "group:" prefix.
+	maxGroupPathLength = 128
 
 	// NO_EXPIRY is the ceiling before a link sets field 11.
 	// Omitting field 11 keeps the current ceiling. The value is not written
@@ -111,17 +115,14 @@ func refuse(format string, args ...any) error {
 	return &refusal{reason: fmt.Sprintf(format, args...)}
 }
 
-// jsSpace is the regexp class of characters JavaScript's trim() removes. U+0085 is excluded; U+FEFF is included.
-const jsSpace = `\t\n\v\f\r \x{00a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}`
-
 var (
 	secpN     = crypto.S256().Params().N
 	secpHalfN = new(big.Int).Rsh(crypto.S256().Params().N, 1)
 
 	saltPattern     = regexp.MustCompile(`^0x(?:[0-9a-f]{2})+$`)
 	groupKeyPattern = regexp.MustCompile(`^0x[0-9a-f]{32}$`)
-	// jsEdgeSpace matches a leading or trailing run of jsSpace.
-	jsEdgeSpace = regexp.MustCompile(`^[` + jsSpace + `]+|[` + jsSpace + `]+$`)
+	// groupNamePattern is one group segment: 1–32 of a-z, 0-9, ".", "_" and "-", starting with a letter or digit.
+	groupNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 )
 
 // VerifyPresentation checks a Keysmith FOC-Grant presentation.
@@ -173,6 +174,12 @@ func VerifyPresentation(presentation, pieceCID []byte, piece PieceLabels, blockC
 			}
 		} else if !privateDatasetRepair.Load() || claim.Owner != extraGrantRoot {
 			return VerifiedClaim{}, refuse("The piece belongs to another owner or group key")
+		}
+		// A present foc/group is checked for every gated piece, including a groupKey or piece claim.
+		if piece.Group != nil {
+			if _, err := groupPath(*piece.Group); err != nil {
+				return VerifiedClaim{}, err
+			}
 		}
 		ok, err := reaches(claim.Node, piece)
 		if err != nil {
@@ -271,7 +278,7 @@ func within(parent, child string) bool {
 }
 
 // reaches reports whether node covers the piece these labels describe.
-// The caller passes a canonical node. Group and salt labels are canonicalised here.
+// The caller passes a canonical node. A group node checks foc/group; a piece node checks foc/salt.
 func reaches(node string, piece PieceLabels) (bool, error) {
 	if node == NODE_GROUP_KEY {
 		return true, nil
@@ -324,27 +331,32 @@ func canonicalNode(node string) (string, error) {
 	return "", refuse("Unrecognised grant node: %s", node)
 }
 
-// groupPath canonicalises a group path: NFC names joined by "/". The caller passes the text after "group:".
+// groupPath checks a group path and returns it unchanged.
+// A path is 1 to maxGroupDepth names joined by "/", at most maxGroupPathLength bytes.
+// The text is the path after "group:", or a foc/group label, with no "group:" prefix.
 func groupPath(path string) (string, error) {
+	if len(path) > maxGroupPathLength {
+		return "", refuse("A group path is at most %d bytes, got %s", maxGroupPathLength, jsonQuote(path))
+	}
 	parts := strings.Split(path, "/")
-	out := make([]string, len(parts))
-	for i, part := range parts {
-		name, err := groupName(part)
-		if err != nil {
+	if len(parts) > maxGroupDepth {
+		return "", refuse("A group path has at most %d names, got %s", maxGroupDepth, jsonQuote(path))
+	}
+	for _, part := range parts {
+		if _, err := groupName(part); err != nil {
 			return "", err
 		}
-		out[i] = name
 	}
-	return strings.Join(out, "/"), nil
+	return path, nil
 }
 
-// groupName canonicalises one group segment. A segment that is empty, padded, or contains "/" is refused.
+// groupName checks one path segment and returns it unchanged.
+// A name is 1 to 32 of a-z, 0-9, ".", "_" and "-", starting with a letter or digit.
 func groupName(name string) (string, error) {
-	normalised := norm.NFC.String(name)
-	if normalised == "" || jsEdgeSpace.MatchString(normalised) || strings.Contains(normalised, "/") {
-		return "", refuse("A group name must be non-empty, with no leading or trailing whitespace and no \"/\", got %s", jsonQuote(name))
+	if !groupNamePattern.MatchString(name) {
+		return "", refuse("A group name is 1 to 32 of a-z, 0-9, \".\", \"_\" and \"-\", starting with a letter or digit, got %s", jsonQuote(name))
 	}
-	return normalised, nil
+	return name, nil
 }
 
 // saltOf returns salt in the lowercase hex form Keysmith compares. The caller passes the text after "piece:".

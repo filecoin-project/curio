@@ -247,28 +247,36 @@ func processIPNICleanup(ctx context.Context, db *harmonydb.DB, cfg *config.HTTPC
 					return deleted, err
 				}
 
-				var contextID []byte
-				var isRMAd bool
-
-				err = tx.QueryRow(`SELECT
-    									context_id,
-    									is_rm
-									FROM ipni
-									WHERE piece_cid = $1
-									  AND piece_size = $2
-									ORDER BY order_number DESC LIMIT 1`, piece.PieceCID, piece.PieceSize).Scan(&contextID, &isRMAd)
+				var latest []struct {
+					ContextID []byte `db:"context_id"`
+					Metadata  []byte `db:"metadata"`
+					IsRm      bool   `db:"is_rm"`
+				}
+				err = tx.Select(&latest, `SELECT context_id, metadata, is_rm
+					FROM (
+						SELECT DISTINCT ON (context_id) context_id, metadata, is_rm
+						FROM ipni
+						WHERE piece_cid = $1 AND piece_size = $2
+						ORDER BY context_id, order_number DESC
+					) latest
+					ORDER BY context_id`, piece.PieceCID, piece.PieceSize)
 				if err != nil {
-					if errors.Is(err, pgx.ErrNoRows) {
-						log.Debugf("No previous advertisement for piece %s, skipping", piece.PieceCID)
-						cleanupReady = true
-						return true, nil
-					}
 					return false, xerrors.Errorf("querying previous advertisement: %w", err)
 				}
+				if len(latest) == 0 {
+					log.Debugf("No previous advertisement for piece %s, skipping", piece.PieceCID)
+					cleanupReady = true
+					return true, nil
+				}
 
-				if isRMAd {
-					// Already removed, skip
-					log.Infof("Skipping removal ad for piece %s as last ad for this piece requested removal", piece.PieceCID)
+				nLive := 0
+				for _, ad := range latest {
+					if !ad.IsRm {
+						nLive++
+					}
+				}
+				if nLive == 0 {
+					log.Infof("Skipping removal ad for piece %s as every context is already removed", piece.PieceCID)
 					piece.DeleteIndex = true
 					cleanupReady = true
 					return true, nil
@@ -280,74 +288,29 @@ func processIPNICleanup(ctx context.Context, db *harmonydb.DB, cfg *config.HTTPC
 					return false, xerrors.Errorf("querying previous head: %w", err)
 				}
 
-				mds := metadata.IpfsGatewayHttp{}
-				md, err := mds.MarshalBinary()
+				u, err := urlhelper.GetExternalURL(cfg)
 				if err != nil {
-					return false, xerrors.Errorf("marshaling metadata: %w", err)
+					return false, xerrors.Errorf("getting external URL for IPNI: %w", err)
 				}
-
-				adv := schema.Advertisement{
-					Provider:  peerID,
-					ContextID: contextID,
-					Metadata:  md,
-					IsRm:      true,
-					Entries:   schema.NoEntries,
+				addr, err := urlhelper.FromURLWithPort(u)
+				if err != nil {
+					return false, xerrors.Errorf("converting URL to multiaddr: %w", err)
 				}
+				log.Infow("Announcing piece removal to IPNI", "piece", piece.PieceCID, "provider", peerID, "addr", addr.String(), "contexts", nLive)
 
-				{
-					u, err := urlhelper.GetExternalURL(cfg)
-					if err != nil {
-						return false, xerrors.Errorf("getting external URL for IPNI: %w", err)
+				chainPrev := prev
+				for _, ad := range latest {
+					if ad.IsRm {
+						continue
 					}
-
-					addr, err := urlhelper.FromURLWithPort(u)
+					next, inserted, err := chainRemovalAd(tx, pkey, chainPrev, peerID, addr.String(), ad.ContextID, ad.Metadata, pcidV2, piece.PieceCID, piece.PieceSize)
 					if err != nil {
-						return false, xerrors.Errorf("converting URL to multiaddr: %w", err)
+						return false, err
 					}
-
-					log.Infow("Announcing piece removal to IPNI", "piece", piece.PieceCID, "provider", peerID, "addr", addr.String())
-
-					adv.Addresses = append(adv.Addresses, addr.String())
-				}
-
-				if prev != "" {
-					prevCID, err := cid.Parse(prev)
-					if err != nil {
-						return false, xerrors.Errorf("parsing previous CID: %w", err)
+					if !inserted {
+						return false, nil
 					}
-
-					adv.PreviousID = cidlink.Link{Cid: prevCID}
-				}
-
-				err = adv.Sign(pkey)
-				if err != nil {
-					return false, xerrors.Errorf("signing the advertisement: %w", err)
-				}
-
-				err = adv.Validate()
-				if err != nil {
-					return false, xerrors.Errorf("validating the advertisement: %w", err)
-				}
-
-				adNode, err := adv.ToNode()
-				if err != nil {
-					return false, xerrors.Errorf("converting advertisement to node: %w", err)
-				}
-
-				ad, err := ipniculib.NodeToLink(adNode, schema.Linkproto)
-				if err != nil {
-					return false, xerrors.Errorf("converting advertisement to link: %w", err)
-				}
-
-				var inserted bool
-				err = tx.QueryRow(`SELECT insert_ad_and_update_head_checked($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-					ad.(cidlink.Link).Cid.String(), adv.ContextID, md, pcidV2.String(), piece.PieceCID, piece.PieceSize, adv.IsRm, adv.Provider, strings.Join(adv.Addresses, "|"),
-					adv.Signature, adv.Entries.String(), nullableText(prev)).Scan(&inserted)
-				if err != nil {
-					return false, xerrors.Errorf("adding advertisement to the database: %w", err)
-				}
-				if !inserted {
-					return false, nil
+					chainPrev = next
 				}
 
 				piece.DeleteIndex = true
@@ -376,6 +339,59 @@ func processIPNICleanup(ctx context.Context, db *harmonydb.DB, cfg *config.HTTPC
 	}
 
 	return ready, nil
+}
+
+// chainRemovalAd signs a removal for contextID and inserts it when the provider
+// head is still prev. The caller holds tx. md is the metadata of the live
+// advertisement being removed; each context is removed on its own. An empty
+// prev means the provider has no head yet. The returned head is the new ad CID
+// when inserted is true.
+func chainRemovalAd(tx *harmonydb.Tx, pkey crypto.PrivKey, prev, peerID, addr string, contextID, md []byte, pieceV2 cid.Cid, pieceCID string, pieceSize int64) (string, bool, error) {
+	if len(md) == 0 {
+		var err error
+		md, err = metadata.IpfsGatewayHttp{}.MarshalBinary()
+		if err != nil {
+			return "", false, xerrors.Errorf("marshaling metadata: %w", err)
+		}
+	}
+	adv := schema.Advertisement{
+		Provider:  peerID,
+		ContextID: contextID,
+		Metadata:  md,
+		IsRm:      true,
+		Entries:   schema.NoEntries,
+		Addresses: []string{addr},
+	}
+	if prev != "" {
+		prevCID, err := cid.Parse(prev)
+		if err != nil {
+			return "", false, xerrors.Errorf("parsing previous CID: %w", err)
+		}
+		adv.PreviousID = cidlink.Link{Cid: prevCID}
+	}
+	if err := adv.Sign(pkey); err != nil {
+		return "", false, xerrors.Errorf("signing the advertisement: %w", err)
+	}
+	if err := adv.Validate(); err != nil {
+		return "", false, xerrors.Errorf("validating the advertisement: %w", err)
+	}
+	adNode, err := adv.ToNode()
+	if err != nil {
+		return "", false, xerrors.Errorf("converting advertisement to node: %w", err)
+	}
+	ad, err := ipniculib.NodeToLink(adNode, schema.Linkproto)
+	if err != nil {
+		return "", false, xerrors.Errorf("converting advertisement to link: %w", err)
+	}
+	adCID := ad.(cidlink.Link).Cid.String()
+	var inserted bool
+	err = tx.QueryRow(`SELECT insert_ad_and_update_head_checked($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+		adCID, adv.ContextID, md, pieceV2.String(), pieceCID, pieceSize, adv.IsRm, adv.Provider, strings.Join(adv.Addresses, "|"),
+		adv.Signature, adv.Entries.String(), nullableText(prev)).Scan(&inserted)
+	if err != nil {
+		return "", false, xerrors.Errorf("adding advertisement to the database: %w", err)
+	}
+	return adCID, inserted, nil
 }
 
 func processIndexCleanup(ctx context.Context, db *harmonydb.DB, idx IndexCleaner, pieces []pieceCleanup) error {

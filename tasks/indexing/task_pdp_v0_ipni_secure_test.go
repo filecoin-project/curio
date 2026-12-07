@@ -1,6 +1,7 @@
 package indexing
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -28,35 +29,106 @@ func TestLegacyEncryptedContextByte(t *testing.T) {
 	require.Equal(t, types.PDP_IPNI_FLAG_PAYLOAD|types.PDP_IPNI_FLAG_ENCRYPTED, types.PdpIpniFlags(legacyEncryptedContextByte))
 }
 
-func TestPieceSecureFromSpaces(t *testing.T) {
+func TestPieceAdsFromSpaces(t *testing.T) {
 	pcid, err := cid.Parse("bafkzcibfxx3meais3xzh6qn56y6hiasmrufhegoweu3o5ccofs74nfdfr4yn76pqz4pq")
 	require.NoError(t, err)
 
 	task := &PDPV0IPNITask{spaces: stubSpaces{inOpen: false, inACL: true}}
-	secureMeta, privateIndex, unplaced, err := task.pieceSecure(context.Background(), pcid)
+	ads, unplaced, err := task.pieceAds(context.Background(), pcid)
 	require.NoError(t, err)
 	require.False(t, unplaced)
-	require.True(t, secureMeta)
-	require.True(t, privateIndex)
+	require.Equal(t, types.IPNIAds{Private: true}, ads)
 
 	task.spaces = stubSpaces{inOpen: true, inACL: true}
-	secureMeta, privateIndex, unplaced, err = task.pieceSecure(context.Background(), pcid)
+	ads, unplaced, err = task.pieceAds(context.Background(), pcid)
 	require.NoError(t, err)
 	require.False(t, unplaced)
-	require.True(t, secureMeta)
-	require.False(t, privateIndex)
+	require.Equal(t, types.IPNIAds{Public: true, Private: true}, ads)
 
 	task.spaces = stubSpaces{inOpen: true, inACL: false}
-	secureMeta, privateIndex, unplaced, err = task.pieceSecure(context.Background(), pcid)
+	ads, unplaced, err = task.pieceAds(context.Background(), pcid)
 	require.NoError(t, err)
 	require.False(t, unplaced)
-	require.False(t, secureMeta)
-	require.False(t, privateIndex)
+	require.Equal(t, types.IPNIAds{Public: true}, ads)
 
 	task.spaces = stubSpaces{}
-	_, _, unplaced, err = task.pieceSecure(context.Background(), pcid)
+	_, unplaced, err = task.pieceAds(context.Background(), pcid)
 	require.NoError(t, err)
 	require.True(t, unplaced)
+}
+
+func TestPlanPieceAnnouncements(t *testing.T) {
+	piece, err := cid.Parse("bafkzcibfxx3meais3xzh6qn56y6hiasmrufhegoweu3o5ccofs74nfdfr4yn76pqz4pq")
+	require.NoError(t, err)
+	publicCtx, err := types.PayloadContextID(piece)
+	require.NoError(t, err)
+	privateCtx, err := types.PieceContextID(piece)
+	require.NoError(t, err)
+	publicMD, err := types.BuildPieceMetadata(false)
+	require.NoError(t, err)
+	privateMD, err := types.BuildPieceMetadata(true)
+	require.NoError(t, err)
+	legacy, err := (&types.PdpIpniContext{
+		PieceCID: piece,
+		Flags:    types.PDP_IPNI_FLAG_PAYLOAD | types.PDP_IPNI_FLAG_ENCRYPTED,
+	}).Marshal()
+	require.NoError(t, err)
+
+	both := types.IPNIAds{Public: true, Private: true}
+	publicLive := livePieceAd{ContextID: publicCtx, Metadata: publicMD}
+	privateLive := livePieceAd{ContextID: privateCtx, Metadata: privateMD}
+	privateOnPayload := livePieceAd{ContextID: publicCtx, Metadata: privateMD}
+
+	plans, err := planPieceAnnouncements(piece, both, nil)
+	require.NoError(t, err)
+	require.Equal(t, []plannedAd{
+		{contextID: privateCtx, secure: true},
+		{contextID: publicCtx},
+	}, plans)
+	require.False(t, bytes.Equal(plans[0].contextID, plans[1].contextID))
+
+	plans, err = planPieceAnnouncements(piece, both, []livePieceAd{publicLive})
+	require.NoError(t, err)
+	require.Equal(t, []plannedAd{{contextID: privateCtx, secure: true}}, plans)
+
+	plans, err = planPieceAnnouncements(piece, both, []livePieceAd{publicLive, privateLive})
+	require.NoError(t, err)
+	require.Empty(t, plans)
+
+	plans, err = planPieceAnnouncements(piece, types.IPNIAds{Public: true}, []livePieceAd{publicLive, privateLive})
+	require.NoError(t, err)
+	require.Equal(t, []plannedAd{{contextID: privateCtx, remove: true, secure: true}}, plans)
+
+	plans, err = planPieceAnnouncements(piece, types.IPNIAds{Private: true}, []livePieceAd{publicLive, privateLive})
+	require.NoError(t, err)
+	require.Equal(t, []plannedAd{{contextID: publicCtx, remove: true}}, plans)
+
+	plans, err = planPieceAnnouncements(piece, types.IPNIAds{Private: true}, []livePieceAd{privateOnPayload})
+	require.NoError(t, err)
+	require.Equal(t, []plannedAd{
+		{contextID: privateCtx, secure: true},
+		{contextID: publicCtx, remove: true},
+	}, plans)
+
+	plans, err = planPieceAnnouncements(piece, both, []livePieceAd{privateOnPayload})
+	require.NoError(t, err)
+	require.Equal(t, []plannedAd{
+		{contextID: privateCtx, secure: true},
+		{contextID: publicCtx},
+	}, plans)
+
+	plans, err = planPieceAnnouncements(piece, types.IPNIAds{Private: true}, []livePieceAd{{ContextID: legacy, Metadata: publicMD}})
+	require.NoError(t, err)
+	require.Equal(t, []plannedAd{
+		{contextID: legacy, remove: true},
+		{contextID: privateCtx, secure: true},
+	}, plans)
+
+	removedPublic := publicLive
+	removedPublic.IsRm = true
+	plans, err = planPieceAnnouncements(piece, types.IPNIAds{Public: true}, []livePieceAd{removedPublic})
+	require.NoError(t, err)
+	require.Equal(t, []plannedAd{{contextID: publicCtx}}, plans)
 }
 
 func TestPrivateAnnounceUsesDownloadPath(t *testing.T) {

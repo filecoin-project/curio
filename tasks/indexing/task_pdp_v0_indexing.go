@@ -239,9 +239,11 @@ func skipSubpieceIndex(inOpen, inACL, unplacedRestricted bool) bool {
 	return unplacedRestricted
 }
 
+// recordCompletion clears the indexing claim on id. needsIPNI is combined
+// with needs_ipni already stored, so an earlier requeue stays set. The caller
+// owns taskID for that piecerefs row.
 func (P *PDPIndexingV0Task) recordCompletion(ctx context.Context, taskID harmonytask.TaskID, id int64, needsIPNI bool) error {
-
-	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs SET needs_indexing = FALSE, indexed_at = NOW(), needs_ipni = $3, indexing_task_id = NULL 
+	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs SET needs_indexing = FALSE, indexed_at = NOW(), needs_ipni = (needs_ipni OR $3), indexing_task_id = NULL 
 									WHERE id = $1 AND indexing_task_id = $2`, id, taskID, needsIPNI)
 	if err != nil {
 		return xerrors.Errorf("store indexing success: updating pipeline: %w", err)

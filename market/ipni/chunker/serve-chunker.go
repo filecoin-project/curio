@@ -320,20 +320,28 @@ func (p *ServeChunker) getEntry(rctx context.Context, block cid.Cid, speculated 
 
 	p.noSkipCache.Add(pieceCidv2, time.Now().Add(NoSkipCacheTTL))
 
-	var contextID, adMetadata []byte
-	qerr := p.db.QueryRow(ctx, `
-		SELECT context_id, metadata FROM ipni
+	rows, qerr := p.db.Query(ctx, `
+		SELECT DISTINCT ON (context_id) context_id, metadata, is_rm
+		FROM ipni
 		WHERE piece_cid_v2 = $1
-		ORDER BY order_number DESC
-		LIMIT 1`, pieceCidv2.String()).Scan(&contextID, &adMetadata)
-	var private bool
-	switch {
-	case errors.Is(qerr, pgx.ErrNoRows): // no advertisement: the piece is public
-	case qerr != nil:
-		return nil, xerrors.Errorf("reading latest IPNI context for piece %s: %w", pieceCidv2, qerr)
-	default:
-		private = types.PieceAdIsPrivate(adMetadata, contextID, pieceCidv2)
+		ORDER BY context_id, order_number DESC`, pieceCidv2.String())
+	if qerr != nil {
+		return nil, xerrors.Errorf("reading IPNI contexts for piece %s: %w", pieceCidv2, qerr)
 	}
+	defer rows.Close()
+	var ads []pieceAdState
+	for rows.Next() {
+		var ad pieceAdState
+		if err := rows.Scan(&ad.contextID, &ad.metadata, &ad.removed); err != nil {
+			return nil, xerrors.Errorf("reading IPNI contexts for piece %s: %w", pieceCidv2, err)
+		}
+		ads = append(ads, ad)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, xerrors.Errorf("reading IPNI contexts for piece %s: %w", pieceCidv2, err)
+	}
+	// A private piece ad must not send public payload chunks to the private index.
+	private := usePrivatePieceIndex(pieceCidv2, ads)
 
 	var next ipld.Link
 	if chunk.PrevCID.Valid {
@@ -549,6 +557,38 @@ func (p *ServeChunker) reconstructChunkFromDB(ctx context.Context, chunk, piecev
 	log.Infow("Reconstructing chunk from DB", "chunk", chunk, "piece", piecev2, "firstHash", firstHash, "numBlocks", numBlocks, "speculated", speculate, "totalTime", time.Since(start), "ents/s", float64(numBlocks)/time.Since(start).Seconds())
 
 	return b.Bytes(), nil
+}
+
+// pieceAdState is the latest ipni row for one ContextID.
+type pieceAdState struct {
+	contextID []byte
+	metadata  []byte
+	removed   bool
+}
+
+// usePrivatePieceIndex reports whether a non-PDP chunk should be read from the
+// private index. The caller passes the latest ad of each context, including
+// removals. A live public payload ad selects the public index, so a private
+// piece ad for the same piece does not redirect those chunks.
+func usePrivatePieceIndex(piece cid.Cid, ads []pieceAdState) bool {
+	var public, private bool
+	for _, ad := range ads {
+		if ad.removed {
+			continue
+		}
+		if types.PieceAdIsPrivate(ad.metadata, ad.contextID, piece) {
+			private = true
+			continue
+		}
+		var pi types.PdpIpniContext
+		if err := pi.Unmarshal(ad.contextID); err != nil {
+			continue
+		}
+		if pi.PieceCID.Equals(piece) && pi.Payload() && !pi.Encrypted() {
+			public = true
+		}
+	}
+	return private && !public
 }
 
 // encryptedPieceContext reports whether contextID is piece's PDP context with the encrypted flag set.
