@@ -249,6 +249,7 @@ The errors below are JSON with a `code` and a `message`.
 
 - `400 Bad Request` (`invalid_request`): Invalid request body, `pieceCid` is not a v2 Piece CID, or `leafIndices` is empty, has more than 64 entries, repeats an index, or has an index outside the piece.
 - `404 Not Found` (`not_found`): Piece not found or not publicly readable.
+- `413 Payload Too Large` (`invalid_request`): The request body is larger than 4 KiB.
 - `429 Too Many Requests` (`too_many_requests`): Too many inclusion-proof requests are in progress.
 - `451 Unavailable For Legal Reasons` (`blocked`): The piece is on the denylist.
 - `503 Service Unavailable` (`witness_not_ready`): Inclusion proofs for a piece larger than 32 MiB (padded) are not ready yet. Retry later.

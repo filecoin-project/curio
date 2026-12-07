@@ -158,6 +158,36 @@ func TestInclusionProofsSmallPieces(t *testing.T) {
 		requireWitnesses(t, h, v1, v2, []uint64{5, 0, lastLeaf})
 	})
 
+	t.Run("CID with another raw size", func(t *testing.T) {
+		raw := bytes.Repeat([]byte{0xcd}, 1024)
+		v1, _ := uploadWitnessPiece(t, h, raw, "")
+		for _, size := range []uint64{1023, 1025} {
+			other, err := commcid.PieceCidV2FromV1(v1, size)
+			require.NoError(t, err)
+			status, _, code := requestWitnesses(t, h, other, []uint64{0})
+			require.Equal(t, http.StatusNotFound, status, "raw size %d", size)
+			require.Equal(t, pdp.INCLUSION_PROOF_NOT_FOUND, code)
+		}
+	})
+
+	t.Run("damaged piece", func(t *testing.T) {
+		raw := bytes.Repeat([]byte{0xee}, 1024)
+		_, v2 := uploadWitnessPiece(t, h, raw, "")
+		locations, err := h.hs.Public.Locations(h.ctx, v2.String())
+		require.NoError(t, err)
+		require.NotEmpty(t, locations)
+		flipped := bytes.Clone(raw)
+		flipped[100] ^= 1
+		for name, data := range map[string][]byte{"flipped byte": flipped, "truncated": raw[:1000]} {
+			require.NoError(t, h.hs.Public.DeleteCID(h.ctx, v2.String()))
+			_, err = h.hs.Public.WriteLocal(locations[0].StorageID, v2, bytes.NewReader(data))
+			require.NoError(t, err)
+			status, _, code := requestWitnesses(t, h, v2, []uint64{0})
+			require.Equal(t, http.StatusServiceUnavailable, status, name)
+			require.Equal(t, pdp.INCLUSION_PROOF_READ_FAILED, code, name)
+		}
+	})
+
 	t.Run("restricted piece", func(t *testing.T) {
 		_, v2 := uploadWitnessPiece(t, h, feeCAR(t), pdp.DATASET_READ_RESTRICTED)
 		status, _, code := requestWitnesses(t, h, v2, []uint64{0})
