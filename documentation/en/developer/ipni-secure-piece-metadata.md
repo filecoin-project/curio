@@ -8,7 +8,7 @@ Status: implemented on this branch.
 
 Shipped here:
 - `market/ipni/types`: a private piece ad uses metadata `0x0922` (`0x0920` plus 2, not in the multicodec table) and does not include `0x0920`. Public payload ads stay `transport-ipfs-gateway-http` (`0x0920`). Helpers: `BuildPieceMetadata`, `MetadataIsSecure`, `DecideIPNIAds`, `PieceAdIsPrivate`
-- PDP v0 announce: after placement, `open-pieces` publishes a public payload ad and `acl-pieces` publishes a private piece ad. A piece in both spaces gets both. They use different ContextIDs (payload flag `0x01`, and flags `0`), so a removal of one leaves the other. A piece in neither hash space is released and scheduled again after one minute. ContextID no longer sets `ENCRYPTED`
+- PDP v0 announce: one run publishes one ad. `open-pieces` publishes the public payload ad and `acl-pieces` publishes the private piece ad. A piece in both spaces is announced in two runs; the first does not read or update the other context. They use different ContextIDs (payload flag `0x01`, and flags `0`), so a removal of one leaves the other. A piece in neither hash space is released and scheduled again after one minute. ContextID no longer sets `ENCRYPTED`
 - Legacy private ads (`flags=0x03`) are requeued once: one removal of that ContextID, then one replacement whose only entry is the piece CID, whose address path is `/download`, and whose metadata is `0x0922`
 - Serve-chunker: dual-read Metadata then legacy ContextID
 - Piece info UI: latest non-removal ad by `piece_cid_v2`
@@ -113,7 +113,7 @@ Same private-index branch as today.
 
 1. `inOpen` → public payload ad (`0x0920`, ContextID flags `0x01`).
 2. `inACL` → private piece ad (`0x0922`, `/download`, ContextID flags `0`).
-3. Both → both ads. Either ContextID can be removed without removing the other.
+3. Both → the private ad on this run, then another run for the public ad. Either ContextID can be removed without removing the other.
 4. Neither space → placement has not finished. Clear the claim, set `ipni_not_before`, and let the scheduler try again. Do not read data-set ACL.
 
 Private-index chunking is not used for the ad. A private ad is the piece CID only. Indexing still uses `EverySecured` as its own unplaced fallback.

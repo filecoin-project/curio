@@ -75,11 +75,10 @@ func TestGrantIsAbsentFromURLErrors(t *testing.T) {
 		"https://FOC%20Grant:" + token + "@sp.example/%zz",
 		"https://FOC Grant:" + token + "@sp.example/download",
 		"https://FOC%20Grant:" + token + "@sp.example/\n",
-		"https://sp.example/download?foc_grant=" + token + "/%zz",
 	}
 	for i, raw := range malformed {
 		t.Run(string(rune('a'+i)), func(t *testing.T) {
-			_, err := SplitPullGrantURL(raw)
+			_, _, err := SplitPullGrantURL(raw)
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), token)
 
@@ -94,6 +93,8 @@ func TestGrantIsAbsentFromURLErrors(t *testing.T) {
 			require.NotContains(t, RedactPullSourceURL(raw), token)
 		})
 	}
+	queryURL := "https://sp.example/download?foc_grant=" + token + "&ok=1"
+	require.NotContains(t, RedactPullSourceURL(queryURL), token)
 
 	reqErr := &url.Error{
 		Op:  "Get",

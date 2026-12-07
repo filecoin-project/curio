@@ -163,6 +163,7 @@ func redactGrantScheme(s string) string {
 	return b.String()
 }
 
+// isParamBoundary reports whether c can sit immediately before a grant parameter name.
 func isParamBoundary(c byte) bool {
 	switch c {
 	case '?', '&', ' ', '"', '\'', '\n', '\r', '\t', ';', ',', ':', '<', '>', '=':
@@ -172,6 +173,7 @@ func isParamBoundary(c byte) bool {
 	}
 }
 
+// isValueEnd reports whether c ends a grant parameter value.
 func isValueEnd(c byte) bool {
 	switch c {
 	case '&', '#', ' ', '"', '\'', '\n', '\r', '\t', '<', '>':
@@ -181,10 +183,12 @@ func isValueEnd(c byte) bool {
 	}
 }
 
+// isSpace reports whether c is ASCII whitespace that separates an FOC-Grant scheme from its token.
 func isSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
+// isBase64URL reports whether c can appear in a base64url grant token.
 func isBase64URL(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '='
 }
