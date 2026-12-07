@@ -13,8 +13,8 @@ import (
 	"github.com/filecoin-project/curio/pdp"
 )
 
-// MountPDPRoutes attaches PDP HTTP routes using an existing IPNI provider.
-func MountPDPRoutes(ctx context.Context, r chi.Router, d *Deps, sd *servicedeps.Deps, ipp *ipni_provider.Provider) error {
+// MountPDPRoutes attaches PDP HTTP routes using an existing IPNI provider and denylist.
+func MountPDPRoutes(ctx context.Context, r chi.Router, d *Deps, sd *servicedeps.Deps, ipp *ipni_provider.Provider, denylist pdp.WitnessDenylist) error {
 	return pdp.MountRoutes(ctx, r, pdp.MountDeps{
 		DB:         d.DB,
 		PieceIO:    d.PieceIO,
@@ -24,15 +24,18 @@ func MountPDPRoutes(ctx context.Context, r chi.Router, d *Deps, sd *servicedeps.
 		AlertTask:  sd.AlertTask,
 		HashSpaces: d.HashSpaces,
 		Local:      d.LocalStore,
+
+		WitnessCache: d.IndexStore,
+		Denylist:     denylist,
 	}, ipp)
 }
 
 // MountPublicRoutes attaches shared public HTTP routes (retrieval + denylist + IPNI) and PDP.
 func MountPublicRoutes(ctx context.Context, r *chi.Mux, d *Deps, sd *servicedeps.Deps) error {
-	ipp, err := cuhttp.MountCommonPublicRoutes(ctx, r, d.CurioDeps())
+	ipp, df, err := cuhttp.MountCommonPublicRoutes(ctx, r, d.CurioDeps())
 	if err != nil {
 		return xerrors.Errorf("common public routes: %w", err)
 	}
 
-	return MountPDPRoutes(ctx, r, d, sd, ipp)
+	return MountPDPRoutes(ctx, r, d, sd, ipp, df)
 }

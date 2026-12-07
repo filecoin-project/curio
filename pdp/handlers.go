@@ -29,6 +29,7 @@ import (
 	"github.com/filecoin-project/curio/lib/hashfolder"
 	"github.com/filecoin-project/curio/lib/keysmith"
 	"github.com/filecoin-project/curio/lib/paths"
+	"github.com/filecoin-project/curio/lib/pieceprovider"
 	"github.com/filecoin-project/curio/lib/piecestore"
 	ipni_provider "github.com/filecoin-project/curio/market/ipni/ipni-provider"
 	"github.com/filecoin-project/curio/pdp/contract"
@@ -98,6 +99,11 @@ type PDPService struct {
 	ipp *ipni_provider.Provider
 
 	ipOffenseThrottle *IPOffenseThrottle
+
+	witnessPieces   WitnessPieceReader
+	witnessCache    WitnessCache
+	witnessDenylist WitnessDenylist
+	witnessSlots    chan struct{}
 }
 
 type PDPServiceNodeApi interface {
@@ -115,7 +121,9 @@ func NewPDPService(
 	alertTask *alertmanager.AlertTask,
 	ipp *ipni_provider.Provider,
 	hashSpaces *hashfolder.Cluster,
-	local *paths.Local) *PDPService {
+	local *paths.Local,
+	witnessCache WitnessCache,
+	witnessDenylist WitnessDenylist) *PDPService {
 	auth := &NullAuth{}
 	pullStore := NewDBPullStore(db)
 	pullValidator := NewEthCallValidator(ec, db)
@@ -138,6 +146,11 @@ func NewPDPService(
 		ipp: ipp,
 
 		ipOffenseThrottle: NewIPOffenseThrottle(defaultIPOffensePolicies()),
+
+		witnessPieces:   pieceprovider.NewOpenPieceReader(hashSpaces),
+		witnessCache:    witnessCache,
+		witnessDenylist: witnessDenylist,
+		witnessSlots:    make(chan struct{}, INCLUSION_PROOF_MAX_REQUESTS),
 	}
 
 	go p.ipOffenseThrottle.RunCleanup(ctx)
@@ -213,6 +226,9 @@ func Routes(r chi.Router, p *PDPService) {
 
 		// GET /pdp/piece/{pieceCid}/status - Get indexing/IPNI status for a piece
 		r.Get("/piece/{pieceCid}/status", p.handleGetPieceStatus)
+
+		// POST /pdp/piece/{pieceCid}/inclusion-proofs - Get Merkle inclusion proofs for leaves of a public piece
+		r.Post("/piece/{pieceCid}/inclusion-proofs", p.handlePieceInclusionProofs)
 
 		// Routes for piece storage and retrieval
 		// POST /pdp/piece

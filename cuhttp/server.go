@@ -88,7 +88,7 @@ func StartHTTPServer(ctx context.Context, d *deps.Deps, sd *ServiceDeps) error {
 }
 
 func attachRouters(ctx context.Context, r *chi.Mux, d *deps.Deps, sd *ServiceDeps) (*chi.Mux, error) {
-	ipp, err := MountCommonPublicRoutes(ctx, r, d)
+	ipp, df, err := MountCommonPublicRoutes(ctx, r, d)
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +106,9 @@ func attachRouters(ctx context.Context, r *chi.Mux, d *deps.Deps, sd *ServiceDep
 			AlertTask:  sd.AlertTask,
 			HashSpaces: d.HashSpaces,
 			Local:      d.LocalStore,
+
+			WitnessCache: d.IndexStore,
+			Denylist:     df,
 		}, ipp); err != nil {
 			return nil, err
 		}
