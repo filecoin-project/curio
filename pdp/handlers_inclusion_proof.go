@@ -85,6 +85,7 @@ type inclusionProofsError struct {
 // handlePieceInclusionProofs returns Merkle inclusion proofs for leaves of a public piece.
 func (p *PDPService) handlePieceInclusionProofs(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	w.Header().Set("Cache-Control", "no-store")
 
 	piece, err := ParsePieceCidV2(chi.URLParam(r, "pieceCid"))
 	if err != nil || !commcidv2.IsPieceCidV2(piece.CidV2) {
@@ -102,11 +103,11 @@ func (p *PDPService) handlePieceInclusionProofs(w http.ResponseWriter, r *http.R
 	var req inclusionProofsRequest
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, INCLUSION_PROOF_MAX_BODY))
 	if err := dec.Decode(&req); err != nil {
-		writeInclusionProofsError(w, http.StatusBadRequest, INCLUSION_PROOF_INVALID_REQUEST, "invalid request body")
+		writeInclusionProofsBodyError(w, err)
 		return
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		writeInclusionProofsError(w, http.StatusBadRequest, INCLUSION_PROOF_INVALID_REQUEST, "invalid request body")
+		writeInclusionProofsBodyError(w, err)
 		return
 	}
 	paddedSize := padreader.PaddedSize(piece.RawSize).Padded()
@@ -242,13 +243,18 @@ func (p *PDPService) memtreeWitnesses(ctx context.Context, piece *PieceCidInfo, 
 
 	unpadded := paddedSize.Unpadded()
 	padded := io.MultiReader(io.LimitReader(data, int64(piece.RawSize)), nullreader.NewNullReader(unpadded-abi.UnpaddedPieceSize(piece.RawSize)))
+	// The piece file is found by root, so a CID with another raw size opens it too.
 	memtree, err := proof.BuildSha254Memtree(padded, unpadded)
 	if err != nil {
-		return nil, xerrors.Errorf("building piece tree: %w", err)
+		err = xerrors.Errorf("building piece tree: %w", err)
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, p.unreferencedOr(ctx, piece, err)
+		}
+		return nil, err
 	}
 	defer pool.Put(memtree)
 	if !bytes.Equal(memtree[len(memtree)-proof.NODE_SIZE:], root[:]) {
-		return nil, xerrors.New("piece data does not match its commitment")
+		return nil, p.unreferencedOr(ctx, piece, xerrors.New("piece data does not match its commitment"))
 	}
 
 	proofs := make([]*proof.RawMerkleProof, len(leaves))
@@ -330,16 +336,30 @@ func (p *PDPService) requestWitnessCache(ctx context.Context, piece *PieceCidInf
 	if marked > 0 {
 		return errWitnessNotReady
 	}
+	return p.unreferencedOr(ctx, piece, errWitnessNotReady)
+}
 
-	var pending bool
-	err = p.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pdp_piecerefs pr WHERE `+witnessPieceRefs+`)`, cids, piece.RawSize).Scan(&pending)
+// unreferencedOr returns cause, or os.ErrNotExist if no PDP reference matches the piece.
+func (p *PDPService) unreferencedOr(ctx context.Context, piece *PieceCidInfo, cause error) error {
+	var referenced bool
+	err := p.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pdp_piecerefs pr WHERE `+witnessPieceRefs+`)`,
+		[]string{piece.CidV1.String(), piece.CidV2.String()}, piece.RawSize).Scan(&referenced)
 	if err != nil {
 		return xerrors.Errorf("finding PDP references of piece: %w", err)
 	}
-	if !pending {
+	if !referenced {
 		return os.ErrNotExist
 	}
-	return errWitnessNotReady
+	return cause
+}
+
+func writeInclusionProofsBodyError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeInclusionProofsError(w, http.StatusRequestEntityTooLarge, INCLUSION_PROOF_INVALID_REQUEST, "request body is too large")
+		return
+	}
+	writeInclusionProofsError(w, http.StatusBadRequest, INCLUSION_PROOF_INVALID_REQUEST, "invalid request body")
 }
 
 func writeInclusionProofsError(w http.ResponseWriter, status int, code, message string) {

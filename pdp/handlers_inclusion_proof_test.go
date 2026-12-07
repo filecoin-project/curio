@@ -139,6 +139,7 @@ func postInclusionProofs(p *PDPService, pieceCid, body string) *httptest.Respons
 func requireInclusionProofsError(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
 	require.Equal(t, status, rec.Code, rec.Body.String())
+	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 	var body inclusionProofsError
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 	require.Equal(t, code, body.Code)
@@ -160,6 +161,7 @@ func TestInclusionProofsIssueExample(t *testing.T) {
 	rec := postInclusionProofs(p, inclusionProofExamplePiece, `{"leafIndices":[1]}`)
 
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 	require.JSONEq(t, `{"witnesses":[{
 		"leafIndex":1,
 		"leaf":"0x8084888c9094989ca0a4a8acb0b4b8bcc0c4c8ccd0d4d8dce0e4e8ecf0f4f83c",
@@ -236,7 +238,6 @@ func TestInclusionProofsInvalidRequest(t *testing.T) {
 		"piece CID not raw":  {cid.NewCidV1(cid.DagCBOR, pcid.Hash()).String(), `{"leafIndices":[0]}`},
 		"malformed body":     {pcid.String(), `{"leafIndices":`},
 		"content after body": {pcid.String(), `{"leafIndices":[0]}{"leafIndices":[1]}`},
-		"oversized body":     {pcid.String(), `{"leafIndices":[0]` + strings.Repeat(" ", INCLUSION_PROOF_MAX_BODY) + `}`},
 		"negative index":     {pcid.String(), `{"leafIndices":[-1]}`},
 		"null index":         {pcid.String(), `{"leafIndices":[null]}`},
 		"no indices":         {pcid.String(), `{"leafIndices":[]}`},
@@ -253,6 +254,14 @@ func TestInclusionProofsInvalidRequest(t *testing.T) {
 			requireInclusionProofsError(t, postInclusionProofs(p, tc.pieceCid, tc.body), http.StatusBadRequest, INCLUSION_PROOF_INVALID_REQUEST)
 		})
 	}
+
+	t.Run("oversized body", func(t *testing.T) {
+		p := newWitnessTestService(zeroPieces(), witnessTestCache{nodes: nodes})
+		p.witnessSlots <- struct{}{}
+		body := `{"leafIndices":[0]` + strings.Repeat(" ", INCLUSION_PROOF_MAX_BODY) + `}`
+
+		requireInclusionProofsError(t, postInclusionProofs(p, pcid.String(), body), http.StatusRequestEntityTooLarge, INCLUSION_PROOF_INVALID_REQUEST)
+	})
 }
 
 func TestInclusionProofsDenylist(t *testing.T) {
