@@ -96,22 +96,77 @@ func provingPeriodRecheckCooling(retryEpoch sql.NullInt64, currentHeight int64) 
 	return retryEpoch.Valid && retryEpoch.Int64 > currentHeight
 }
 
+// nextProvingPeriodChallengeChoice is the result of
+// selectNextProvingPeriodChallengeEpoch.
+type nextProvingPeriodChallengeChoice struct {
+	// Send is true when ChallengeEpoch can be passed to nextProvingPeriod now.
+	Send bool
+	// ChallengeEpoch is the listener window start when Send is true.
+	ChallengeEpoch int64
+	// RetryAtEpoch is the first epoch of the next proving period when Send is
+	// false. The watcher must wait until then before trying again.
+	RetryAtEpoch int64
+}
+
+// selectNextProvingPeriodChallengeEpoch decides whether nextProvingPeriod can
+// use the listener's window start at height. windowStart is
+// nextPDPChallengeWindowStart. challengeWindow and challengeFinality come from
+// getPDPConfig and getChallengeFinality. When the window start is already
+// inside PDPVerifier's finality band or behind height, RetryAtEpoch is
+// windowStart+challengeWindow+1 so the next attempt opens a fresh period.
+func selectNextProvingPeriodChallengeEpoch(height, windowStart, challengeWindow, challengeFinality int64) nextProvingPeriodChallengeChoice {
+	if windowStart >= height+challengeFinality {
+		return nextProvingPeriodChallengeChoice{
+			Send:           true,
+			ChallengeEpoch: windowStart,
+		}
+	}
+	return nextProvingPeriodChallengeChoice{
+		RetryAtEpoch: windowStart + challengeWindow + 1,
+	}
+}
+
+// nextProvingPeriodTiming carries the listener window used for a nextPP send
+// so challenge-delay reverts can wait until that window ends. Valid is false
+// for initPP, which has no catch-up window and parks for a day instead.
+type nextProvingPeriodTiming struct {
+	WindowStart     int64
+	ChallengeWindow int64
+	Valid           bool
+}
+
+// challengeDelayRetryEpoch returns the first epoch of the next proving period
+// for a challenge-delay revert when timing came from a nextPP attempt.
+func challengeDelayRetryEpoch(timing nextProvingPeriodTiming) (int64, bool) {
+	if !timing.Valid {
+		return 0, false
+	}
+	return timing.WindowStart + timing.ChallengeWindow + 1, true
+}
+
+// deferDatasetProvingRecheckUntil sets proving_retry_epoch to retryEpoch. The
+// caller has a transaction and a retry height already computed from the
+// proving schedule or a fixed day park. The proving schedule is left in place.
+func deferDatasetProvingRecheckUntil(tx *harmonydb.Tx, dataSetId int64, retryEpoch int64) error {
+	_, err := tx.Exec(`
+		UPDATE pdp_data_sets
+		SET proving_retry_epoch = $2
+		WHERE id = $1
+		  AND unrecoverable_proving_failure_epoch IS NULL
+	`, dataSetId, retryEpoch)
+	if err != nil {
+		return xerrors.Errorf("failed to defer dataset proving recheck: %w", err)
+	}
+	return nil
+}
+
 // deferDatasetProvingRecheck delays init and next proving-period scheduling
 // for one dataset by provingRecheckDelayEpochs. The caller has a transaction
 // and a contract revert Curio cannot repair by repeating the task immediately.
 // The proving schedule is left in place. A later successful schedule or an
 // explicit reset clears proving_retry_epoch.
 func deferDatasetProvingRecheck(tx *harmonydb.Tx, dataSetId int64, currentHeight int64) error {
-	_, err := tx.Exec(`
-		UPDATE pdp_data_sets
-		SET proving_retry_epoch = $2
-		WHERE id = $1
-		  AND unrecoverable_proving_failure_epoch IS NULL
-	`, dataSetId, currentHeight+provingRecheckDelayEpochs)
-	if err != nil {
-		return xerrors.Errorf("failed to defer dataset proving recheck: %w", err)
-	}
-	return nil
+	return deferDatasetProvingRecheckUntil(tx, dataSetId, currentHeight+provingRecheckDelayEpochs)
 }
 
 // emitProvingSendErrorAlert records a proving failure for a data set; err must be non-nil.
