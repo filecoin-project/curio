@@ -1,0 +1,149 @@
+package webrpc
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/filecoin-project/curio/deps"
+	"github.com/filecoin-project/curio/deps/config"
+	"github.com/filecoin-project/curio/harmony/harmonydb"
+	"github.com/filecoin-project/curio/pdp"
+)
+
+const pdpMSPTestPiece = "bafkzcibcaablqfyjsvd3rrmqmd7n4f7i73ybzuxfq4p4za6lft2jeaaaaguxefq"
+
+type pdpMSPTestKey struct {
+	kid  string
+	priv ed25519.PrivateKey
+	jwk  string
+}
+
+func newPDPMSPTestKey(t *testing.T, kid string) pdpMSPTestKey {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	jwk, err := json.Marshal(map[string]string{
+		"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": base64.RawURLEncoding.EncodeToString(pub),
+	})
+	require.NoError(t, err)
+	return pdpMSPTestKey{kid: kid, priv: priv, jwk: string(jwk)}
+}
+
+func (k pdpMSPTestKey) request(t *testing.T, issuer, audience string) *http.Request {
+	t.Helper()
+	header, err := json.Marshal(map[string]string{"alg": pdp.MSP_ALG_EDDSA, "typ": "JWT", "kid": k.kid})
+	require.NoError(t, err)
+	claims, err := json.Marshal(map[string]any{
+		"iss":      issuer,
+		"aud":      audience,
+		"exp":      time.Now().Add(time.Minute).Unix(),
+		"op":       pdp.MSP_OP_WITNESS_READ,
+		"pieceCid": pdpMSPTestPiece,
+	})
+	require.NoError(t, err)
+	unsigned := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
+	token := unsigned + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(k.priv, []byte(unsigned)))
+
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	return r
+}
+
+func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
+	t.Setenv("DEV_CURIO_EXTERNAL_URL", "https://sp.example.com/")
+
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+	rpc := &WebRPC{Deps: &deps.Deps{DB: db, Cfg: config.DefaultCurioConfig()}}
+
+	const issuer = "https://msp.example"
+	res := pdp.MSPResource{PieceCID: pdpMSPTestPiece}
+
+	list, err := rpc.PDPMSPList(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "https://sp.example.com", list.Audience)
+	require.Empty(t, list.MSPs)
+	verifier := pdp.NewMSPVerifier(db, list.Audience)
+	refused := func(k pdpMSPTestKey) error {
+		_, err := verifier.Verify(k.request(t, issuer, list.Audience), pdp.MSP_OP_WITNESS_READ, res)
+		return err
+	}
+	accepted := func(k pdpMSPTestKey) pdp.MSPGrant {
+		grant, err := verifier.Verify(k.request(t, issuer, list.Audience), pdp.MSP_OP_WITNESS_READ, res)
+		require.NoError(t, err)
+		return grant
+	}
+
+	require.ErrorContains(t, rpc.PDPMSPAdd(ctx, "   ", true, false), "cannot be empty")
+	require.NoError(t, rpc.PDPMSPAdd(ctx, "  "+issuer+" ", true, false))
+	require.ErrorContains(t, rpc.PDPMSPAdd(ctx, issuer, true, false), "already exists")
+
+	list, err = rpc.PDPMSPList(ctx)
+	require.NoError(t, err)
+	require.Len(t, list.MSPs, 1)
+	msp := list.MSPs[0]
+	require.Equal(t, issuer, msp.Issuer)
+	require.True(t, msp.Enabled)
+	require.True(t, msp.WitnessRead)
+	require.False(t, msp.RestrictedWitness)
+	require.Empty(t, msp.Keys)
+
+	oldKey := newPDPMSPTestKey(t, "key-old")
+	require.ErrorIs(t, refused(oldKey), pdp.ErrMSPUnauthenticated)
+	require.NoError(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk))
+	require.Equal(t, pdp.MSPGrant{MSPID: msp.ID, Issuer: issuer, RestrictedWitness: false}, accepted(oldKey))
+
+	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "cannot be registered twice")
+	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID+1000, newPDPMSPTestKey(t, "key-x").jwk), "MSP not found")
+	private, err := json.Marshal(map[string]string{
+		"kty": "OKP", "crv": "Ed25519", "kid": "key-private",
+		"x": base64.RawURLEncoding.EncodeToString(oldKey.priv.Public().(ed25519.PublicKey)),
+		"d": base64.RawURLEncoding.EncodeToString(oldKey.priv.Seed()),
+	})
+	require.NoError(t, err)
+	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, string(private)), "private key")
+
+	newKey := newPDPMSPTestKey(t, "key-new")
+	require.NoError(t, rpc.PDPMSPAddKey(ctx, msp.ID, newKey.jwk))
+	accepted(oldKey)
+	accepted(newKey)
+
+	list, err = rpc.PDPMSPList(ctx)
+	require.NoError(t, err)
+	require.Len(t, list.MSPs[0].Keys, 2)
+	require.Equal(t, "key-old", list.MSPs[0].Keys[0].KID)
+	require.NoError(t, rpc.PDPMSPRevokeKey(ctx, list.MSPs[0].Keys[0].ID))
+	require.ErrorContains(t, rpc.PDPMSPRevokeKey(ctx, list.MSPs[0].Keys[0].ID), "already revoked")
+	require.ErrorIs(t, refused(oldKey), pdp.ErrMSPUnauthenticated)
+	accepted(newKey)
+	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "cannot be registered twice")
+
+	list, err = rpc.PDPMSPList(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, list.MSPs[0].Keys[0].RevokedAt)
+	require.Nil(t, list.MSPs[0].Keys[1].RevokedAt)
+
+	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, false, true))
+	require.ErrorIs(t, refused(newKey), pdp.ErrMSPForbidden)
+	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, true, true))
+	require.True(t, accepted(newKey).RestrictedWitness)
+	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, true, false))
+	require.False(t, accepted(newKey).RestrictedWitness)
+	require.ErrorContains(t, rpc.PDPMSPSetPermissions(ctx, msp.ID+1000, true, true), "MSP not found")
+
+	require.NoError(t, rpc.PDPMSPSetEnabled(ctx, msp.ID, false))
+	require.ErrorIs(t, refused(newKey), pdp.ErrMSPUnauthenticated)
+	require.NoError(t, rpc.PDPMSPSetEnabled(ctx, msp.ID, true))
+	accepted(newKey)
+	require.ErrorContains(t, rpc.PDPMSPSetEnabled(ctx, msp.ID+1000, false), "MSP not found")
+}

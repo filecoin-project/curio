@@ -860,6 +860,34 @@ The server verifies the JWT token as follows:
     - **Status Code:** `401 Unauthorized`
     - **Message:** `invalid token`
 
+### MSP Credentials
+
+No endpoint accepts managed service provider (MSP) credentials yet. They take effect when the piece inclusion proof endpoint requires them.
+
+An operator lists the MSPs it trusts on the PDP page of the Curio UI, under "Trusted MSPs": each MSP's issuer, its Ed25519 public keys, and the operations it may perform. The MSP signs a short-lived JWT with its private key and sends it as `Authorization: Bearer <JWT>`. Curio holds public keys only.
+
+**Header**
+
+- `alg`: `EdDSA`.
+- `kid`: the ID of a key registered for the issuer.
+- `crit` must be absent.
+
+**Claims**
+
+- `iss`: the MSP's issuer, as registered.
+- `aud`: this provider's external address with its port, if any, and no path, for example `https://sp.example.com`. The UI shows the value. It must be a single string; a list is refused.
+- `exp`: expiry in seconds since the Unix epoch. Required. A credential is accepted until 30 seconds after `exp`, and `exp` may be at most 5 minutes 30 seconds ahead for `witness.read`. The 30 seconds allow for clock differences.
+- `op`: the operation. `witness.read` requests inclusion proofs.
+- `pieceCid`: for `witness.read`, the PieceCID v2 the request is for.
+
+`nbf` and `iat` are ignored.
+
+A credential is also refused when the MSP is disabled, the key is revoked, or the operator has not granted the operation.
+
+**Revocation**
+
+The list is read on every request. Revoking a key or disabling an MSP applies to the next request on every node and stays in effect after a restart. A revoked key ID cannot be registered again.
+
 ---
 
 ## Piece CID Computation from SubPieces
