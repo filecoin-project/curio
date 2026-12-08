@@ -13,6 +13,14 @@ import (
 // fits in one transaction.
 var MAX_DEFERRED_SETTLE_GAS = uint64(buildconstants.BlockGasLimit / 5)
 
+// MAX_SETTLE_STEP_GAS is the most gas one settleRail transaction is sized to
+// use. A message whose gas limit is near the block limit fits only in a block
+// that carries nothing else, so it can wait a long time for inclusion while
+// every later message from the same sender waits behind it. The limit sits
+// above MAX_DEFERRED_SETTLE_GAS so that a rail settled early for gas still
+// settles in one transaction.
+var MAX_SETTLE_STEP_GAS = uint64(buildconstants.BlockGasLimit / 4)
+
 type deferredSettleKey struct {
 	settledUpTo string
 	queueSize   string

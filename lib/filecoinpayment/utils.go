@@ -413,37 +413,56 @@ func settlementGasDue(ctx context.Context, pabi *abi.ABI, paymentContractAddr *c
 }
 
 // calculateSettleUpTo starts from the resolver-provided semantic target and
-// only lowers it when gas estimation shows the settlement would run out of gas.
+// lowers it until one settleRail call fits in MAX_SETTLE_STEP_GAS.
 func calculateSettleUpTo(ctx context.Context, pabi *abi.ABI, paymentContractAddr *common.Address, ethClient ethchain.EthClient, id *big.Int, from common.Address, settledUpTo, targetEpoch *big.Int) (int64, error) {
-	next := new(big.Int).Set(targetEpoch)
-	for {
-		data, err := pabi.Pack("settleRail", id, next)
+	return settleStepUpTo(settledUpTo, targetEpoch, func(upTo *big.Int) (uint64, error) {
+		data, err := pabi.Pack("settleRail", id, upTo)
 		if err != nil {
 			return 0, xerrors.Errorf("failed to pack data: %w", err)
 		}
 
-		_, err = ethClient.EstimateGas(ctx, ethereum.CallMsg{
+		return ethClient.EstimateGas(ctx, ethereum.CallMsg{
 			From:  from,
 			To:    paymentContractAddr,
 			Value: big.NewInt(0),
 			Data:  data,
 		})
+	})
+}
 
-		if err != nil {
-			if isGasEstimateOutOfGas(err) {
-				delta := big.NewInt(0).Sub(next, settledUpTo)
-				reducedDelta := new(big.Int).Mul(delta, big.NewInt(3))
-				reducedDelta.Div(reducedDelta, big.NewInt(4))
-				next = big.NewInt(0).Add(settledUpTo, reducedDelta)
-				if next.Cmp(settledUpTo) <= 0 {
-					return 0, xerrors.Errorf("failed to estimate gas: %w", err)
-				}
-				continue
+// settleStepUpTo returns the highest epoch, no later than targetEpoch, that
+// estimate prices at MAX_SETTLE_STEP_GAS or less. The caller has a target past
+// settledUpTo; estimate returns the gas of settling the rail up to an epoch.
+// A range that runs out of gas is cut by a quarter, and a range over the
+// limit is cut in proportion to its estimate. A single epoch over the limit
+// is returned as it is, because it cannot be split.
+func settleStepUpTo(settledUpTo, targetEpoch *big.Int, estimate func(upTo *big.Int) (uint64, error)) (int64, error) {
+	next := new(big.Int).Set(targetEpoch)
+	for {
+		gas, err := estimate(next)
+		delta := new(big.Int).Sub(next, settledUpTo)
+
+		var reducedDelta *big.Int
+		switch {
+		case err != nil && isGasEstimateOutOfGas(err):
+			reducedDelta = new(big.Int).Mul(delta, big.NewInt(3))
+			reducedDelta.Div(reducedDelta, big.NewInt(4))
+			if reducedDelta.Sign() <= 0 {
+				return 0, xerrors.Errorf("failed to estimate gas: %w", err)
 			}
+		case err != nil:
 			return 0, xerrors.Errorf("failed to estimate gas: %w", err)
+		case gas <= MAX_SETTLE_STEP_GAS || delta.Cmp(big.NewInt(1)) <= 0:
+			return next.Int64(), nil
+		default:
+			reducedDelta = new(big.Int).Mul(delta, new(big.Int).SetUint64(MAX_SETTLE_STEP_GAS))
+			reducedDelta.Div(reducedDelta, new(big.Int).SetUint64(gas))
+			if reducedDelta.Sign() <= 0 {
+				reducedDelta.SetInt64(1)
+			}
 		}
 
-		return next.Int64(), nil
+		next = new(big.Int).Add(settledUpTo, reducedDelta)
 	}
 }
 
