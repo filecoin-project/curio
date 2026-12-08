@@ -483,7 +483,7 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
                 `}`}
 
                 ${this.showRegisterModal ? html`
-                    <div class="modal-backdrop ${this.useExternalPayee ? 'scrollable' : ''}" @click=${(e)=>{ if(e.target===e.currentTarget) this.closeRegister(); }}>
+                    <div class="modal-backdrop scrollable" @click=${(e)=>{ if(e.target===e.currentTarget) this.closeRegister(); }}>
                         <div class="modal-card">
                             <div class="modal-header d-flex justify-content-between align-items-center">
                                 <h5 class="m-0">Register Provider</h5>
