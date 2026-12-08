@@ -93,7 +93,7 @@ type grantChain struct {
 }
 
 type readRequest struct {
-	pieceCID  []byte
+	pieceCID  []byte // nil: any piece the claim reaches
 	expires   int64
 	signature []byte
 }
@@ -145,7 +145,8 @@ func VerifyPresentation(presentation, pieceCID []byte, piece PieceLabels, blockC
 	if grant.blockChain.Cmp(blockChain) != 0 {
 		return VerifiedClaim{}, refuse("The chain names another network")
 	}
-	if !bytes.Equal(req.pieceCID, pieceCID) {
+	// A request with no piece CID covers every piece the claim reaches.
+	if req.pieceCID != nil && !bytes.Equal(req.pieceCID, pieceCID) {
 		return VerifiedClaim{}, refuse("The request names another piece")
 	}
 	nowSec := now.Unix()
@@ -525,10 +526,14 @@ func decodePresentation(b []byte) (grantChain, readRequest, error) {
 			return grantChain{}, readRequest{}, refuse("The request has an unknown field %s", cborKeyName(key))
 		}
 	}
-	piece, ok := lookup(reqMap, 0)
-	pieceCID, isBytes := piece.([]byte)
-	if !ok || !isBytes {
-		return grantChain{}, readRequest{}, refuse("A request needs a piece CID")
+	// Field 0 is optional: without it the request is signed over an empty pieceCid.
+	var pieceCID []byte
+	if piece, ok := lookup(reqMap, 0); ok {
+		b, isBytes := piece.([]byte)
+		if !isBytes || len(b) == 0 {
+			return grantChain{}, readRequest{}, refuse("A request's piece CID is non-empty bytes")
+		}
+		pieceCID = b
 	}
 	grant, err := decodeGrantChain(items[1])
 	if err != nil {

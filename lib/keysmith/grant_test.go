@@ -71,11 +71,11 @@ func encodePresentation(t *testing.T, grant grantChain, req readRequest) []byte 
 		ceiling = link.expires
 		links[i] = m
 	}
-	raw, err := presEnc.Marshal([]any{uint64(FOC_VERSION), links, map[int64]any{
-		0: req.pieceCID,
-		1: uint64(req.expires),
-		2: req.signature,
-	}})
+	reqMap := map[int64]any{1: uint64(req.expires), 2: req.signature}
+	if req.pieceCID != nil {
+		reqMap[0] = req.pieceCID
+	}
+	raw, err := presEnc.Marshal([]any{uint64(FOC_VERSION), links, reqMap})
 	require.NoError(t, err)
 	return raw
 }
@@ -167,6 +167,16 @@ func TestVerifyPresentation(t *testing.T) {
 	other := append([]byte{}, piece...)
 	other[len(other)-1] ^= 1
 	require.ErrorContains(t, check(present(two, bKey, other, testNow+120), alice, testNow, testBlockChain), "another piece")
+
+	// A request with no piece covers every piece the claim reaches, and nothing more.
+	require.NoError(t, check(present(two, bKey, nil, testNow+120), alice, testNow, testBlockChain))
+	require.NoError(t, check(present(two, bKey, nil, testNow+120), notes, testNow, testBlockChain))
+	require.ErrorContains(t, check(present(two, bKey, nil, testNow+120), bob, testNow, testBlockChain), "does not reach")
+	require.ErrorContains(t, check(present(two, bKey, nil, testNow+3600), alice, testNow, testBlockChain), "too long")
+	pinned := readRequest{expires: testNow + 120, signature: signRequestDigest(t, bKey, blockChain, piece, testNow+120)}
+	require.ErrorContains(t, check(encodePresentation(t, two, pinned), alice, testNow, testBlockChain), "not signed by the final bearer")
+	empty := readRequest{pieceCID: []byte{}, expires: testNow + 120, signature: signRequestDigest(t, bKey, blockChain, nil, testNow+120)}
+	require.ErrorContains(t, check(encodePresentation(t, two, empty), alice, testNow, testBlockChain), "non-empty bytes")
 
 	stolen := alice
 	stolen.Owner = stranger.Hex()
