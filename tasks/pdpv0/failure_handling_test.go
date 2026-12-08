@@ -623,6 +623,64 @@ func TestProvingPeriodRecheckCooling(t *testing.T) {
 	require.True(t, provingPeriodRecheckCooling(sql.NullInt64{Int64: 101, Valid: true}, 100))
 }
 
+func TestChallengeWindowRetryEpoch(t *testing.T) {
+	const finality, window, period = 10, 5, 20
+
+	tests := []struct {
+		name           string
+		challengeEpoch int64
+		height         int64
+		wantRetry      int64
+		wantWait       bool
+	}{
+		// The period is open: the listener returns the next period's window.
+		{name: "open period", challengeEpoch: 4313735, height: 4313720, wantWait: false},
+		{name: "exactly finality ahead", challengeEpoch: 4313735, height: 4313725, wantWait: false},
+		// A period was missed: the listener returns the current window until it closes.
+		{name: "inside finality", challengeEpoch: 4313735, height: 4313726, wantRetry: 4313741, wantWait: true},
+		{name: "window open", challengeEpoch: 4313735, height: 4313737, wantRetry: 4313741, wantWait: true},
+		{name: "window's last epoch", challengeEpoch: 4313735, height: 4313740, wantRetry: 4313741, wantWait: true},
+		{name: "window closed, stale read", challengeEpoch: 4313735, height: 4313741, wantRetry: 4313742, wantWait: true},
+		{name: "next period after the close", challengeEpoch: 4313735 + period, height: 4313741, wantWait: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			retry, wait := challengeWindowRetryEpoch(tc.challengeEpoch, tc.height, finality, window)
+			require.Equal(t, tc.wantWait, wait)
+			require.Equal(t, tc.wantRetry, retry)
+		})
+	}
+}
+
+func TestIntegration_DeferDatasetProvingUntil_WatcherClaimsAtRetryEpoch(t *testing.T) {
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+
+	initialState := failureHandlingDataSetState{
+		InitReady:          true,
+		ProveAtEpoch:       sql.NullInt64{Int64: 4313735, Valid: true},
+		ChallengeHash:      sql.NullString{String: "0x00000000000000000000000000000000000000000000000000000000000000dd", Valid: true},
+		PrevChallengeEpoch: sql.NullInt64{Int64: 4313720, Valid: true},
+	}
+	dataSetID := insertFailureHandlingDataSet(t, ctx, db, initialState)
+
+	require.NoError(t, deferDatasetProvingUntil(ctx, db, dataSetID, 4313741))
+
+	held := initialState
+	held.ProvingRetryEpoch = sql.NullInt64{Int64: 4313741, Valid: true}
+	require.Equal(t, held, loadFailureHandlingDataSet(t, ctx, db, dataSetID))
+
+	require.False(t, claimFailureHandlingProvingTask(t, ctx, db, insertFailureHandlingHarmonyTask(t, ctx, db), dataSetID, 4313740))
+	require.True(t, claimFailureHandlingProvingTask(t, ctx, db, insertFailureHandlingHarmonyTask(t, ctx, db), dataSetID, 4313741))
+
+	unrecoverableID := insertFailureHandlingDataSet(t, ctx, db, failureHandlingDataSetState{InitReady: true})
+	require.True(t, markFailureHandlingDataSetUnrecoverable(t, ctx, db, unrecoverableID, 4313740))
+	require.NoError(t, deferDatasetProvingUntil(ctx, db, unrecoverableID, 4313741))
+	require.False(t, loadFailureHandlingDataSet(t, ctx, db, unrecoverableID).ProvingRetryEpoch.Valid)
+}
+
 func TestIntegration_ClaimDatasetProvingPeriodTask_RespectsRecheckCooldown(t *testing.T) {
 	ctx := context.Background()
 	db, err := harmonydb.NewFromConfigWithITestID(t)

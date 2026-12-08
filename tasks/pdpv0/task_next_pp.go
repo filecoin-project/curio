@@ -184,7 +184,7 @@ func (n *NextProvingPeriodTask) Do(ctx context.Context, taskID harmonytask.TaskI
 	}
 
 	// In case of contract migration update db schema with latest proving schedule
-	err = n.refreshProvingPeriod(ctx, dataSetId, provingSchedule)
+	challengeWindow, err := n.refreshProvingPeriod(ctx, dataSetId, provingSchedule)
 	if err != nil {
 		return n.handleNextProvingPeriodPreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to refresh proving period: %w", err))
 	}
@@ -192,6 +192,26 @@ func (n *NextProvingPeriodTask) Do(ctx context.Context, taskID harmonytask.TaskI
 	next_prove_at, err := provingSchedule.NextPDPChallengeWindowStart(contract.EthCallOpts(ctx), big.NewInt(dataSetId))
 	if err != nil {
 		return n.handleNextProvingPeriodPreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to get next challenge window start: %w", err))
+	}
+
+	challengeFinality, err := pdpVerifier.GetChallengeFinality(contract.EthCallOpts(ctx))
+	if err != nil {
+		return n.handleNextProvingPeriodPreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to get challenge finality: %w", err))
+	}
+	if !next_prove_at.IsInt64() || !challengeFinality.IsInt64() {
+		return false, xerrors.Errorf("challenge epoch %s or challenge finality %s does not fit in int64", next_prove_at, challengeFinality)
+	}
+
+	// After a missed period the listener returns the current period's window
+	// start. Once that start is closer than challenge finality, PDPVerifier
+	// rejects every call until the window closes, so wait for it.
+	if retryEpoch, wait := challengeWindowRetryEpoch(next_prove_at.Int64(), currentHeight, challengeFinality.Int64(), int64(challengeWindow)); wait {
+		if err := deferDatasetProvingUntil(ctx, n.db, dataSetId, retryEpoch); err != nil {
+			return false, err
+		}
+		log.Warnw("Challenge window start is inside challenge finality; waiting for the window to close",
+			"dataSetId", dataSetId, "height", currentHeight, "challengeEpoch", next_prove_at, "challengeFinality", challengeFinality, "retryEpoch", retryEpoch)
+		return true, nil
 	}
 
 	// Instantiate the PDPVerifier contract
@@ -282,10 +302,10 @@ func (n *NextProvingPeriodTask) Do(ctx context.Context, taskID harmonytask.TaskI
 }
 
 // Note: this function needs revisiting if we are ever *shrinking* proving period or challenge window values
-func (n *NextProvingPeriodTask) refreshProvingPeriod(ctx context.Context, dataSetId int64, provingSchedule *contract.IPDPProvingSchedule) error {
+func (n *NextProvingPeriodTask) refreshProvingPeriod(ctx context.Context, dataSetId int64, provingSchedule *contract.IPDPProvingSchedule) (challengeWindow uint64, err error) {
 	config, err := provingSchedule.GetPDPConfig(contract.EthCallOpts(ctx))
 	if err != nil {
-		return xerrors.Errorf("failed to GetPDPConfig: %w", err)
+		return 0, xerrors.Errorf("failed to GetPDPConfig: %w", err)
 	}
 
 	_, err = n.db.Exec(ctx, `UPDATE pdp_data_sets
@@ -293,7 +313,7 @@ func (n *NextProvingPeriodTask) refreshProvingPeriod(ctx context.Context, dataSe
 									challenge_window = $2
 								WHERE id = $3
 								  AND (proving_period IS DISTINCT FROM $1 OR challenge_window IS DISTINCT FROM $2)`, config.MaxProvingPeriod, config.ChallengeWindow.Uint64(), dataSetId)
-	return err
+	return config.ChallengeWindow.Uint64(), err
 }
 
 func (n *NextProvingPeriodTask) CanAccept(ids []harmonytask.TaskID, engine *harmonytask.TaskEngine) ([]harmonytask.TaskID, error) {
