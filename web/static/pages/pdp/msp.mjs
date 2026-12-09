@@ -152,7 +152,7 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
     }
 
     revokeKey(msp, key) {
-        if (!confirm(`Revoke key "${key.kid}" of ${msp.issuer}? This cannot be undone, and this key ID cannot be registered again.`)) {
+        if (!confirm(`Revoke key "${key.kid}" of ${msp.issuer}? This cannot be undone. The key and its key ID cannot be registered for this MSP again.`)) {
             return;
         }
         this.call('PDPMSPRevokeKey', [key.id]);
@@ -166,7 +166,6 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                 <h2>Trusted MSPs</h2>
                 <p class="text-muted">
                     A managed service provider (MSP) on this list can sign short-lived credentials for the operations you allow.
-                    No endpoint uses MSP credentials yet. They take effect once the piece inclusion proof endpoint requires them.
                 </p>
                 ${this.error ? html`<div class="alert alert-danger">${this.error}</div>` : ''}
                 ${this.loading ? html`<div class="text-muted">Loading…</div>` : ''}
@@ -253,8 +252,8 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
             return html`<span class="text-muted">None</span>`;
         }
         return html`
-            <span class="badge bg-info me-1">Inclusion proofs</span>
-            ${msp.witness_restricted_pieces ? html`<span class="badge bg-info">Restricted pieces</span>` : ''}
+            <span class="badge text-bg-info me-1">Inclusion proofs</span>
+            ${msp.witness_restricted_pieces ? html`<span class="badge text-bg-info">Restricted pieces</span>` : ''}
         `;
     }
 
