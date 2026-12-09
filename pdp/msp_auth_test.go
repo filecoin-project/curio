@@ -239,6 +239,7 @@ func TestMSPVerify(t *testing.T) {
 		_, err := mspTestBaseline(issuer, "key-1", key).verify(t, v)
 		require.ErrorIs(t, err, ErrMSPForbidden)
 		require.NotErrorIs(t, err, ErrMSPUnauthenticated)
+		require.EqualError(t, err, "MSP operation not allowed: witness.read")
 	})
 
 	t.Run("reports the caller's mistakes as server errors", func(t *testing.T) {
@@ -292,7 +293,7 @@ func TestMSPVerify(t *testing.T) {
 		for _, instance := range []*MSPVerifier{v, other, restarted} {
 			_, err := oldTok.verify(t, instance)
 			require.ErrorIs(t, err, ErrMSPUnauthenticated)
-			require.ErrorContains(t, err, "key is revoked")
+			require.EqualError(t, err, "MSP credential rejected: key is revoked")
 			_, err = newTok.verify(t, instance)
 			require.NoError(t, err)
 		}

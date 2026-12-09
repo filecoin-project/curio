@@ -9,7 +9,7 @@ import (
 	"github.com/filecoin-project/curio/pdp"
 )
 
-// PDPMSPKey is a signing key registered for an MSP.
+// PDPMSPKey is a public key registered for an MSP.
 type PDPMSPKey struct {
 	ID        int64      `db:"id" json:"id"`
 	MSPID     int64      `db:"msp_id" json:"-"`
@@ -30,7 +30,6 @@ type PDPMSP struct {
 	Keys                    []PDPMSPKey `db:"-" json:"keys"`
 }
 
-// PDPMSPListResult is the MSP allowlist and the audience MSPs must use for this node.
 type PDPMSPListResult struct {
 	Audience string   `json:"audience"`
 	MSPs     []PDPMSP `json:"msps"`
@@ -72,7 +71,7 @@ func (a *WebRPC) PDPMSPList(ctx context.Context) (PDPMSPListResult, error) {
 	return out, nil
 }
 
-// PDPMSPAdd puts an MSP on the allowlist. It has no keys until PDPMSPAddKey is called.
+// PDPMSPAdd puts an MSP on the allowlist.
 func (a *WebRPC) PDPMSPAdd(ctx context.Context, issuer string, witnessRead, restrictedPieces bool) error {
 	issuer = strings.TrimSpace(issuer)
 	if issuer == "" {
@@ -92,7 +91,7 @@ func (a *WebRPC) PDPMSPAdd(ctx context.Context, issuer string, witnessRead, rest
 	return nil
 }
 
-// PDPMSPSetEnabled disables an MSP or enables it again. Credentials of a disabled MSP are refused.
+// PDPMSPSetEnabled disables an MSP or enables it again.
 func (a *WebRPC) PDPMSPSetEnabled(ctx context.Context, id int64, enabled bool) error {
 	n, err := a.Deps.DB.Exec(ctx, `UPDATE pdp_msps SET enabled = $2 WHERE id = $1`, id, enabled)
 	if err != nil {
@@ -120,7 +119,7 @@ func (a *WebRPC) PDPMSPSetPermissions(ctx context.Context, id int64, witnessRead
 	return nil
 }
 
-// PDPMSPAddKey registers a public key, given as a JWK, for an MSP. A key ID is accepted once per MSP.
+// PDPMSPAddKey registers a public key, given as a JWK, for an MSP.
 func (a *WebRPC) PDPMSPAddKey(ctx context.Context, mspID int64, jwk string) error {
 	kid, alg, pub, err := pdp.ParseMSPJWK(jwk)
 	if err != nil {
@@ -130,7 +129,7 @@ func (a *WebRPC) PDPMSPAddKey(ctx context.Context, mspID int64, jwk string) erro
 	n, err := a.Deps.DB.Exec(ctx, `
 		INSERT INTO pdp_msp_keys (msp_id, kid, alg, public_key)
 		SELECT id, $2, $3, $4 FROM pdp_msps WHERE id = $1
-		ON CONFLICT (msp_id, kid) DO NOTHING`, mspID, kid, alg, []byte(pub))
+		ON CONFLICT DO NOTHING`, mspID, kid, alg, []byte(pub))
 	if err != nil {
 		log.Errorf("PDPMSPAddKey: inserting key for MSP %d: %v", mspID, err)
 		return fmt.Errorf("failed to add the key")
@@ -139,16 +138,21 @@ func (a *WebRPC) PDPMSPAddKey(ctx context.Context, mspID int64, jwk string) erro
 		return nil
 	}
 
-	var exists bool
-	err = a.Deps.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pdp_msps WHERE id = $1)`, mspID).Scan(&exists)
+	var mspExists, kidExists bool
+	err = a.Deps.DB.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM pdp_msps WHERE id = $1),
+		       EXISTS (SELECT 1 FROM pdp_msp_keys WHERE msp_id = $1 AND kid = $2)`, mspID, kid).Scan(&mspExists, &kidExists)
 	if err != nil {
 		log.Errorf("PDPMSPAddKey: checking MSP %d: %v", mspID, err)
 		return fmt.Errorf("failed to add the key")
 	}
-	if !exists {
+	if !mspExists {
 		return fmt.Errorf("MSP not found")
 	}
-	return fmt.Errorf("this MSP already has a key with that key ID; a key ID cannot be registered twice")
+	if kidExists {
+		return fmt.Errorf("this MSP already has a key with that key ID; a key ID cannot be registered twice")
+	}
+	return fmt.Errorf("this MSP already has this public key under another key ID; a public key cannot be registered twice")
 }
 
 // PDPMSPRevokeKey revokes a key. Revocation is permanent.

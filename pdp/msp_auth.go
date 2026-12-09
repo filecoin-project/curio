@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -173,7 +174,7 @@ func (v *MSPVerifier) Verify(r *http.Request, op string, res MSPResource) (MSPGr
 	}
 
 	if !key.allows(op) {
-		return MSPGrant{}, xerrors.Errorf("%w: %s", ErrMSPForbidden, op)
+		return MSPGrant{}, fmt.Errorf("%w: %s", ErrMSPForbidden, op)
 	}
 	iss, _ := claims["iss"].(string)
 	return MSPGrant{MSPID: key.mspID, Issuer: iss, RestrictedPieces: key.restrictedPieces}, nil
@@ -189,7 +190,6 @@ type mspKey struct {
 	revoked          bool
 }
 
-// allows reports whether the allowlist grants op to the MSP that owns this key.
 func (k mspKey) allows(op string) bool {
 	return op == MSP_OP_WITNESS_READ && k.witnessRead
 }
@@ -212,7 +212,7 @@ func (v *MSPVerifier) lookupKey(ctx context.Context, iss, kid string) (key mspKe
 }
 
 func mspReject(reason string) error {
-	return xerrors.Errorf("%w: %s", ErrMSPUnauthenticated, reason)
+	return fmt.Errorf("%w: %s", ErrMSPUnauthenticated, reason)
 }
 
 // mspExpiry reads the exp claim as whole seconds. ok is false when it is missing or not a usable number.

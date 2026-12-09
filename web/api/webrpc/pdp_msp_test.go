@@ -29,13 +29,19 @@ type pdpMSPTestKey struct {
 
 func newPDPMSPTestKey(t *testing.T, kid string) pdpMSPTestKey {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
+	return pdpMSPTestKey{priv: priv}.withKID(t, kid)
+}
+
+func (k pdpMSPTestKey) withKID(t *testing.T, kid string) pdpMSPTestKey {
+	t.Helper()
 	jwk, err := json.Marshal(map[string]string{
-		"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": base64.RawURLEncoding.EncodeToString(pub),
+		"kty": "OKP", "crv": "Ed25519", "kid": kid,
+		"x": base64.RawURLEncoding.EncodeToString(k.priv.Public().(ed25519.PublicKey)),
 	})
 	require.NoError(t, err)
-	return pdpMSPTestKey{kid: kid, priv: priv, jwk: string(jwk)}
+	return pdpMSPTestKey{kid: kid, priv: k.priv, jwk: string(jwk)}
 }
 
 func (k pdpMSPTestKey) request(t *testing.T, issuer, audience string) *http.Request {
@@ -103,7 +109,7 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.NoError(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk))
 	require.Equal(t, pdp.MSPGrant{MSPID: msp.ID, Issuer: issuer, RestrictedPieces: false}, accepted(oldKey))
 
-	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "cannot be registered twice")
+	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "key ID cannot be registered twice")
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID+1000, newPDPMSPTestKey(t, "key-x").jwk), "MSP not found")
 	private, err := json.Marshal(map[string]string{
 		"kty": "OKP", "crv": "Ed25519", "kid": "key-private",
@@ -126,12 +132,22 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.ErrorContains(t, rpc.PDPMSPRevokeKey(ctx, list.MSPs[0].Keys[0].ID), "already revoked")
 	require.ErrorIs(t, refused(oldKey), pdp.ErrMSPUnauthenticated)
 	accepted(newKey)
-	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "cannot be registered twice")
+	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "key ID cannot be registered twice")
+	relabelled := oldKey.withKID(t, "key-old-again")
+	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, relabelled.jwk), "public key cannot be registered twice")
+	require.ErrorIs(t, refused(relabelled), pdp.ErrMSPUnauthenticated)
 
 	list, err = rpc.PDPMSPList(ctx)
 	require.NoError(t, err)
+	require.Len(t, list.MSPs[0].Keys, 2)
 	require.NotNil(t, list.MSPs[0].Keys[0].RevokedAt)
 	require.Nil(t, list.MSPs[0].Keys[1].RevokedAt)
+
+	require.NoError(t, rpc.PDPMSPAdd(ctx, "https://other.example", true, false))
+	list, err = rpc.PDPMSPList(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "https://other.example", list.MSPs[1].Issuer)
+	require.NoError(t, rpc.PDPMSPAddKey(ctx, list.MSPs[1].ID, newKey.jwk))
 
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, false, true))
 	require.ErrorIs(t, refused(newKey), pdp.ErrMSPForbidden)

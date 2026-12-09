@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS pdp_msps (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- A revoked key stays in the table so its kid cannot be registered again.
+-- A revoked key stays in the table, so its kid and its public key cannot be registered again for the same MSP.
 CREATE TABLE IF NOT EXISTS pdp_msp_keys (
     id BIGSERIAL PRIMARY KEY,
     msp_id BIGINT NOT NULL REFERENCES pdp_msps(id),
@@ -17,5 +17,6 @@ CREATE TABLE IF NOT EXISTS pdp_msp_keys (
     public_key BYTEA NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     revoked_at TIMESTAMPTZ,
-    UNIQUE (msp_id, kid)
+    UNIQUE (msp_id, kid),
+    UNIQUE (msp_id, public_key)
 );
