@@ -95,13 +95,13 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.Equal(t, issuer, msp.Issuer)
 	require.True(t, msp.Enabled)
 	require.True(t, msp.WitnessRead)
-	require.False(t, msp.RestrictedWitness)
+	require.False(t, msp.WitnessRestrictedPieces)
 	require.Empty(t, msp.Keys)
 
 	oldKey := newPDPMSPTestKey(t, "key-old")
 	require.ErrorIs(t, refused(oldKey), pdp.ErrMSPUnauthenticated)
 	require.NoError(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk))
-	require.Equal(t, pdp.MSPGrant{MSPID: msp.ID, Issuer: issuer, RestrictedWitness: false}, accepted(oldKey))
+	require.Equal(t, pdp.MSPGrant{MSPID: msp.ID, Issuer: issuer, RestrictedPieces: false}, accepted(oldKey))
 
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "cannot be registered twice")
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID+1000, newPDPMSPTestKey(t, "key-x").jwk), "MSP not found")
@@ -136,9 +136,9 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, false, true))
 	require.ErrorIs(t, refused(newKey), pdp.ErrMSPForbidden)
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, true, true))
-	require.True(t, accepted(newKey).RestrictedWitness)
+	require.True(t, accepted(newKey).RestrictedPieces)
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, true, false))
-	require.False(t, accepted(newKey).RestrictedWitness)
+	require.False(t, accepted(newKey).RestrictedPieces)
 	require.ErrorContains(t, rpc.PDPMSPSetPermissions(ctx, msp.ID+1000, true, true), "MSP not found")
 
 	require.NoError(t, rpc.PDPMSPSetEnabled(ctx, msp.ID, false))

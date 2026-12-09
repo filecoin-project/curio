@@ -43,9 +43,9 @@ var mspParser = jwt.NewParser(jwt.WithValidMethods([]string{MSP_ALG_EDDSA}), jwt
 
 // MSPGrant is what the allowlist gives the MSP that issued a verified credential.
 type MSPGrant struct {
-	MSPID             int64
-	Issuer            string
-	RestrictedWitness bool
+	MSPID            int64
+	Issuer           string
+	RestrictedPieces bool
 }
 
 // MSPResource is what a credential must be bound to for the requested operation.
@@ -176,17 +176,17 @@ func (v *MSPVerifier) Verify(r *http.Request, op string, res MSPResource) (MSPGr
 		return MSPGrant{}, xerrors.Errorf("%w: %s", ErrMSPForbidden, op)
 	}
 	iss, _ := claims["iss"].(string)
-	return MSPGrant{MSPID: key.mspID, Issuer: iss, RestrictedWitness: key.restrictedWitness}, nil
+	return MSPGrant{MSPID: key.mspID, Issuer: iss, RestrictedPieces: key.restrictedPieces}, nil
 }
 
 type mspKey struct {
-	mspID             int64
-	enabled           bool
-	witnessRead       bool
-	restrictedWitness bool
-	alg               string
-	publicKey         []byte
-	revoked           bool
+	mspID            int64
+	enabled          bool
+	witnessRead      bool
+	restrictedPieces bool
+	alg              string
+	publicKey        []byte
+	revoked          bool
 }
 
 // allows reports whether the allowlist grants op to the MSP that owns this key.
@@ -197,11 +197,11 @@ func (k mspKey) allows(op string) bool {
 // lookupKey reads the allowlist entry for iss and kid. found is false when there is none.
 func (v *MSPVerifier) lookupKey(ctx context.Context, iss, kid string) (key mspKey, found bool, err error) {
 	err = v.db.QueryRow(ctx, `
-		SELECT m.id, m.enabled, m.witness_read, m.restricted_witness, k.alg, k.public_key, k.revoked_at IS NOT NULL
+		SELECT m.id, m.enabled, m.witness_read, m.witness_restricted_pieces, k.alg, k.public_key, k.revoked_at IS NOT NULL
 		FROM pdp_msps m
 		JOIN pdp_msp_keys k ON k.msp_id = m.id
 		WHERE m.issuer = $1 AND k.kid = $2`, iss, kid).Scan(
-		&key.mspID, &key.enabled, &key.witnessRead, &key.restrictedWitness, &key.alg, &key.publicKey, &key.revoked)
+		&key.mspID, &key.enabled, &key.witnessRead, &key.restrictedPieces, &key.alg, &key.publicKey, &key.revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return mspKey{}, false, nil
 	}
