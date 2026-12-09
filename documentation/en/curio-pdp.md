@@ -40,10 +40,10 @@ Release builds are on Docker Hub as **`filecoin/curio-pdp`**:
 
 | Tag | Network |
 |-----|---------|
-| `filecoin/curio-pdp:<version>` / `:latest` | Mainnet |
+| `filecoin/curio-pdp:<version>` / `:latest` / `:stable` | Mainnet |
 | `filecoin/curio-pdp:<version>-calibnet` / `:calibnet` | Calibration |
 
-The bundled `docker/skiff/.env` defaults to `filecoin/curio-pdp:latest` for mainnet. Set `SKIFF_IMAGE` in `.env` (or the environment) to pin a release or select calibration. Use `:dev` only when [building locally](#how-its-built).
+The bundled `docker/skiff/.env` defaults to `filecoin/curio-pdp:stable` for mainnet. `:stable` and `:latest` move together on each stable release. Set `SKIFF_IMAGE` in `.env` (or the environment) to pin a release or select calibration. The updater recreates Curio-PDP when that tag changes. Use `:dev` only when [building locally](#how-its-built).
 
 ***
 
@@ -74,7 +74,7 @@ Stop:
 docker compose down
 ```
 
-`up -d` starts Forest, Yugabyte, and Curio-PDP. `ps` shows health; `logs -f` follows all three (Ctrl-C stops the follow, not the containers).
+`up -d` starts Forest, Yugabyte, Curio-PDP, and the updater. `ps` shows health; `logs -f` follows all of them (Ctrl-C stops the follow, not the containers).
 
 **Calibration network:**
 
@@ -87,6 +87,7 @@ This starts:
 * **Forest** — Filecoin chain node (official `ghcr.io/chainsafe/forest:latest`, the latest stable release); first start downloads a snapshot (mainnet is large)
 * **Yugabyte** — YSQL and YCQL on the Compose network `skiff-net` only (not published on the host)
 * **Curio-PDP** — local admin GUI on `127.0.0.1:4701`; public PDP API on `80`/`443`
+* **Updater** — hourly check that recreates Curio-PDP and Forest when their image tags change. It does not upgrade Yugabyte. See [Updating components](#updating-components).
 * **Forest libp2p** — public TCP and QUIC (UDP) so other Filecoin nodes can dial the chain node
 
 {% hint style="warning" %}
@@ -216,11 +217,39 @@ You can also set `[Subsystems].DataPath` in the `base` config layer, or pass `--
 
 ## Updating components
 
-Run these commands from `curio/docker/skiff` with the stack already running. Update Forest and Curio-PDP independently so each command restarts only the selected component.
+`docker compose up -d` starts an `updater` service ([Watchtower](https://github.com/nickfedor/watchtower)). Once an hour it pulls the image tags `skiff` and `skiff-forest` are already running and, when a tag has changed, recreates that container with the same configuration, port bindings, and storage mounts. The check uses `--stop-timeout 5m`, so Docker waits five minutes for a container to stop before killing it.
+
+| Component | Policy |
+|-----------|--------|
+| Curio-PDP (`skiff`) | Automatic, through the tag in `SKIFF_IMAGE` |
+| Forest (`skiff-forest`) | Automatic, through `ghcr.io/chainsafe/forest:latest` (ChainSafe's latest stable release) |
+| Yugabyte | Pinned. Upgrade through the procedure below |
+
+The updater mounts the host Docker socket. That socket can start and stop every container on the host.
+
+Pulling this Compose file and running `up -d` turns automatic updates on for Curio-PDP and Forest. To stay on the current images, set `SKIFF_IMAGE` and `FOREST_IMAGE` to those version tags before the next `up -d`. `docker compose stop updater` pauses checks until the next `up -d`.
+
+| Tag | When it changes |
+|-----|-----------------|
+| `filecoin/curio-pdp:stable` | Each stable GitHub release. Default `SKIFF_IMAGE`. |
+| `filecoin/curio-pdp:latest` | Each stable GitHub release. Same image as `:stable`. |
+| `filecoin/curio-pdp:<version>` | Only if that exact tag is published again. |
+| `filecoin/curio-pdp:calibnet` | Each stable GitHub release, calibration build. Default on the calibnet overlay. |
+| `filecoin/curio-pdp:<version>-calibnet` | Only if that exact tag is published again. |
+
+A pinned version updates only when that tag's digest changes. For calibration, set `SKIFF_IMAGE=filecoin/curio-pdp:calibnet` (the overlay's default when that variable is unset). The updater follows the image on each running container, so a new `SKIFF_IMAGE` or `FOREST_IMAGE` takes effect after Compose recreates that container. Forest has no `:stable` tag; `:latest` is the stable channel.
+
+Image updates do not re-read the Compose file. Port, environment, volume, and command changes need a separate `docker compose up -d`.
+
+{% hint style="warning" %}
+Recreating `skiff` pauses PDP proving, the public API, and the admin GUI until the process is serving again. Startup runs database migrations. Restoring an older image does not undo those migrations. Back up Yugabyte before a new Curio-PDP tag is applied, including an automatic one. See [Yugabyte backup](administration/yugabyte-backup.md).
+{% endhint %}
+
+Run the commands below from `curio/docker/skiff` with the stack already running. They apply immediately and do not wait for the hourly check.
 
 ### Forest
 
-The default image follows the [latest stable Forest release](https://docs.forest.chainsafe.io/knowledge_base/docker_tips/#tags). Running containers do not upgrade automatically. From `curio/docker/skiff`, fetch and apply an update:
+The default image is `ghcr.io/chainsafe/forest:latest`, ChainSafe's [latest stable release](https://docs.forest.chainsafe.io/knowledge_base/docker_tips/#tags). The updater recreates `skiff-forest` within an hour of that tag moving. Chain data stays on the Forest volume. The restart interrupts Forest RPC until the container is healthy again. From `curio/docker/skiff`, fetch and apply an update immediately:
 
 ```bash
 docker compose up -d --no-deps --pull always forest
@@ -236,7 +265,7 @@ To pin a specific release instead, set `FOREST_IMAGE=ghcr.io/chainsafe/forest:<v
 
 ### YugabyteDB
 
-Replacing the Docker image or installed binaries does not complete a database upgrade. Follow the [official upgrade procedure](https://docs.yugabyte.com/stable/manage/upgrade-deployment/), including the applicable AutoFlags promotion and YSQL catalog upgrade commands. These steps are not automated by this stack.
+The updater does not recreate Yugabyte. The database image stays pinned, and replacing that image or the installed binaries does not complete a database upgrade. Follow the [official upgrade procedure](https://docs.yugabyte.com/stable/manage/upgrade-deployment/), including the applicable AutoFlags promotion and YSQL catalog upgrade commands. These steps are not automated by this stack.
 
 Upgrading from the previous `2024.1` default to `2025.2` also requires a PostgreSQL 11 to 15 [YSQL major upgrade](https://docs.yugabyte.com/stable/manage/ysql-major-upgrade-yugabyted/). First upgrade to a supported 2024.2 release (2024.2.3.0 or later), then complete the major upgrade procedure, including finalization. Switching back to the old image does not undo a completed major upgrade.
 
@@ -244,12 +273,12 @@ Before upgrading, back up YSQL and any YCQL index data and verify recovery. Pin 
 
 ### Curio-PDP (Skiff)
 
-Published images use `filecoin/curio-pdp:latest` for mainnet and `filecoin/curio-pdp:calibnet` for calibration. Running containers do not upgrade automatically. Set `SKIFF_IMAGE` in `.env` to the tag for your network; the repository's `:dev` setting is for local builds.
+With the updater running, `skiff` follows `SKIFF_IMAGE` within an hour of that tag moving. The default is `filecoin/curio-pdp:stable`. `:latest` receives the same image on each stable release. Calibration uses `filecoin/curio-pdp:calibnet`. Set `SKIFF_IMAGE` in `.env` to the tag for your network; the repository's `:dev` setting is for local builds.
 
-For mainnet, set:
+To apply a tag immediately, set it and recreate `skiff`. For mainnet, set:
 
 ```bash
-SKIFF_IMAGE=filecoin/curio-pdp:latest
+SKIFF_IMAGE=filecoin/curio-pdp:stable
 ```
 
 Then fetch and apply the update:
@@ -270,13 +299,14 @@ docker compose -f docker-compose.yaml -f docker-compose.calibnet.yaml logs --tai
 
 To select a specific release, use `filecoin/curio-pdp:<version>` for mainnet or `filecoin/curio-pdp:<version>-calibnet` for calibration, then run the same update command. Keep the image network consistent with your Forest node.
 
-The update recreates the Skiff container using the existing bind-mounted repo and storage paths. PDP proving, the public API, and the admin GUI pause while Skiff restarts. Database migrations run on startup; before upgrading, review the release notes and back up Yugabyte using the [database backup guide](administration/yugabyte-backup.md). Restoring an older image alone does not undo database migrations.
+The update recreates the Skiff container using the existing bind-mounted repo and storage paths. Review the release notes before moving a tag the updater follows.
 
-For a locally built image, update your source checkout to the desired revision, then rebuild from the repository root:
+For a locally built image, update your source checkout to the desired revision, then rebuild from the repository root. Stop the updater so a later registry check cannot replace the local tag:
 
 ```bash
 make docker/curio-pdp
 SKIFF_IMAGE=filecoin/curio-pdp:dev docker compose -f docker/skiff/docker-compose.yaml up -d --no-deps --no-build --pull never --force-recreate skiff
+docker compose -f docker/skiff/docker-compose.yaml stop updater
 ```
 
 For a local calibration build:
@@ -284,6 +314,7 @@ For a local calibration build:
 ```bash
 make docker/curio-pdp-calibnet
 SKIFF_IMAGE=filecoin/curio-pdp:calibnet-dev docker compose -f docker/skiff/docker-compose.yaml -f docker/skiff/docker-compose.calibnet.yaml up -d --no-deps --no-build --pull never --force-recreate skiff
+docker compose -f docker/skiff/docker-compose.yaml -f docker/skiff/docker-compose.calibnet.yaml stop updater
 ```
 
 ## Troubleshooting
@@ -331,7 +362,7 @@ make curio-pdp          # native binary (synonym: make skiff)
 make calibnet-curio-pdp
 ```
 
-The bundled `.env` and Compose defaults use the published mainnet image. The `make skiff/up` and `make skiff/calibnet/up` targets build and select their local `:dev` and `:calibnet-dev` images explicitly.
+The bundled `.env` and Compose defaults use the published mainnet image. The `make skiff/up` and `make skiff/calibnet/up` targets build and select their local `:dev` and `:calibnet-dev` images explicitly, then stop the updater.
 
 ### Native binary (optional)
 

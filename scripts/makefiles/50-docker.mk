@@ -116,18 +116,22 @@ docker/skiff: docker/curio-pdp
 docker/skiff-calibnet: docker/curio-pdp-calibnet
 .PHONY: docker/skiff-calibnet
 
+# :dev is a local tag. Stop the updater so it cannot replace the image just built.
 skiff/up: docker/curio-pdp
 	SKIFF_MAKE_TARGET=skiff SKIFF_IMAGE=$(curio_pdp_image):dev \
 		$(skiff_compose) up -d
+	$(skiff_compose) stop updater
 .PHONY: skiff/up
 
 skiff/down:
 	$(skiff_compose) down
 .PHONY: skiff/down
 
+# :calibnet-dev is a local tag. Stop the updater so it cannot replace the image just built.
 skiff/calibnet/up: docker/curio-pdp-calibnet
 	SKIFF_MAKE_TARGET=calibnet-skiff SKIFF_IMAGE=$(curio_pdp_image):calibnet-dev \
 		$(skiff_compose_calibnet) up -d
+	$(skiff_compose_calibnet) stop updater
 .PHONY: skiff/calibnet/up
 
 skiff/calibnet/down:

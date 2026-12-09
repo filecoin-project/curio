@@ -26,6 +26,9 @@ services:
       - TINI_SUBREAPER=true
     restart: unless-stopped
     logging: *default-logging
+    # Image replacement is not a Yugabyte upgrade. Keep the updater off this container.
+    labels:
+      - com.centurylinklabs.watchtower.enable=false
     volumes:
       - ${YUGABYTE_DATA:-./data/yugabyte}:/home/yugabyte/yb_data
     # Advertise the skiff-net IP (required by yugabyted). Bind YSQL/YCQL on all
@@ -60,6 +63,8 @@ services:
     image: ${FOREST_IMAGE:-ghcr.io/chainsafe/forest:latest}
     init: true
     restart: unless-stopped
+    # Same window the updater uses when it recreates this container.
+    stop_grace_period: 5m
     logging: *default-logging
     environment:
       # Default 5 parallel snapshot chunks; R2 often RSTs them and Forest restarts from 0%.
@@ -87,7 +92,7 @@ services:
 
   skiff:
     container_name: skiff
-    image: ${SKIFF_IMAGE:-filecoin/curio-pdp:latest}
+    image: ${SKIFF_IMAGE:-filecoin/curio-pdp:stable}
     build:
       context: ../..
       dockerfile: docker/skiff/Dockerfile
@@ -120,6 +125,8 @@ services:
       - FOREST_RPC_PORT=${FOREST_RPC_PORT:-2345}
       - FOREST_TOKEN_FILE=${FOREST_TOKEN_FILE:-/forest-token/token}
     restart: unless-stopped
+    # Same window the updater uses when it recreates this container.
+    stop_grace_period: 5m
     logging: *default-logging
     labels:
       <<: *skiff-ports
@@ -135,3 +142,13 @@ services:
       - "host.docker.internal:host-gateway"
     networks:
       - skiff-net
+
+  # Pulls the tags skiff and skiff-forest are already running and recreates those containers.
+  updater:
+    container_name: curio-updater
+    image: nickfedor/watchtower:latest
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["--interval", "3600", "--stop-timeout", "5m", "skiff", "skiff-forest"]

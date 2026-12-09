@@ -280,13 +280,14 @@ Before publishing:
 - Confirm the compare link points from the previous release to the new release.
 - Confirm release notes were reviewed by the team.
 - Confirm mainnet releases are stable releases.
-- Confirm stable releases are marked as latest.
-- Confirm RC releases are marked as pre-releases and are not marked as latest.
+- Confirm stable releases are marked as latest. That publish also moves Docker tags `:stable`, `:latest`, and `:calibnet`.
+- Confirm RC releases are marked as pre-releases and are not marked as latest. Pre-releases do not move `:stable`, `:latest`, or `:calibnet`.
 - Confirm the release has been announced on the appropriate channels (see Release Announcements).
 
 After publishing:
 
 - Confirm the **Docker Curio-PDP** Actions workflow succeeded (mainnet + calibnet tags on Docker Hub; see [Docker Hub images](#docker-hub-images-curio-pdp)).
+- Treat a stable publish as a rollout: default stacks follow `:stable`, and the Compose updater recreates `skiff` within an hour of `:stable`, `:latest`, or `:calibnet` moving. Startup migrations are not undone by switching the image back.
 - Monitor GitHub issues.
 - Monitor Curio support Slack.
 - Monitor installation, packaging, migration, and upgrade failures.
@@ -301,6 +302,7 @@ Image tags:
 | Image tag | Build target | When |
 | :--- | :--- | :--- |
 | `filecoin/curio-pdp:<version>` | `skiff` (mainnet) | Every published release |
+| `filecoin/curio-pdp:stable` | `skiff` | Stable releases only. Default `SKIFF_IMAGE`. Same push as `:latest`. |
 | `filecoin/curio-pdp:latest` | `skiff` | Stable releases only |
 | `filecoin/curio-pdp:<version>-calibnet` | `calibnet-skiff` | Every published release |
 | `filecoin/curio-pdp:calibnet` | `calibnet-skiff` | Stable releases only |
@@ -324,7 +326,11 @@ Before the first release publish can succeed:
 
 After each published release, open the **Docker Curio-PDP** Actions run and confirm both mainnet and calibnet pushes succeeded, then spot-check Hub tags.
 
-Operators pull these images via `docker/skiff/docker-compose.yaml` (`SKIFF_IMAGE`). Local development continues to use `make docker/curio-pdp` → `filecoin/curio-pdp:dev`.
+Operators pull these images via `docker/skiff/docker-compose.yaml` (`SKIFF_IMAGE`). The Compose `updater` service polls that tag hourly and recreates the `skiff` container when the digest changes. Default installs follow `:stable`. A stable release moves `:stable` and `:latest` to the same image. A pinned version tag updates only when that exact tag is published again. Calibration stacks follow `:calibnet`, which moves on the same stable releases.
+
+Manual `workflow_dispatch` follows the same rule: with `prerelease` left checked, the run pushes only the version tags. Unchecking it also pushes `:stable`, `:latest`, and `:calibnet` from the dispatched commit.
+
+Local development continues to use `make docker/curio-pdp` → `filecoin/curio-pdp:dev`. `make skiff/up` and `make skiff/calibnet/up` stop the updater after start.
 
 ## Common Release Mistakes
 
@@ -340,3 +346,5 @@ Operators pull these images via `docker/skiff/docker-compose.yaml` (`SKIFF_IMAGE
 - Publishing a release without announcing it, leaving operators to infer the current version from the tag list.
 - Announcing a stable release without noting that a preceding RC is superseded.
 - Docker Hub login succeeds but push fails because `filecoin/curio-pdp` does not exist or the token lacks write access to the `filecoin` org.
+- Publishing a stable release and assuming operators still upgrade by hand. Default stacks follow `:stable` and apply it within an hour.
+- Dispatching the Docker workflow from a commit other than the release, with `prerelease` unchecked, so `:stable` moves to that commit.
