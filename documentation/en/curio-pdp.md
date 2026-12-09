@@ -40,10 +40,10 @@ Release builds are on Docker Hub as **`filecoin/curio-pdp`**:
 
 | Tag | Network |
 |-----|---------|
-| `filecoin/curio-pdp:<version>` / `:latest` / `:stable` | Mainnet |
+| `filecoin/curio-pdp:<version>` / `:latest` | Mainnet |
 | `filecoin/curio-pdp:<version>-calibnet` / `:calibnet` | Calibration |
 
-The bundled `docker/skiff/.env` defaults to `filecoin/curio-pdp:stable` for mainnet. `:stable` and `:latest` move together on each stable release. Set `SKIFF_IMAGE` in `.env` (or the environment) to pin a release or select calibration. The updater recreates Curio-PDP when that tag changes. Use `:dev` only when [building locally](#how-its-built).
+The bundled `docker/skiff/.env` defaults to `filecoin/curio-pdp:latest` for mainnet. `:latest` moves on each stable release. Set `SKIFF_IMAGE` in `.env` (or the environment) to pin a release or select calibration. The updater recreates Curio-PDP when that tag changes. Use `:dev` only when [building locally](#how-its-built).
 
 ***
 
@@ -217,7 +217,7 @@ You can also set `[Subsystems].DataPath` in the `base` config layer, or pass `--
 
 ## Updating components
 
-`docker compose up -d` starts an `updater` service ([Watchtower](https://github.com/nickfedor/watchtower)). Once an hour it pulls the image tags `skiff` and `skiff-forest` are already running and, when a tag has changed, recreates that container with the same configuration, port bindings, and storage mounts. The check uses `--stop-timeout 5m`, so Docker waits five minutes for a container to stop before killing it.
+`docker compose up -d` starts an `updater` service ([Watchtower](https://github.com/containrrr/watchtower)). Once an hour it pulls the image tags `skiff` and `skiff-forest` are already running and, when a tag has changed, recreates that container with the same configuration, port bindings, and storage mounts. The check uses `--stop-timeout 5m`, so Docker waits five minutes for a container to stop before killing it.
 
 | Component | Policy |
 |-----------|--------|
@@ -231,13 +231,12 @@ Pulling this Compose file and running `up -d` turns automatic updates on for Cur
 
 | Tag | When it changes |
 |-----|-----------------|
-| `filecoin/curio-pdp:stable` | Each stable GitHub release. Default `SKIFF_IMAGE`. |
-| `filecoin/curio-pdp:latest` | Each stable GitHub release. Same image as `:stable`. |
+| `filecoin/curio-pdp:latest` | Each stable GitHub release. Default `SKIFF_IMAGE`. |
 | `filecoin/curio-pdp:<version>` | Only if that exact tag is published again. |
 | `filecoin/curio-pdp:calibnet` | Each stable GitHub release, calibration build. Default on the calibnet overlay. |
 | `filecoin/curio-pdp:<version>-calibnet` | Only if that exact tag is published again. |
 
-A pinned version updates only when that tag's digest changes. For calibration, set `SKIFF_IMAGE=filecoin/curio-pdp:calibnet` (the overlay's default when that variable is unset). The updater follows the image on each running container, so a new `SKIFF_IMAGE` or `FOREST_IMAGE` takes effect after Compose recreates that container. Forest has no `:stable` tag; `:latest` is the stable channel.
+A pinned version updates only when that tag's digest changes. For calibration, set `SKIFF_IMAGE=filecoin/curio-pdp:calibnet` (the overlay's default when that variable is unset). The updater follows the image on each running container, so a new `SKIFF_IMAGE` or `FOREST_IMAGE` takes effect after Compose recreates that container.
 
 Image updates do not re-read the Compose file. Port, environment, volume, and command changes need a separate `docker compose up -d`.
 
@@ -273,12 +272,12 @@ Before upgrading, back up YSQL and any YCQL index data and verify recovery. Pin 
 
 ### Curio-PDP (Skiff)
 
-With the updater running, `skiff` follows `SKIFF_IMAGE` within an hour of that tag moving. The default is `filecoin/curio-pdp:stable`. `:latest` receives the same image on each stable release. Calibration uses `filecoin/curio-pdp:calibnet`. Set `SKIFF_IMAGE` in `.env` to the tag for your network; the repository's `:dev` setting is for local builds.
+With the updater running, `skiff` follows `SKIFF_IMAGE` within an hour of that tag moving. The default is `filecoin/curio-pdp:latest`, which moves on each stable release. Calibration uses `filecoin/curio-pdp:calibnet`. Set `SKIFF_IMAGE` in `.env` to the tag for your network; the repository's `:dev` setting is for local builds.
 
 To apply a tag immediately, set it and recreate `skiff`. For mainnet, set:
 
 ```bash
-SKIFF_IMAGE=filecoin/curio-pdp:stable
+SKIFF_IMAGE=filecoin/curio-pdp:latest
 ```
 
 Then fetch and apply the update:

@@ -92,7 +92,7 @@ services:
 
   skiff:
     container_name: skiff
-    image: ${SKIFF_IMAGE:-filecoin/curio-pdp:stable}
+    image: ${SKIFF_IMAGE:-filecoin/curio-pdp:latest}
     build:
       context: ../..
       dockerfile: docker/skiff/Dockerfile
@@ -146,7 +146,7 @@ services:
   # Pulls the tags skiff and skiff-forest are already running and recreates those containers.
   updater:
     container_name: curio-updater
-    image: nickfedor/watchtower:latest
+    image: containrrr/watchtower:latest
     restart: unless-stopped
     logging: *default-logging
     volumes:

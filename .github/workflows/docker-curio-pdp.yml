@@ -11,7 +11,7 @@ on:
         type: string
         default: ""
       prerelease:
-        description: If true, do not also tag latest, stable, or calibnet
+        description: If true, do not also tag latest/calibnet
         type: boolean
         default: true
   # Temporary: first push registers this workflow so `gh workflow run` works
@@ -59,7 +59,7 @@ jobs:
           MAINNET_TAGS="filecoin/curio-pdp:${VERSION}"
           CALIBNET_TAGS="filecoin/curio-pdp:${VERSION}-calibnet"
           if [[ "${IS_PRE}" != "true" ]]; then
-            MAINNET_TAGS="${MAINNET_TAGS}"$'\n'"filecoin/curio-pdp:latest"$'\n'"filecoin/curio-pdp:stable"
+            MAINNET_TAGS="${MAINNET_TAGS}"$'\n'"filecoin/curio-pdp:latest"
             CALIBNET_TAGS="${CALIBNET_TAGS}"$'\n'"filecoin/curio-pdp:calibnet"
           fi
           {
