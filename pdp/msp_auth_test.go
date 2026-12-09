@@ -88,7 +88,7 @@ func mspTestAddMSP(t *testing.T, db *harmonydb.DB, issuer string, witnessRead, r
 	t.Helper()
 	var id int64
 	err := db.QueryRow(context.Background(), `
-		INSERT INTO pdp_msps (issuer, witness_read, restricted_witness) VALUES ($1, $2, $3) RETURNING id`,
+		INSERT INTO pdp_msps (issuer, witness_read, witness_restricted_pieces) VALUES ($1, $2, $3) RETURNING id`,
 		issuer, witnessRead, restricted).Scan(&id)
 	require.NoError(t, err)
 	return id
@@ -133,7 +133,7 @@ func TestMSPVerify(t *testing.T) {
 
 		grant, err := mspTestBaseline(issuer, "key-1", first).verify(t, v)
 		require.NoError(t, err)
-		require.Equal(t, MSPGrant{MSPID: mspID, Issuer: issuer, RestrictedWitness: true}, grant)
+		require.Equal(t, MSPGrant{MSPID: mspID, Issuer: issuer, RestrictedPieces: true}, grant)
 
 		_, err = mspTestBaseline(issuer, "key-2", second).verify(t, v)
 		require.NoError(t, err)

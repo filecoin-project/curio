@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS pdp_msps (
     issuer TEXT NOT NULL UNIQUE,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     witness_read BOOLEAN NOT NULL DEFAULT FALSE,
-    restricted_witness BOOLEAN NOT NULL DEFAULT FALSE,
+    witness_restricted_pieces BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

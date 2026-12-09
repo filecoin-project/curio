@@ -21,13 +21,13 @@ type PDPMSPKey struct {
 
 // PDPMSP is an MSP on the allowlist with its permissions and keys.
 type PDPMSP struct {
-	ID                int64       `db:"id" json:"id"`
-	Issuer            string      `db:"issuer" json:"issuer"`
-	Enabled           bool        `db:"enabled" json:"enabled"`
-	WitnessRead       bool        `db:"witness_read" json:"witness_read"`
-	RestrictedWitness bool        `db:"restricted_witness" json:"restricted_witness"`
-	CreatedAt         time.Time   `db:"created_at" json:"created_at"`
-	Keys              []PDPMSPKey `db:"-" json:"keys"`
+	ID                      int64       `db:"id" json:"id"`
+	Issuer                  string      `db:"issuer" json:"issuer"`
+	Enabled                 bool        `db:"enabled" json:"enabled"`
+	WitnessRead             bool        `db:"witness_read" json:"witness_read"`
+	WitnessRestrictedPieces bool        `db:"witness_restricted_pieces" json:"witness_restricted_pieces"`
+	CreatedAt               time.Time   `db:"created_at" json:"created_at"`
+	Keys                    []PDPMSPKey `db:"-" json:"keys"`
 }
 
 // PDPMSPListResult is the MSP allowlist and the audience MSPs must use for this node.
@@ -44,7 +44,7 @@ func (a *WebRPC) PDPMSPList(ctx context.Context) (PDPMSPListResult, error) {
 	}
 
 	err := a.Deps.DB.Select(ctx, &out.MSPs, `
-		SELECT id, issuer, enabled, witness_read, restricted_witness, created_at
+		SELECT id, issuer, enabled, witness_read, witness_restricted_pieces, created_at
 		FROM pdp_msps ORDER BY issuer`)
 	if err != nil {
 		log.Errorf("PDPMSPList: reading MSPs: %v", err)
@@ -73,15 +73,15 @@ func (a *WebRPC) PDPMSPList(ctx context.Context) (PDPMSPListResult, error) {
 }
 
 // PDPMSPAdd puts an MSP on the allowlist. It has no keys until PDPMSPAddKey is called.
-func (a *WebRPC) PDPMSPAdd(ctx context.Context, issuer string, witnessRead, restrictedWitness bool) error {
+func (a *WebRPC) PDPMSPAdd(ctx context.Context, issuer string, witnessRead, restrictedPieces bool) error {
 	issuer = strings.TrimSpace(issuer)
 	if issuer == "" {
 		return fmt.Errorf("issuer cannot be empty")
 	}
 
 	n, err := a.Deps.DB.Exec(ctx, `
-		INSERT INTO pdp_msps (issuer, witness_read, restricted_witness) VALUES ($1, $2, $3)
-		ON CONFLICT (issuer) DO NOTHING`, issuer, witnessRead, restrictedWitness)
+		INSERT INTO pdp_msps (issuer, witness_read, witness_restricted_pieces) VALUES ($1, $2, $3)
+		ON CONFLICT (issuer) DO NOTHING`, issuer, witnessRead, restrictedPieces)
 	if err != nil {
 		log.Errorf("PDPMSPAdd: inserting MSP: %v", err)
 		return fmt.Errorf("failed to add the MSP")
@@ -106,10 +106,10 @@ func (a *WebRPC) PDPMSPSetEnabled(ctx context.Context, id int64, enabled bool) e
 }
 
 // PDPMSPSetPermissions replaces the operations an MSP may perform.
-func (a *WebRPC) PDPMSPSetPermissions(ctx context.Context, id int64, witnessRead, restrictedWitness bool) error {
+func (a *WebRPC) PDPMSPSetPermissions(ctx context.Context, id int64, witnessRead, restrictedPieces bool) error {
 	n, err := a.Deps.DB.Exec(ctx, `
-		UPDATE pdp_msps SET witness_read = $2, restricted_witness = $3 WHERE id = $1`,
-		id, witnessRead, restrictedWitness)
+		UPDATE pdp_msps SET witness_read = $2, witness_restricted_pieces = $3 WHERE id = $1`,
+		id, witnessRead, restrictedPieces)
 	if err != nil {
 		log.Errorf("PDPMSPSetPermissions: updating MSP %d: %v", id, err)
 		return fmt.Errorf("failed to update the MSP")

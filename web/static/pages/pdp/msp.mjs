@@ -98,13 +98,13 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
     submitAddMSP(e) {
         e.preventDefault();
         const d = this.dialog;
-        this.call('PDPMSPAdd', [d.issuer, d.witnessRead, d.restrictedWitness]);
+        this.call('PDPMSPAdd', [d.issuer, d.witnessRead, d.restrictedPieces]);
     }
 
     submitPermissions(e) {
         e.preventDefault();
         const d = this.dialog;
-        this.call('PDPMSPSetPermissions', [d.msp.id, d.witnessRead, d.restrictedWitness]);
+        this.call('PDPMSPSetPermissions', [d.msp.id, d.witnessRead, d.restrictedPieces]);
     }
 
     submitAddKey(e) {
@@ -173,7 +173,7 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                 ${this.loaded ? html`
                     ${this.renderAudience()}
                     <button class="btn btn-primary mb-2" ?disabled=${this.busy}
-                            @click=${() => this.open({ kind: 'add-msp', issuer: '', witnessRead: true, restrictedWitness: false })}>
+                            @click=${() => this.open({ kind: 'add-msp', issuer: '', witnessRead: true, restrictedPieces: false })}>
                         Add MSP
                     </button>
                     ${this.renderTable()}` : ''}
@@ -228,7 +228,7 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                             <td>
                                 <div class="d-flex gap-2">
                                     <button class="btn btn-secondary btn-sm" ?disabled=${this.busy}
-                                            @click=${() => this.open({ kind: 'permissions', msp, witnessRead: msp.witness_read, restrictedWitness: msp.restricted_witness })}>
+                                            @click=${() => this.open({ kind: 'permissions', msp, witnessRead: msp.witness_read, restrictedPieces: msp.witness_restricted_pieces })}>
                                         Permissions
                                     </button>
                                     <button class="btn btn-secondary btn-sm" ?disabled=${this.busy}
@@ -254,7 +254,7 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         }
         return html`
             <span class="badge bg-info me-1">Inclusion proofs</span>
-            ${msp.restricted_witness ? html`<span class="badge bg-info">Restricted pieces</span>` : ''}
+            ${msp.witness_restricted_pieces ? html`<span class="badge bg-info">Restricted pieces</span>` : ''}
         `;
     }
 
@@ -334,9 +334,9 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                 <label class="form-check-label" for="msp-witness-read">Request piece inclusion proofs</label>
             </div>
             <div class="mb-2 form-check">
-                <input class="form-check-input" type="checkbox" id="msp-restricted-witness"
-                       .checked=${d.restrictedWitness} @change=${(e) => { d.restrictedWitness = e.target.checked; }}>
-                <label class="form-check-label" for="msp-restricted-witness">Include restricted pieces</label>
+                <input class="form-check-input" type="checkbox" id="msp-restricted-pieces"
+                       .checked=${d.restrictedPieces} @change=${(e) => { d.restrictedPieces = e.target.checked; }}>
+                <label class="form-check-label" for="msp-restricted-pieces">Include restricted pieces</label>
                 <div class="form-text text-muted">
                     Lets this MSP get inclusion proofs for every restricted piece stored here, without a grant from the data owner.
                     It applies only together with the permission above.
