@@ -37,3 +37,10 @@ node_modules
 # VIM
 *.swpcmd/curio/internal/translations/toyextract_tmp/
 /bin/
+
+docker/skiff/.env
+
+## Agent and AI
+.agents
+.claude
+skills-lock.json

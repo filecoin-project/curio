@@ -14,11 +14,13 @@ import (
 	"github.com/filecoin-project/curio/lib/chainsched"
 	"github.com/filecoin-project/curio/tasks/dbmaint"
 	"github.com/filecoin-project/curio/tasks/gc"
+	"github.com/filecoin-project/curio/tasks/hashspace"
 	"github.com/filecoin-project/curio/tasks/indexing"
 	"github.com/filecoin-project/curio/tasks/message"
 	"github.com/filecoin-project/curio/tasks/pay"
 	"github.com/filecoin-project/curio/tasks/pdp"
 	"github.com/filecoin-project/curio/tasks/pdpv0"
+	"github.com/filecoin-project/curio/tasks/piece"
 )
 
 // TaskResult is the output of RegisterTasks.
@@ -61,7 +63,6 @@ func buildPDPTasks(ctx context.Context, d *Deps, chainSched *chainsched.CurioCha
 	pdp.NewWatcherPieceDelete(db, chainSched)
 
 	tasks = append(tasks,
-		pdp.NewPDPNotifyTask(db),
 		pdp.NewProveTask(chainSched, db, ethClient, d.Chain, senderEth, d.CachedPieceReader, d.IndexStore),
 		pdp.NewNextProvingPeriodTask(db, ethClient, d.Chain, chainSched, senderEth),
 		pdp.NewInitProvingPeriodTask(db, ethClient, d.Chain, chainSched, senderEth),
@@ -83,23 +84,35 @@ func buildPDPTasks(ctx context.Context, d *Deps, chainSched *chainsched.CurioCha
 	pdpv0.NewProvingPeriodWatcher(w)
 	pdpv0.NewTerminateServiceWatcher(w)
 
+	notify := pdpv0.NewPDPNotifyTask(db)
+	pull := pdpv0.NewPDPPullPieceTask(ctx, db, d.PieceIO, cfg.Subsystems.PDPPullPieceMaxTasks)
+	if d.HashSpaces != nil {
+		notify.UseOpenPieces(d.HashSpaces, d.LocalStore, d.PieceIO)
+		pull.UseOpenPieces(d.HashSpaces, d.LocalStore, d.PieceIO)
+		tasks = append(tasks,
+			hashspace.NewMoveTask(db, d.HashSpaces),
+			hashspace.NewDropTask(db, d.HashSpaces),
+		)
+	}
+
 	tasks = append(tasks,
 		pdpv0.NewProveTask(db, ethClient, d.Chain, w, senderEth, d.CachedPieceReader, d.IndexStore),
 		pdpv0.NewNextProvingPeriodTask(db, ethClient, d.Chain, w, senderEth),
 		pdpv0.NewInitProvingPeriodTask(db, ethClient, d.Chain, w, senderEth),
 		pdpv0.NewProcessDeletionsTask(db, ethClient, d.Chain, w, senderEth),
-		pdpv0.NewPDPNotifyTask(ctx, db),
-		pdpv0.NewPDPPullPieceTask(ctx, db, d.PieceIO, cfg.Subsystems.PDPPullPieceMaxTasks),
+		notify,
+		pull,
 		pdpv0.NewTerminateServiceTask(db, ethClient, senderEth),
 		pdpv0.NewDeleteDataSetTask(db, ethClient, senderEth),
 		pdpv0.NewCleanupPiecesTask(db, ethClient, senderEth),
-		pdpv0.NewTaskChainSync(db, ethClient, senderEth),
+		pdpv0.NewTaskChainSync(db, ethClient, senderEth, d.Al),
 		pay.NewSettleTask(db, ethClient, senderEth, d.Al), // Move this to a common section once PDP v1 is live
+		pay.NewIncomeTask(db, ethClient, d.Al),
 		pdpv0.NewTaskPDPSaveCache(db, d.CachedPieceReader, d.IndexStore),
 		pdpv0.NewPieceGCTask(&cfg.HTTP, db, d.IndexStore, ethClient, cfg.Subsystems.PDPUnclaimedUploadKeepHours),
 		pdpv0.NewReorgCheckTask(db, ethClient, d.Chain),
 		pdpv0.NewDatasetIdxTask(db, ethClient),
-		pdpv0.NewRepairMissingPiecesTask(db, ethClient, d.PieceIO),
+		pdpv0.NewRepairMissingPiecesTask(db, ethClient, d.PieceIO, d.HashSpaces),
 	)
 
 	// Start PDP watcher after all internal watcher are created
@@ -110,7 +123,7 @@ func buildPDPTasks(ctx context.Context, d *Deps, chainSched *chainsched.CurioCha
 		indexing.NewPDPIndexingTask(db, d.IndexStore, d.CachedPieceReader, cfg, idxMax),
 		indexing.NewPDPIPNITask(db, cfg, idxMax, d.IndexStore),
 		indexing.NewPDPV0IndexingTask(db, d.IndexStore, d.CachedPieceReader, cfg, idxMax),
-		indexing.NewPDPV0IPNITask(db, cfg, idxMax, d.IndexStore),
+		indexing.NewPDPV0IPNITask(db, cfg, idxMax, d.IndexStore, d.CachedPieceReader),
 	)
 
 	if pdponly {
@@ -119,6 +132,7 @@ func buildPDPTasks(ctx context.Context, d *Deps, chainSched *chainsched.CurioCha
 		if cfg.Subsystems.EnableDBAnalyze {
 			tasks = append(tasks, dbmaint.NewDBAnalyzeTask(db))
 		}
+		tasks = append(tasks, piece.NewCleanupPieceTask(db, d.PieceIO, 16))
 		return &pdpTaskBundle{
 			tasks:     tasks,
 			amTask:    amTask,

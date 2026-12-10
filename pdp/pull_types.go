@@ -54,6 +54,10 @@ func ValidatePullSourceURL(sourceURL string) error {
 		return fmt.Errorf("invalid URL: %w", err)
 	}
 
+	if err := validateFOCUserinfo(parsed); err != nil {
+		return err
+	}
+
 	// Must be HTTPS (or HTTP if explicitly allowed for development)
 	if parsed.Scheme != "https" && (!pullAllowInsecure || parsed.Scheme != "http") {
 		return fmt.Errorf("URL must use HTTPS scheme, got %q", parsed.Scheme)
@@ -62,18 +66,86 @@ func ValidatePullSourceURL(sourceURL string) error {
 	return nil
 }
 
-// PullPieceRequest represents a single piece in a pull request
+// PullPieceRequest is one piece and the source URLs to try, in order.
+// sourceUrl is the legacy single URL. When both fields are set, sourceUrl is
+// tried before sourceUrls.
 type PullPieceRequest struct {
-	PieceCid  string `json:"pieceCid"`
-	SourceURL string `json:"sourceUrl"`
+	PieceCid   string   `json:"pieceCid"`
+	SourceURL  string   `json:"sourceUrl,omitempty"`
+	SourceURLs []string `json:"sourceUrls,omitempty"`
 }
 
-// PullRequest represents the incoming pull request body
+func (p PullPieceRequest) orderedSourceURLs() []string {
+	if p.SourceURL == "" {
+		return p.SourceURLs
+	}
+	urls := make([]string, 0, 1+len(p.SourceURLs))
+	urls = append(urls, p.SourceURL)
+	urls = append(urls, p.SourceURLs...)
+	return urls
+}
+
+type pullSource struct {
+	PieceCid    string
+	SourceURL   string
+	SourceOrder int
+}
+
+// PullRequest represents the incoming pull request body.
+// Each piece lists source URLs that ingest tries in order.
 type PullRequest struct {
 	ExtraData    string             `json:"extraData"`
 	DataSetId    *uint64            `json:"dataSetId,omitempty"`    // nil or 0 = create new dataset
 	RecordKeeper *string            `json:"recordKeeper,omitempty"` // required when dataSetId is nil/0
-	Pieces       []PullPieceRequest `json:"pieces"`
+	Pieces       []PullPieceRequest `json:"pieces,omitempty"`
+}
+
+// pullSources returns one row per source URL. SourceOrder is that URL's index
+// in the piece's list.
+func (r *PullRequest) pullSources() ([]pullSource, error) {
+	if len(r.Pieces) == 0 {
+		return nil, fmt.Errorf("at least one piece is required")
+	}
+
+	sources := make([]pullSource, 0, len(r.Pieces))
+	seenPiece := make(map[string]struct{}, len(r.Pieces))
+	for i, piece := range r.Pieces {
+		if piece.PieceCid == "" {
+			return nil, fmt.Errorf("piece[%d]: pieceCid is required", i)
+		}
+		if _, ok := seenPiece[piece.PieceCid]; ok {
+			return nil, fmt.Errorf("piece[%d]: duplicate pieceCid", i)
+		}
+		seenPiece[piece.PieceCid] = struct{}{}
+		sourceURLs := piece.orderedSourceURLs()
+		if len(sourceURLs) == 0 {
+			return nil, fmt.Errorf("piece[%d]: sourceUrl or sourceUrls is required", i)
+		}
+		if len(sourceURLs) > 100 {
+			return nil, fmt.Errorf("piece[%d]: too many source URLs, max is 100", i)
+		}
+		seenURL := make(map[string]struct{}, len(sourceURLs))
+		for j, sourceURL := range sourceURLs {
+			urlIndex := j
+			if piece.SourceURL != "" {
+				urlIndex--
+			}
+			if sourceURL == "" {
+				return nil, fmt.Errorf("piece[%d].sourceUrls[%d] is empty", i, urlIndex)
+			}
+			if _, ok := seenURL[sourceURL]; ok {
+				return nil, fmt.Errorf("piece[%d]: duplicate sourceUrls", i)
+			}
+			seenURL[sourceURL] = struct{}{}
+			sources = append(sources, pullSource{
+				PieceCid:    piece.PieceCid,
+				SourceURL:   sourceURL,
+				SourceOrder: j,
+			})
+		}
+	}
+
+	return sources, nil
 }
 
 // IsCreateNew returns true if this pull will create a new dataset (dataSetId is nil or 0)
@@ -94,32 +166,16 @@ func (r *PullRequest) Validate() error {
 		}
 	}
 
-	if len(r.Pieces) == 0 {
-		return fmt.Errorf("at least one piece is required")
-	}
-	if len(r.Pieces) > MaxAddPiecesBatchSize {
-		return fmt.Errorf("piece count (%d) exceeds the maximum allowed per pull (%d)", len(r.Pieces), MaxAddPiecesBatchSize)
+	sources, err := r.pullSources()
+	if err != nil {
+		return err
 	}
 
-	// Validate each piece (CID format validation is done later by ParsePieceCidV2).
-	// The same piece may appear more than once with different source URLs so
-	// the server can try all supplied sources. An exact duplicate is not useful
-	// and would collide with the pull item primary key.
-	seenPieceSources := make(map[string]struct{}, len(r.Pieces))
-	for i, piece := range r.Pieces {
-		if piece.PieceCid == "" {
-			return fmt.Errorf("piece[%d]: pieceCid is required", i)
-		}
-		if piece.SourceURL == "" {
-			return fmt.Errorf("piece[%d]: sourceUrl is required", i)
-		}
-		key := piece.PieceCid + "\x00" + piece.SourceURL
-		if _, ok := seenPieceSources[key]; ok {
-			return fmt.Errorf("piece[%d]: duplicate pieceCid/sourceUrl", i)
-		}
-		seenPieceSources[key] = struct{}{}
-		if err := ValidatePullSourceURL(piece.SourceURL); err != nil {
-			return fmt.Errorf("piece[%d]: %w", i, err)
+	// CID format is checked later by ParsePieceCidV2. Piece count is limited
+	// later by the addPieces message size and the per-request admission cap.
+	for _, source := range sources {
+		if err := ValidatePullSourceURL(source.SourceURL); err != nil {
+			return fmt.Errorf("piece %s: %w", source.PieceCid, err)
 		}
 	}
 
@@ -140,19 +196,22 @@ type PullResponse struct {
 
 // PullRecord represents a pull request record from the database
 type PullRecord struct {
-	ID            int64
-	Service       string
-	ExtraDataHash []byte
-	DataSetId     uint64 // 0 = create new
-	RecordKeeper  string // address, required when DataSetId is 0
-	ClientAddress string // FWSS payer address
+	ID             int64
+	Service        string
+	ExtraDataHash  []byte
+	DataSetId      uint64 // 0 = create new
+	RecordKeeper   string // address, required when DataSetId is 0
+	ClientAddress  string // FWSS payer address
+	ReadRestricted bool   // place into acl-pieces at arrival
 }
 
-// PullPiece represents a piece stored in a pull request (v1 CID + raw size for v2 reconstruction)
+// PullPiece represents one source URL stored for a pull request.
+// SourceOrder is the client try order for that piece; lower values are first.
 type PullPiece struct {
-	CidV1     cid.Cid
-	RawSize   uint64
-	SourceURL string // external SP URL to pull from
+	CidV1       cid.Cid
+	RawSize     uint64
+	SourceURL   string
+	SourceOrder int
 }
 
 const (
@@ -165,6 +224,8 @@ const (
 	pullRetryAfterMax               = 5 * time.Minute
 	pullRetryAfterStepPieces        = 10
 )
+
+var errPullTooManyPieces = errors.New("pull request has too many unique pieces")
 
 type PullBackpressure struct {
 	RetryAfter time.Duration
@@ -247,16 +308,17 @@ func NewDBPullStore(db *harmonydb.DB) PullStore {
 
 func (s *dbPullStore) GetPullByKey(ctx context.Context, service string, hash []byte, dataSetId uint64, recordKeeper string) (*PullRecord, error) {
 	var records []struct {
-		ID            int64  `db:"id"`
-		Service       string `db:"service"`
-		ExtraDataHash []byte `db:"extra_data_hash"`
-		DataSetId     uint64 `db:"data_set_id"`
-		RecordKeeper  string `db:"record_keeper"`
-		ClientAddress string `db:"client_address"`
+		ID             int64  `db:"id"`
+		Service        string `db:"service"`
+		ExtraDataHash  []byte `db:"extra_data_hash"`
+		DataSetId      uint64 `db:"data_set_id"`
+		RecordKeeper   string `db:"record_keeper"`
+		ClientAddress  string `db:"client_address"`
+		ReadRestricted bool   `db:"read_restricted"`
 	}
 
 	err := s.db.Select(ctx, &records, `
-		SELECT id, service, extra_data_hash, data_set_id, record_keeper, client_address
+		SELECT id, service, extra_data_hash, data_set_id, record_keeper, client_address, read_restricted
 		FROM pdp_piece_pulls
 		WHERE service = $1 AND extra_data_hash = $2 AND data_set_id = $3 AND record_keeper = $4
 	`, service, hash, dataSetId, recordKeeper)
@@ -269,12 +331,13 @@ func (s *dbPullStore) GetPullByKey(ctx context.Context, service string, hash []b
 	}
 
 	return &PullRecord{
-		ID:            records[0].ID,
-		Service:       records[0].Service,
-		ExtraDataHash: records[0].ExtraDataHash,
-		DataSetId:     records[0].DataSetId,
-		RecordKeeper:  records[0].RecordKeeper,
-		ClientAddress: records[0].ClientAddress,
+		ID:             records[0].ID,
+		Service:        records[0].Service,
+		ExtraDataHash:  records[0].ExtraDataHash,
+		DataSetId:      records[0].DataSetId,
+		RecordKeeper:   records[0].RecordKeeper,
+		ClientAddress:  records[0].ClientAddress,
+		ReadRestricted: records[0].ReadRestricted,
 	}, nil
 }
 
@@ -288,11 +351,11 @@ func (s *dbPullStore) CreatePullWithPieces(ctx context.Context, pull *PullRecord
 
 	comm, err := s.db.BeginTransaction(ctx, func(tx *harmonyquery.Tx) (commit bool, err error) {
 		err = tx.QueryRow(`
-			INSERT INTO pdp_piece_pulls (service, extra_data_hash, data_set_id, record_keeper, client_address)
-			VALUES ($1, $2, $3, $4, $5)
+			INSERT INTO pdp_piece_pulls (service, extra_data_hash, data_set_id, record_keeper, client_address, read_restricted)
+			VALUES ($1, $2, $3, $4, $5, $6)
 			ON CONFLICT (service, extra_data_hash, data_set_id, record_keeper) DO NOTHING
 			RETURNING id
-		`, pull.Service, pull.ExtraDataHash, pull.DataSetId, pull.RecordKeeper, pull.ClientAddress).Scan(&pullID)
+		`, pull.Service, pull.ExtraDataHash, pull.DataSetId, pull.RecordKeeper, pull.ClientAddress, pull.ReadRestricted).Scan(&pullID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = tx.QueryRow(`
 				SELECT id
@@ -324,9 +387,9 @@ func (s *dbPullStore) CreatePullWithPieces(ctx context.Context, pull *PullRecord
 		// Insert piece items with raw size and source URL for processing.
 		for _, piece := range pieces {
 			_, err := tx.Exec(`
-				INSERT INTO pdp_piece_pull_items (fetch_id, piece_cid, piece_raw_size, source_url)
-				VALUES ($1, $2, $3, $4)
-			`, pullID, piece.CidV1.String(), piece.RawSize, piece.SourceURL)
+				INSERT INTO pdp_piece_pull_items (fetch_id, piece_cid, piece_raw_size, source_url, source_ord)
+				VALUES ($1, $2, $3, $4, $5)
+			`, pullID, piece.CidV1.String(), piece.RawSize, piece.SourceURL, piece.SourceOrder)
 			if err != nil {
 				return false, fmt.Errorf("insert pull item: %w", err)
 			}
@@ -372,14 +435,27 @@ func (s *dbPullStore) GetPullStatus(ctx context.Context, pullID int64) ([]PullPi
 		FROM pdp_piece_pull_items fi
 		LEFT JOIN harmony_task ht ON ht.id = fi.task_id
 		WHERE fi.fetch_id = $1
-		ORDER BY fi.piece_cid, fi.source_url
+		ORDER BY fi.piece_cid, fi.piece_raw_size, fi.source_ord, fi.source_url
 	`, pullID)
 	if err != nil {
 		return nil, fmt.Errorf("query pull items: %w", err)
 	}
 
-	result := make([]PullPieceStatus, len(items))
-	for i, item := range items {
+	// One status per piece. Multiple source URLs are fallbacks for that piece,
+	// so their rows are folded together. Rows are ordered by piece, then try order.
+	result := make([]PullPieceStatus, 0, len(items))
+	var currentCID string
+	var current []PullStatus
+	flush := func() {
+		if currentCID == "" {
+			return
+		}
+		result = append(result, PullPieceStatus{
+			PieceCid: currentCID,
+			Status:   aggregatePullStatuses(current),
+		})
+	}
+	for _, item := range items {
 		c, err := cid.Parse(item.PieceCid)
 		if err != nil {
 			return nil, fmt.Errorf("parse CID %q: %w", item.PieceCid, err)
@@ -388,13 +464,62 @@ func (s *dbPullStore) GetPullStatus(ctx context.Context, pullID int64) ([]PullPi
 		if err != nil {
 			return nil, fmt.Errorf("reconstruct piece CIDv2 for %q/%d: %w", item.PieceCid, item.PieceRawSize, err)
 		}
-		result[i] = PullPieceStatus{
-			PieceCid: cidV2.String(),
-			Status:   pullStatusFromItem(item.Complete, item.Failed, item.TaskID, item.TaskExists, item.Retries),
+		cidV2Str := cidV2.String()
+		status := pullStatusFromItem(item.Complete, item.Failed, item.TaskID, item.TaskExists, item.Retries)
+		if cidV2Str != currentCID {
+			flush()
+			currentCID = cidV2Str
+			current = nil
+		}
+		current = append(current, status)
+	}
+	flush()
+
+	return result, nil
+}
+
+// aggregatePullStatuses folds per-URL rows into one piece status. A non-terminal
+// URL keeps the piece non-terminal. After every URL is terminal, any success
+// makes the piece complete.
+func aggregatePullStatuses(statuses []PullStatus) PullStatus {
+	if len(statuses) == 0 {
+		return PullStatusPending
+	}
+
+	completeCount := 0
+	failedCount := 0
+	hasPending := false
+	hasInProgress := false
+	hasRetrying := false
+	for _, status := range statuses {
+		switch status {
+		case PullStatusComplete:
+			completeCount++
+		case PullStatusFailed:
+			failedCount++
+		case PullStatusRetrying:
+			hasRetrying = true
+		case PullStatusInProgress:
+			hasInProgress = true
+		default:
+			hasPending = true
 		}
 	}
 
-	return result, nil
+	switch {
+	case hasRetrying:
+		return PullStatusRetrying
+	case hasInProgress:
+		return PullStatusInProgress
+	case hasPending:
+		return PullStatusPending
+	case failedCount == len(statuses):
+		return PullStatusFailed
+	case completeCount > 0:
+		return PullStatusComplete
+	default:
+		return PullStatusPending
+	}
 }
 
 func pullStatusFromItem(complete, failed bool, taskID *int64, taskExists bool, retries int) PullStatus {
@@ -437,6 +562,10 @@ func (s *dbPullStore) enforceBackpressure(tx *harmonydb.Tx, pull *PullRecord, pi
 		seen[key] = struct{}{}
 		pieceCids = append(pieceCids, key.cid)
 		rawSizes = append(rawSizes, int64(key.rawSize))
+	}
+
+	if len(pieceCids) > pullClientBorrowLimit() {
+		return nil, errPullTooManyPieces
 	}
 
 	if len(pieceCids) == 0 {

@@ -48,6 +48,12 @@ All endpoints are rooted at `/pdp`.
 
 ### 2. Upload a Piece
 
+PDPv0 accepts pieces up to **64 GiB padded**, which allows at most **68,182,605,824 raw bytes (63.5 GiB)**. This limit applies to classic uploads, streaming uploads, and pulls, and includes CAR framing when uploading a CAR file. A 64 GiB raw payload exceeds the limit after padding.
+
+The HTTP server defaults to a two-hour request read timeout, configurable through `HTTP.ReadTimeout`, and a write timeout of two hours plus one minute. Abandoned active upload claims are cleaned up after three hours. Reverse proxies must allow the same request size and duration.
+
+Pull downloads have a two-hour timeout per attempt and a six-hour item budget, checked at scheduling boundaries. Downloads with no progress for two minutes are cancelled.
+
 #### 2.1. Initiate Upload
 
 - **Endpoint:** `POST /pdp/piece`
@@ -57,14 +63,12 @@ All endpoints are rooted at `/pdp`.
 
 ```json
 {
-  "pieceCid": "<CommP-v2-CID>",
-  "notify": "<optional-notification-URL>"
+  "pieceCid": "<CommP-v2-CID>"
 }
 ```
 
 - **Fields:**
     - `pieceCid`: The Piece CID in CommP **v2** format (CIDv1 with `fil-commitment-unsealed` codec and raw size encoded). This uniquely identifies the piece and encodes size information.
-    - `notify`: *(Optional)* A URL to be notified when the piece has been processed successfully.
 
 #### Responses
 
@@ -87,7 +91,8 @@ All endpoints are rooted at `/pdp`.
 
 #### Errors
 
-- `400 Bad Request`: Invalid pieceCid format or piece size exceeds the maximum allowed size.
+- `400 Bad Request`: Invalid pieceCid format or piece size below the minimum allowed size.
+- `413 Payload Too Large`: Piece size exceeds the maximum allowed size.
 - `401 Unauthorized`: Missing or invalid JWT token.
 
 ---
@@ -162,24 +167,33 @@ All endpoints are rooted at `/pdp`.
   "pieceCid": "<piece-CID-v2>",
   "status": "<status>",
   "indexed": <boolean>,
+  "indexedAt": "<RFC3339-timestamp-or-omitted>",
+  "adCreated": <boolean>,
+  "adCreatedAt": "<RFC3339-timestamp-or-omitted>",
+  "adCid": "<ad-CID-or-omitted>",
   "advertised": <boolean>,
-  "retrieved": <boolean>,
-  "retrievedAt": "<RFC3339-timestamp-or-omitted>"
+  "advertisedAt": "<RFC3339-timestamp-or-omitted>",
+  "synced": <boolean>,
+  "syncedAt": "<RFC3339-timestamp-or-omitted>"
 }
 ```
 
 - **Fields:**
     - `pieceCid`: The Piece CID in v2 format.
     - `status`: Overall status string. One of:
-        - `"pending"` – Not yet indexed.
-        - `"indexing"` – CAR indexing task is in progress.
+        - `"pending"` – Not yet locally indexed.
+        - `"indexing"` – Local CAR indexing task is in progress.
         - `"creating_ad"` – IPNI advertisement is being created.
-        - `"announced"` – Advertisement published to IPNI network.
-        - `"retrieved"` – Piece has been retrieved by a client.
-    - `indexed`: Whether the piece has been indexed and is ready for IPNI.
-    - `advertised`: Whether an IPNI advertisement has been published.
-    - `retrieved`: Whether the piece has been retrieved by a client.
-    - `retrievedAt`: Timestamp of last retrieval (omitted if never retrieved).
+        - `"announced"` – The advertisement row exists, the terminal status. Not a guarantee it's been broadcast (see `advertised`) or indexed externally (see `synced`).
+    - `indexed`: Whether the piece has been indexed locally and is ready for IPNI.
+    - `indexedAt`: Timestamp when local CAR indexing completed (omitted if not yet indexed).
+    - `adCreated`: Whether an IPNI advertisement has been created for this piece.
+    - `adCreatedAt`: Timestamp the advertisement was created (omitted if not yet created).
+    - `adCid`: This piece's advertisement CID, once created. Callers who want to double-check independently can query an IPNI instance directly (e.g., `GET https://cid.contact/sync/status/ad/{adCid}`).
+    - `advertised`: Whether the provider has sent an HTTP announce covering this ad.
+    - `advertisedAt`: `adCreatedAt` plus the announce publish interval - a fixed estimate, not the provider's raw last-announce time, so it doesn't drift on later calls as the provider announces newer ads.
+    - `synced`: Whether an IPNI instance has confirmed it fully processed this ad, per an in-memory (not persisted) cache checked on demand. A cache miss triggers a background check against the configured IPNI instance and returns `false` for this call - a later call for the same piece will see the result once that check completes. `true` is a confirmed signal - callers can act on it right away. `false` is inconclusive rather than proof the ad isn't indexed: it can also show up on the first call after a Curio restart (cache cleared) or if a later call catches an IPNI instance resync, without the ad actually losing its indexed state - poll again if that matters for your workflow.
+    - `syncedAt`: When `synced` becomes true, this stores the IPNI instance's reported processing time.
 
 #### Errors
 
@@ -197,7 +211,7 @@ The streaming upload API provides a way to upload large pieces in a streaming fa
 2. Stream the data via `PUT`.
 3. Finalize the upload with the pieceCid to link and validate.
 
-> **Note:** Each streaming upload chunk is limited to **1 GiB** (unpadded). The server computes the CommP on-the-fly.
+> **Note:** Each streaming upload is limited to **68,182,605,824 raw bytes** (64 GiB padded). The server writes it once directly to piece storage while computing CommP on-the-fly.
 
 #### 3.1. Create Streaming Upload Session
 
@@ -236,6 +250,7 @@ The streaming upload API provides a way to upload large pieces in a streaming fa
 - `400 Bad Request`: Invalid UUID.
 - `401 Unauthorized`: Missing or invalid JWT token.
 - `404 Not Found`: Upload session not found.
+- `409 Conflict`: The upload session or calculated piece is already being written.
 - `413 Payload Too Large`: Data exceeds size limit.
 
 ---
@@ -251,8 +266,7 @@ The streaming upload API provides a way to upload large pieces in a streaming fa
 
 ```json
 {
-  "pieceCid": "<CommP-v2-CID>",
-  "notify": "<optional-notification-URL>"
+  "pieceCid": "<CommP-v2-CID>"
 }
 ```
 
@@ -265,50 +279,13 @@ The streaming upload API provides a way to upload large pieces in a streaming fa
 - `400 Bad Request`: Invalid pieceCid, size mismatch, or CID does not match the uploaded data.
 - `401 Unauthorized`: Missing or invalid JWT token.
 - `404 Not Found`: Upload session not found.
+- `409 Conflict`: The PUT has not completed final storage yet.
 
 ---
 
-### 4. Notifications
+### 4. Upload Completion
 
-When you initiate an upload with the `notify` field specified, the PDP Service will send a notification to the provided URL once the piece has been successfully processed and stored.
-
-#### 4.1. Notification Request
-
-- **Method:** `POST`
-- **URL:** The `notify` URL provided during the upload initiation (`POST /pdp/piece`).
-- **Headers:**
-    - `Content-Type`: `application/json`
-- **Request Body:**
-
-```json
-{
-  "id": "<upload-ID>",
-  "service": "<service-name>",
-  "pieceCID": "<piece-CID or null>",
-  "notify_url": "<original-notify-URL>",
-  "check_hash_codec": "<hash-function-name>",
-  "check_hash": "<byte-array-of-hash>"
-}
-```
-
-- **Fields:**
-    - `id`: The upload ID.
-    - `service`: The service name.
-    - `pieceCID`: The Piece CID of the stored piece (may be `null` if not applicable).
-    - `notify_url`: The original notification URL provided.
-    - `check_hash_codec`: The hash function used (e.g., `"sha2-256-trunc254-padded"`).
-    - `check_hash`: The byte array of the original hash provided in the upload initiation.
-
-#### 4.2. Expected Response from Your Server
-
-- **Status Code:** `200 OK` to acknowledge receipt.
-- **Response Body:** (Optional) Can be empty or contain a message.
-
-#### 4.3. Notes
-
-- The PDP Service may retry the notification if it fails.
-- Ensure that your server is accessible from the PDP Service and can handle incoming POST requests.
-- The notification does not include the piece data; it confirms that the piece has been successfully stored.
+Uploads complete synchronously. A `204 No Content` response from the known-CID PUT means the piece is stored and registered for PDP. For streaming uploads, the PUT stores the piece and a `200 OK` response from finalize registers it for PDP. The service does not send upload callback requests.
 
 ---
 
@@ -370,7 +347,7 @@ When you initiate an upload with the `notify` field specified, the PDP Service w
 
 - **Fields:**
     - `recordKeeper`: The Ethereum address of the record keeper (required).
-    - `pieces`: An array of piece entries (same format as `POST /pdp/data-sets/{dataSetId}/pieces`). At most 40 pieces per call (larger batches would exceed on-chain event-size limits and are rejected with `400 Bad Request`).
+    - `pieces`: An array of piece entries (same format as `POST /pdp/data-sets/{dataSetId}/pieces`). The packed Filecoin message must stay under 64 KiB (Lotus `MaxMessageSize`); oversized batches are rejected with `400 Bad Request`.
     - `extraData`: *(Optional)* Hex-encoded additional data. If it contains `withIPFSIndexing` metadata, pieces will be marked for IPFS indexing.
 
 #### Response
@@ -381,7 +358,7 @@ When you initiate an upload with the `notify` field specified, the PDP Service w
 
 #### Errors
 
-- `400 Bad Request`: Invalid request body, validation errors, or more than 40 pieces in the batch.
+- `400 Bad Request`: Invalid request body, validation errors, or a batch that exceeds the Filecoin 64 KiB message limit.
 - `401 Unauthorized`: Missing or invalid JWT token.
 - `403 Forbidden`: `recordKeeper` address not allowed for this service.
 - `500 Internal Server Error`: Failed to process the request.
@@ -504,7 +481,7 @@ When you initiate an upload with the `notify` field specified, the PDP Service w
 #### Errors
 - `400 Bad Request`: Invalid request body, missing fields, invalid extraData format, missing or empty extra data
 - `401 Unauthorized`: Missing or invalid JWT token.
-- `404 Not Found`: Data set not found
+- `404 Not Found`: Data set not found, or already deleted on chain
 - `409 Conflict`: Termination already in progress or complete
   - **Response Body:**
     ```json
@@ -596,7 +573,7 @@ When you initiate an upload with the `notify` field specified, the PDP Service w
 
 #### Constraints and Requirements
 
-- **Batch Size:** At most 40 pieces may be added per call (larger batches would exceed on-chain event-size limits and are rejected with `400 Bad Request`).
+- **Batch Size:** The packed Filecoin message must stay under 64 KiB (Lotus `MaxMessageSize`). The number of pieces that fit depends on piece metadata; oversized batches are rejected with `400 Bad Request`.
 - **SubPieces Ordering:** The `subPieces` must be provided in order **from largest to smallest size** (by padded size). This ensures correct Merkle tree computation.
 - **SubPieces Ownership:** All subPieces must belong to the service making the request and have been previously uploaded.
 - **SubPiece Sizes:** Each subPiece size must be at least 128 bytes.
@@ -611,7 +588,7 @@ When you initiate an upload with the `notify` field specified, the PDP Service w
 
 #### Errors
 
-- `400 Bad Request`: Invalid request body, missing fields, validation errors, more than 40 pieces in the batch, subPieces not ordered correctly, or raw size mismatch.
+- `400 Bad Request`: Invalid request body, missing fields, validation errors, Filecoin 64 KiB message limit exceeded, subPieces not ordered correctly, or raw size mismatch.
 - `401 Unauthorized`: Missing or invalid JWT token.
 - `404 Not Found`: Data set not found or subPieces not found.
 - `409 Conflict`: Data set has been terminated due to unrecoverable proving failure.
@@ -725,11 +702,9 @@ When you initiate an upload with the `notify` field specified, the PDP Service w
 
 - **Fields:**
     - `extraData`: *(Optional)* Hex-encoded additional data for the contract call (max 256 bytes decoded).
-    - `pieceIds`: *(Optional)* Array of piece IDs to delete in a single batched, on-chain `schedulePieceDeletions` call. When this array is present and non-empty, it **overrides** the `pieceId` from the URL — every ID in the array is scheduled for deletion and the URL `pieceId` is ignored. When the array is omitted or empty, only the URL `pieceId` is deleted. Duplicate IDs are removed before processing. A maximum of 200 piece IDs may be supplied per call.
+    - `pieceIds`: *(Optional)* Array of piece IDs to delete in a single batched, on-chain `schedulePieceDeletions` call. When this array is present and non-empty, it **overrides** the `pieceId` from the URL — every ID in the array is scheduled for deletion and the URL `pieceId` is ignored. When the array is omitted or empty, only the URL `pieceId` is deleted. Duplicate IDs are removed before processing.
 
 > **Note:** All requested pieces must belong to the data set. If any one of them is not found, the entire request fails with `404 Not Found` and no deletion is scheduled.
-
-> **Note:** If the data set already has 200 or more removals queued on-chain, the request is rejected with `429 Too Many Requests`. This check looks only at the existing queue, not the incoming batch, so an accepted request may push the queue above 200. The queue drains at the next proving period; retrying before then will not succeed.
 
 #### Response
 
@@ -747,10 +722,9 @@ When you initiate an upload with the `notify` field specified, the PDP Service w
 
 #### Errors
 
-- `400 Bad Request`: Invalid request, `extraData` exceeds size limit, a piece ID is out of range, or `pieceIds` exceeds the maximum batch size of 200.
+- `400 Bad Request`: Invalid request, `extraData` exceeds size limit, or a piece ID is out of range.
 - `401 Unauthorized`: Missing or invalid JWT token.
 - `404 Not Found`: Data set not found, or one or more of the requested pieces not found ("One or more piece not found").
-- `429 Too Many Requests`: The data set already has 200 or more scheduled removals queued on-chain; retry after the next proving period flushes the queue.
 - `500 Internal Server Error`: Failed to send on-chain transaction.
 
 ---
@@ -770,7 +744,10 @@ When you initiate an upload with the `notify` field specified, the PDP Service w
   "pieces": [
     {
       "pieceCid": "<CommP-v2-CID>",
-      "sourceUrl": "https://example.com/piece/bafy..."
+      "sourceUrls": [
+        "https://example.com/piece/bafy...",
+        "https://backup.example.com/piece/bafy..."
+      ]
     }
   ]
 }
@@ -780,9 +757,10 @@ When you initiate an upload with the `notify` field specified, the PDP Service w
     - `extraData`: *(Required)* Hex-encoded bytes that will be validated against the PDPVerifier contract via `eth_call`. Used for authorization and idempotency.
     - `dataSetId`: *(Optional)* The target dataset ID. If omitted or `0`, validation simulates creating a new dataset.
     - `recordKeeper`: *(Required if dataSetId is 0 or omitted)* The contract address that will receive callbacks.
-    - `pieces`: Array of pieces to pull. At most 40 entries, since the pull is validated as an `addPieces` batch (larger batches would exceed on-chain event-size limits and are rejected with `400 Bad Request`).
-        - `pieceCid`: The piece CID in CommP v2 format.
-        - `sourceUrl`: HTTPS URL ending in `/piece/{pieceCid}` on a public host. Localhost and private IPs are blocked for security.
+    - `pieces`: *(Required)* At least one entry. Each entry needs `pieceCid` and at least one of `sourceUrl` or `sourceUrls`. Repeated `pieceCid` entries and repeated URLs for one piece are rejected. Each URL is stored as its own pull item and tried in that order. Status is reported once per piece. The eventual `addPieces` Filecoin message must stay under 64 KiB; oversized batches are rejected with `400 Bad Request`.
+        - `pieceCid`: *(Required)* The piece CID in CommP v2 format.
+        - `sourceUrls`: *(Optional)* HTTPS URLs for that piece, tried in order.
+        - `sourceUrl`: *(Optional)* Legacy single HTTPS URL. When `sourceUrls` is also set, `sourceUrl` is tried first.
 
 #### Response
 
@@ -816,7 +794,7 @@ Returns JSON with an overall status and per-piece status:
 
 #### Errors
 
-- `400 Bad Request`: Validation error, missing parameters, more than 40 pieces in the batch, invalid pieceCid format, or invalid `sourceUrl`.
+- `400 Bad Request`: Validation error, missing parameters, Filecoin 64 KiB message limit exceeded, invalid pieceCid format, or invalid source URL.
 - `401 Unauthorized`: Missing or invalid JWT token.
 - `403 Forbidden`: `recordKeeper` is not allowed.
 - `500 Internal Server Error`: Failed to query or store pull task.
@@ -1014,8 +992,7 @@ Error responses typically include an error message in the response body.
    Content-Type: application/json
 
    {
-     "pieceCid": "<CommP-v2-CID>",
-     "notify": "https://example.com/notify"
+     "pieceCid": "<CommP-v2-CID>"
    }
    ```
 
@@ -1056,31 +1033,6 @@ Error responses typically include an error message in the response body.
 
    ```http
    HTTP/1.1 204 No Content
-   ```
-
-3. **Receive Notification (if `notify` was provided):**
-
-   **Server's Notification Request:**
-
-   ```http
-   POST /notify HTTP/1.1
-   Host: example.com
-   Content-Type: application/json
-
-   {
-     "id": "<upload-ID>",
-     "service": "<service-name>",
-     "pieceCID": "<piece-CID>",
-     "notify_url": "https://example.com/notify",
-     "check_hash_codec": "sha2-256-trunc254-padded",
-     "check_hash": "<b64-byte-array-of-hash>"
-   }
-   ```
-
-   **Your Response:**
-
-   ```http
-   HTTP/1.1 200 OK
    ```
 
 ### Uploading a Piece (Streaming)

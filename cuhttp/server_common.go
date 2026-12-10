@@ -10,7 +10,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	logging "github.com/ipfs/go-log/v2"
-	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/filecoin-project/curio/build"
 	"github.com/filecoin-project/curio/cuhttp/clientip"
@@ -19,6 +18,9 @@ import (
 )
 
 var log = logging.Logger("cu-http")
+
+// MAX_HEADER_BYTES caps the request line and every header on the public listener.
+const MAX_HEADER_BYTES = 8 << 10
 
 type startTime string
 
@@ -55,28 +57,29 @@ func MountStandardRoutes(r chi.Router) {
 
 // StartServer runs cfg's public HTTPS (or delegated HTTP) listener until ctx is cancelled.
 func StartServer(ctx context.Context, cfg *config.HTTPConfig, db *harmonydb.DB, handler http.Handler, label string) error {
+	// Allow a minute beyond the default read timeout for upload finalization and the response.
+	writeTimeout := cfg.ReadTimeout + time.Minute
+	if cfg.ReadTimeout <= 0 {
+		writeTimeout = 0
+	}
 	server := &http.Server{
 		Addr:              cfg.ListenAddress,
 		Handler:           handler,
 		ReadTimeout:       cfg.ReadTimeout,
-		WriteTimeout:      time.Hour * 2,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		MaxHeaderBytes:    MAX_HEADER_BYTES,
 	}
 
-	if !cfg.DelegateTLS {
-		certManager := autocert.Manager{
-			Cache:      AutocertCache{DB: db},
-			Prompt:     autocert.AcceptTOS,
-			HostPolicy: autocert.HostWhitelist(cfg.DomainName),
-		}
-		server.TLSConfig = certManager.TLSConfig()
+	if TLSEnabled(cfg) {
+		server.TLSConfig = SharedTLSConfig(cfg, db)
 	}
 
 	go func() {
 		log.Infof("Starting %s for https://%s on %s", label, cfg.DomainName, cfg.ListenAddress)
 		var serr error
-		if !cfg.DelegateTLS {
+		if server.TLSConfig != nil {
 			serr = server.ListenAndServeTLS("", "")
 		} else {
 			serr = server.ListenAndServe()

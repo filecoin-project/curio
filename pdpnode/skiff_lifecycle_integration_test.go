@@ -35,6 +35,7 @@ import (
 	"github.com/filecoin-project/curio/lib/ethchain"
 	"github.com/filecoin-project/curio/lib/paths"
 	"github.com/filecoin-project/curio/lib/pieceprovider"
+	"github.com/filecoin-project/curio/lib/piecestore"
 	"github.com/filecoin-project/curio/lib/storiface"
 	"github.com/filecoin-project/curio/pdp"
 	"github.com/filecoin-project/curio/pdp/contract"
@@ -76,12 +77,20 @@ func TestSkiffCreateAddRetrieveLifecycle(t *testing.T) {
 	remote, err := paths.NewRemote(localStore, index, nil, 20, &paths.DefaultPartialFileHandler{})
 	require.NoError(t, err)
 
+	// Skiff places PDP bytes in open-pieces and serves /piece from there.
+	hs, err := NewHashSpace(ctx, db, localStore, index, nil)
+	require.NoError(t, err)
+	require.NotNil(t, hs)
+	t.Cleanup(func() { require.NoError(t, hs.Close()) })
+
 	cpr := cachedreader.NewCachedPieceReader(
 		db,
 		pieceprovider.NewSectorReader(remote, index),
 		pieceprovider.NewPieceParkReader(remote, index),
 		nil,
 	)
+	cpr.SetOpenPieceReader(pieceprovider.NewOpenPieceReader(hs))
+	cpr.SetACLPieceReader(pieceprovider.NewACLPieceReader(hs))
 
 	cfg := config.DefaultCurioConfig()
 	cfg.HTTP.DenylistServers = config.NewDynamic([]string{})
@@ -124,9 +133,11 @@ func TestSkiffCreateAddRetrieveLifecycle(t *testing.T) {
 	t.Cleanup(svcCancel)
 	require.NoError(t, pdp.MountRoutes(svcCtx, mux, pdp.MountDeps{
 		DB:         db,
-		LocalStore: localStore,
+		PieceIO:    piecestore.New(remote, localStore, index),
 		EthClient:  stubEthClient{},
 		EthSender:  mockSender,
+		HashSpaces: hs,
+		Local:      localStore,
 	}, nil))
 
 	srv := httptest.NewServer(mux)
@@ -143,11 +154,11 @@ func TestSkiffCreateAddRetrieveLifecycle(t *testing.T) {
 	createTxHash := strings.TrimPrefix(createLoc, "/pdp/data-sets/created/")
 
 	const dataSetID uint64 = 4242
-	// ipfs_indexing is resolved at create/watch time from extraData (or chain backfill).
-	// This fixture has no FWSS create metadata and a stub eth client, so set it explicitly.
+	// ipfs_indexing and acl are resolved at create/watch time from extraData (or chain backfill).
+	// This fixture has no FWSS create metadata and a stub eth client, so set them explicitly.
 	_, err = db.Exec(ctx, `
-		INSERT INTO pdp_data_sets (id, create_message_hash, service, proving_period, challenge_window, init_ready, ipfs_indexing)
-		VALUES ($1, $2, 'public', 100, 10, FALSE, FALSE)`,
+		INSERT INTO pdp_data_sets (id, create_message_hash, service, proving_period, challenge_window, init_ready, ipfs_indexing, acl)
+		VALUES ($1, $2, 'public', 100, 10, FALSE, FALSE, 0)`,
 		int64(dataSetID), createTxHash)
 	require.NoError(t, err)
 
@@ -177,28 +188,20 @@ func TestSkiffCreateAddRetrieveLifecycle(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, putRes.StatusCode, httpBody(t, putRes))
 	require.NoError(t, putRes.Body.Close())
 
-	var parkedID, pieceRef int64
-	var uploadID string
+	var parkedID, pieceRef, pdpPieceRefID int64
+	var parkedComplete bool
 	err = db.QueryRow(ctx, `
-		SELECT pu.id, pu.piece_ref, pp.id
-		FROM pdp_piece_uploads pu
-		JOIN parked_piece_refs ppr ON ppr.ref_id = pu.piece_ref
+		SELECT pr.id, pr.piece_ref, pp.id, pp.complete
+		FROM pdp_piecerefs pr
+		JOIN parked_piece_refs ppr ON ppr.ref_id = pr.piece_ref
 		JOIN parked_pieces pp ON pp.id = ppr.piece_id
-		WHERE pu.piece_cid = $1`, pieceCidV1.String()).Scan(&uploadID, &pieceRef, &parkedID)
+		WHERE pr.piece_cid = $1`, pieceCidV1.String()).Scan(&pdpPieceRefID, &pieceRef, &parkedID, &parkedComplete)
 	require.NoError(t, err)
+	require.True(t, parkedComplete)
 
-	require.NoError(t, writeParkedPieceBytes(storageDir, parkedID, raw))
-	_, err = db.Exec(ctx, `UPDATE parked_pieces SET complete = TRUE WHERE id = $1`, parkedID)
-	require.NoError(t, err)
-
-	var pdpPieceRefID int64
-	err = db.QueryRow(ctx, `
-		INSERT INTO pdp_piecerefs (service, piece_cid, piece_ref, created_at)
-		VALUES ('public', $1, $2, NOW())
-		RETURNING id`, pieceCidV1.String(), pieceRef).Scan(&pdpPieceRefID)
-	require.NoError(t, err)
-	_, err = db.Exec(ctx, `DELETE FROM pdp_piece_uploads WHERE id = $1`, uploadID)
-	require.NoError(t, err)
+	var uploadExists bool
+	require.NoError(t, db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pdp_piece_uploads WHERE piece_cid = $1)`, pieceCidV1.String()).Scan(&uploadExists))
+	require.False(t, uploadExists)
 
 	addBody, err := json.Marshal(map[string]any{
 		"pieces": []map[string]any{{
@@ -264,18 +267,6 @@ func httpBody(t *testing.T, res *http.Response) string {
 	require.NoError(t, err)
 	_ = res.Body.Close()
 	return string(b)
-}
-
-func writeParkedPieceBytes(storageDir string, pieceID int64, data []byte) error {
-	path := filepath.Join(
-		storageDir,
-		storiface.FTPiece.String(),
-		storiface.SectorName(storiface.PieceNumber(pieceID).Ref().ID),
-	)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0o644)
 }
 
 type stubEthClient struct{}

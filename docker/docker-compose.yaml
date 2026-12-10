@@ -103,7 +103,7 @@ services:
     init: true
     ports:
       - "12300:12300" # API
-      - "4701:4701" # UI
+      - "127.0.0.1:4701:4701" # Admin GUI (localhost only)
       - "12310:12310" # Market
     environment:
       - CURIO_REPO_PATH=/var/lib/curio
@@ -123,7 +123,7 @@ services:
 
   yugabyte:
     container_name: yugabyte
-    image: yugabytedb/yugabyte:2024.1.0.0-b129
+    image: yugabytedb/yugabyte:2025.2.7.0-b107
     init: true
     environment:
       - TINI_SUBREAPER=true

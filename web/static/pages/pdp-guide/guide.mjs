@@ -12,6 +12,10 @@ customElements.define('pdp-guide', class PDPGuideElement extends LitElement {
         registerName: { type: String },
         registerDescription: { type: String },
         registerLocation: { type: String },
+        registerCapacityGiB: { type: String },
+        registerContactEmail: { type: String },
+        useExternalPayee: { type: Boolean },
+        payeeAddress: { type: String },
         createdKey: { type: Object },
         actionMessage: { type: String },
         actionError: { type: String },
@@ -165,7 +169,7 @@ customElements.define('pdp-guide', class PDPGuideElement extends LitElement {
             margin-bottom: 4px;
         }
         .actions textarea,
-        .actions input {
+        .actions input:not([type="checkbox"]) {
             width: 100%;
             background: var(--color-bg-elevated, #21262d);
             color: var(--color-text-primary, #e6edf3);
@@ -217,6 +221,10 @@ customElements.define('pdp-guide', class PDPGuideElement extends LitElement {
         this.registerName = '';
         this.registerDescription = '';
         this.registerLocation = '';
+        this.registerCapacityGiB = '';
+        this.registerContactEmail = '';
+        this.useExternalPayee = false;
+        this.payeeAddress = '';
         this.createdKey = null;
         this.actionMessage = '';
         this.actionError = '';
@@ -352,15 +360,23 @@ customElements.define('pdp-guide', class PDPGuideElement extends LitElement {
 
     async registerProvider(e) {
         e.preventDefault();
+        if (this.busy) return;
         this.busy = 'register';
         this.actionError = '';
         this.actionMessage = '';
         try {
-            await RPCCall('FSRegister', [
+            const params = [
                 this.registerName.trim(),
                 this.registerDescription.trim(),
                 this.registerLocation.trim(),
-            ]);
+                Number(this.registerCapacityGiB),
+                this.registerContactEmail.trim(),
+            ];
+            if (this.useExternalPayee) {
+                await RPCCall('FSRegisterWithPayee', [...params, this.payeeAddress.trim()]);
+            } else {
+                await RPCCall('FSRegister', params);
+            }
             await this.refresh();
             this.actionMessage = 'Registration submitted. Wait a few epochs for on-chain confirmation.';
         } catch (err) {
@@ -383,7 +399,8 @@ customElements.define('pdp-guide', class PDPGuideElement extends LitElement {
                 : funded
                     ? (wallet.balance || 'funded')
                     : 'Unfunded';
-        return this.wrapItem('wallet', ok, 'Have a wallet with balance', html`
+        return this.wrapItem('wallet', ok, 'Fund the PDP worker wallet', html`
+            <p class="item-detail" style="margin-left: 30px;">Curio uses this wallet to submit PDP transactions. You can choose a separate payee when you register.</p>
             <p class="item-detail" style="margin-left: 30px;">${wallet?.detail || ''}</p>
             <ul class="subs">
                 <li class="sub">
@@ -420,11 +437,11 @@ customElements.define('pdp-guide', class PDPGuideElement extends LitElement {
                     <div class="row-btns" style="margin-bottom: 12px;">
                         <button class="btn btn-primary btn-sm" ?disabled=${!!this.busy}
                                 @click=${() => this.createWallet()}>
-                            ${this.busy === 'create' ? 'Creating…' : 'Create wallet'}
+                            ${this.busy === 'create' ? 'Creating…' : 'Create worker wallet'}
                         </button>
                     </div>
                     <form @submit=${(e) => this.importWallet(e)}>
-                        <label for="import-key">Import hex key or lotus wallet export</label>
+                        <label for="import-key">Import worker key</label>
                         <p class="hint">
                             Hex secp256k1 key, or output of
                             <span class="mono">lotus wallet export &lt;f4-address&gt;</span>
@@ -445,9 +462,8 @@ customElements.define('pdp-guide', class PDPGuideElement extends LitElement {
     }
 
     renderStorage(storage) {
-        const warn = storage?.meetsMinimum && !storage?.meetsRecommended;
         const ok = !!storage?.ok;
-        return this.wrapItem('storage', ok, 'Have 20 GiB on /data or mounted storage', html`
+        return this.wrapItem('storage', ok, 'Have 100 GiB of attached storage', html`
             <p class="item-detail" style="margin-left: 30px;">${storage?.detail || ''}</p>
             <ul class="subs">
                 <li class="sub">
@@ -460,34 +476,25 @@ customElements.define('pdp-guide', class PDPGuideElement extends LitElement {
                 <li class="sub">
                     <span class="check" data-state=${this.stateOf(storage?.meetsMinimum)} aria-hidden="true"></span>
                     <div>
-                        <div class="sub-label">At least 20 GiB available</div>
+                        <div class="sub-label">At least 100 GiB available</div>
                         <div class="sub-meta">${storage?.availableHuman || '0 B'} available / ${storage?.capacityHuman || '0 B'} capacity</div>
-                    </div>
-                </li>
-                <li class="sub">
-                    <span class="check" data-state=${this.stateOf(storage?.meetsRecommended, storage?.meetsMinimum && !storage?.meetsRecommended)} aria-hidden="true"></span>
-                    <div>
-                        <div class="sub-label">Recommended 100 GiB+</div>
-                        <div class="sub-meta">${storage?.meetsRecommended ? 'Meets recommended capacity' : 'Under 100 GiB — consider adding storage'}</div>
                     </div>
                 </li>
             </ul>
             ${!storage?.ok ? html`
                 <div class="actions">
                     <p class="hint">
-                        Curio-PDP scans writable mounts under <span class="mono">/data</span>
-                        (or <span class="mono">DATA_STORAGE</span> / <span class="mono">[Subsystems].DataPath</span>).
+                        Attach any directory on the <a href="/pages/storage_paths/">Storage</a> page
+                        (suggested candidates under <span class="mono">/data</span>, or enter a custom path;
+                        optional <span class="mono">DATA_STORAGE</span> / <span class="mono">[Subsystems].DataPath</span>).
                     </p>
+                    <a class="btn btn-primary btn-sm" href="/pages/storage_paths/">Select storage folders</a>
                     <a class="btn btn-secondary btn-sm" href=${storage?.docsURL || 'https://docs.curiostorage.org/curio-pdp#storage'} target="_blank" rel="noopener">
                         Storage docs for Curio-PDP
                     </a>
                 </div>
-            ` : warn ? html`
-                <div class="actions">
-                    <div class="banner warn">Available capacity is under 100 GiB. PDP will work, but add storage before taking significant load.</div>
-                </div>
             ` : ''}
-        `, warn);
+        `);
     }
 
     renderDNS(dns) {
@@ -589,6 +596,28 @@ customElements.define('pdp-guide', class PDPGuideElement extends LitElement {
                                    @input=${(e) => { this.registerLocation = e.target.value; }}
                                    placeholder="C=US;ST=California;L=San Francisco" required>
                             <p class="hint">Location format: <span class="mono">C=US;ST=California;L=San Francisco</span></p>
+                            <label for="reg-cap">Storage capacity (GiB)</label>
+                            <input id="reg-cap" type="number" min="100" step="1" .value=${this.registerCapacityGiB}
+                                   @input=${(e) => { this.registerCapacityGiB = e.target.value; }} required>
+                            <label for="reg-email">Contact info (email)</label>
+                            <input id="reg-email" type="email" .value=${this.registerContactEmail}
+                                   @input=${(e) => { this.registerContactEmail = e.target.value; }}
+                                   placeholder="optional">
+                            <p class="hint">Optional. Posted on-chain as capability key <span class="mono">contactEmail</span> so Filecoin Onchain Cloud (FOC) development can share updates with you.</p>
+                            <label>
+                                <input type="checkbox" .checked=${this.useExternalPayee} ?disabled=${!!this.busy}
+                                       @change=${(e) => { this.useExternalPayee = e.target.checked; }}>
+                                Use an external payee wallet
+                            </label>
+                            ${this.useExternalPayee ? html`
+                                <label for="reg-payee">Payee wallet address</label>
+                                <input id="reg-payee" .value=${this.payeeAddress}
+                                       @input=${(e) => { this.payeeAddress = e.target.value; }}
+                                       pattern="\\s*0x[0-9a-fA-F]{40}\\s*" placeholder="0x…" required
+                                       autocomplete="off" spellcheck="false" aria-describedby="reg-payee-hint"
+                                       ?disabled=${!!this.busy}>
+                                <p class="hint" id="reg-payee-hint">Enter the public 0x address of your external wallet, such as a Ledger. Its private key stays in your wallet. The payee receives payments and can change the worker.</p>
+                            ` : html`<p class="hint" style="margin-top: 0;">The PDP worker wallet will receive payments.</p>`}
                             <div class="row-btns">
                                 <button class="btn btn-primary btn-sm" type="submit" ?disabled=${!!this.busy}>
                                     ${this.busy === 'register' ? 'Registering…' : 'Register with FOC'}

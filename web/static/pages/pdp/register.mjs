@@ -17,14 +17,16 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
         name: { type: String },
         description: { type: String },
         location: { type: String },
-        capacityTiB: { type: String },
+        capacityGiB: { type: String },
+        contactEmail: { type: String },
+        useExternalPayee: { type: Boolean },
+        payeeAddress: { type: String },
+        registering: { type: Boolean },
 
         // PDP update state
         pdpServiceURL: { type: String },
         pdpIpniPiece: { type: Boolean },
         pdpIpniIpfs: { type: Boolean },
-        pdpLocation: { type: String },
-        pdpCapacityTiB: { type: String },
 
         // deregister confirmation input
         deregisterConfirmation: { type: String },
@@ -92,14 +94,16 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
         this.name = '';
         this.description = '';
         this.location = '';
-        this.capacityTiB = '';
+        this.capacityGiB = '';
+        this.contactEmail = '';
+        this.useExternalPayee = false;
+        this.payeeAddress = '';
+        this.registering = false;
 
         // PDP update state
         this.pdpServiceURL = '';
         this.pdpIpniPiece = true;
         this.pdpIpniIpfs = true;
-        this.pdpLocation = '';
-        this.pdpCapacityTiB = '';
 
         this.capabilities = {};
 
@@ -146,10 +150,15 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
         this.name = '';
         this.description = '';
         this.location = '';
-        this.capacityTiB = '';
+        this.capacityGiB = '';
+        this.contactEmail = '';
+        this.useExternalPayee = false;
+        this.payeeAddress = '';
         this.showRegisterModal = true;
     }
-    closeRegister() { this.showRegisterModal = false; }
+    closeRegister() {
+        if (!this.registering) this.showRegisterModal = false;
+    }
 
     parsePositiveInteger(value) {
         const trimmed = String(value ?? '').trim();
@@ -160,17 +169,19 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
 
     async submitRegister(e) {
         e.preventDefault();
+        if (this.registering) return;
         const name = this.name.trim();
         const description = this.description.trim();
         const location = this.location.trim();
-        const capacityTiB = this.parsePositiveInteger(this.capacityTiB);
+        const capacityGiB = this.parsePositiveInteger(this.capacityGiB);
+        const contactEmail = this.contactEmail.trim();
 
         if (!name || !description || !location) {
             alert('Please fill all fields (name, description, location, storage capacity).');
             return;
         }
-        if (capacityTiB === null) {
-            alert('Storage capacity must be a positive whole number of TiB.');
+        if (capacityGiB === null || capacityGiB < 100) {
+            alert('Storage capacity must be a whole number of GiB, at least 100.');
             return;
         }
 
@@ -179,14 +190,22 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
             return;
         }
 
+        this.registering = true;
         try {
-            await RPCCall('FSRegister', [name, description, location, capacityTiB]);
+            const params = [name, description, location, capacityGiB, contactEmail];
+            if (this.useExternalPayee) {
+                await RPCCall('FSRegisterWithPayee', [...params, this.payeeAddress.trim()]);
+            } else {
+                await RPCCall('FSRegister', params);
+            }
             this.showRegisterModal = false;
             await this.loadStatus();
-            alert('Provider registered successfully. Please wait for the 5 epochs to see the updated status.');
+            alert('Registration submitted. Wait a few epochs for on-chain confirmation.');
         } catch (err) {
             console.error('FSRegister failed:', err);
             alert('Register failed: ' + (err?.message || err));
+        } finally {
+            this.registering = false;
         }
     }
 
@@ -274,8 +293,9 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
         this.pdpServiceURL = pdp.service_url || '';
         this.pdpIpniPiece = pdp.ipni_piece || false;
         this.pdpIpniIpfs = pdp.ipni_ipfs || false;
-        this.pdpLocation = pdp.location || '';
-        this.pdpCapacityTiB = String(pdp.capacity_tib || '');
+        this.location = pdp.location || '';
+        this.capacityGiB = String(pdp.capacity_gib || '');
+        this.contactEmail = pdp.contact_email || '';
         this.capabilities = this.status?.capabilities || {};
         this.showUpdatePDPModal = true;
     }
@@ -293,11 +313,12 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
     async submitUpdatePDP(e) {
         e.preventDefault();
 
-        const capacityTiB = this.parsePositiveInteger(this.pdpCapacityTiB);
+        const capacityGiB = this.parsePositiveInteger(this.capacityGiB);
         const pdpOffering = {
             service_url: this.pdpServiceURL.trim(),
-            location: this.pdpLocation.trim(),
-            capacity_tib: capacityTiB,
+            location: this.location.trim(),
+            capacity_gib: capacityGiB,
+            contact_email: this.contactEmail.trim(),
         };
 
         // Validate location format
@@ -311,8 +332,8 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
             alert('Please provide all required fields with valid data.');
             return;
         }
-        if (pdpOffering.capacity_tib === null) {
-            alert('Storage capacity must be a positive whole number of TiB.');
+        if (pdpOffering.capacity_gib === null || pdpOffering.capacity_gib < 100) {
+            alert('Storage capacity must be a whole number of GiB, at least 100.');
             return;
         }
 
@@ -325,6 +346,42 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
             console.error('FSUpdatePDP failed:', err);
             alert('Update failed: ' + (err?.message || err));
         }
+    }
+
+    // Shared PDP contract fields used by register and update offering forms.
+    // includeServiceURL is true for updates; registration derives the URL from HTTP config.
+    renderPDPContractFields({ includeServiceURL = false } = {}) {
+        return html`
+            ${includeServiceURL ? html`
+                <div class="mb-3">
+                    <label class="form-label">Service URL</label>
+                    <input
+                            class="form-control"
+                            .value=${this.pdpServiceURL}
+                            @input=${e => this.pdpServiceURL = e.target.value}
+                            required
+                    />
+                </div>
+            ` : ''}
+            <div class="mb-3">
+                <label class="form-label">Location</label>
+                <input class="form-control" .value=${this.location}
+                       @input=${e => this.location = e.target.value} required />
+                <div class="form-text text-warning">Location must be in format "C=US;ST=California;L=San Francisco"</div>
+            </div>
+            <div class="mb-3">
+                <label class="form-label">Storage Capacity (GiB)</label>
+                <input class="form-control" type="number" min="100" step="1" .value=${this.capacityGiB}
+                       @input=${e => this.capacityGiB = e.target.value} required />
+            </div>
+            <div class="mb-3">
+                <label class="form-label">Contact info (email)</label>
+                <input class="form-control" type="email" .value=${this.contactEmail}
+                       @input=${e => this.contactEmail = e.target.value}
+                       placeholder="optional" />
+                <div class="form-text text-muted">Optional. Posted on-chain as capability key contactEmail so Filecoin Onchain Cloud (FOC) development can share updates with you.</div>
+            </div>
+        `;
     }
 
     renderKV(label, value) {
@@ -350,8 +407,9 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
             <table class="table table-dark table-striped table-bordered mb-0">
                 <tbody>
                 ${this.renderKV('Service URL', pdp.service_url)}
-                ${this.renderKV('Storage Capacity (TiB)', pdp.capacity_tib)}
+                ${this.renderKV('Storage Capacity (GiB)', pdp.capacity_gib)}
                 ${this.renderKV('Location', pdp.location)}
+                ${this.renderKV('Contact info (email)', pdp.contact_email)}
                 ${this.renderKV('Capabilities', this.renderCapabilities(capabilities))}
                 </tbody>
             </table>
@@ -425,11 +483,11 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
                 `}`}
 
                 ${this.showRegisterModal ? html`
-                    <div class="modal-backdrop" @click=${(e)=>{ if(e.target===e.currentTarget) this.closeRegister(); }}>
+                    <div class="modal-backdrop scrollable" @click=${(e)=>{ if(e.target===e.currentTarget) this.closeRegister(); }}>
                         <div class="modal-card">
                             <div class="modal-header d-flex justify-content-between align-items-center">
                                 <h5 class="m-0">Register Provider</h5>
-                                <button class="close-btn" @click=${this.closeRegister} aria-label="Close">&times;</button>
+                                <button class="close-btn" @click=${this.closeRegister} aria-label="Close" ?disabled=${this.registering}>&times;</button>
                             </div>
                             <form @submit=${this.submitRegister}>
                                 <div class="modal-body">
@@ -443,21 +501,30 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
                                         <textarea class="form-control" rows="3" .value=${this.description}
                                                   @input=${e=>this.description=e.target.value} required></textarea>
                                     </div>
-                                    <div class="mb-3">
-                                        <label class="form-label">Location</label>
-                                        <input class="form-control" .value=${this.location}
-                                               @input=${e=>this.location=e.target.value} required />
-                                        <div class="form-text text-warning">Location must be in format "C=US;ST=California;L=San Francisco"</div>
+                                    ${this.renderPDPContractFields()}
+                                    <div class="form-check">
+                                        <input id="external-payee" class="form-check-input" type="checkbox"
+                                               .checked=${this.useExternalPayee} ?disabled=${this.registering}
+                                               @change=${e => this.useExternalPayee = e.target.checked} />
+                                        <label class="form-check-label" for="external-payee">Use an external payee wallet</label>
                                     </div>
-                                    <div class="mb-3">
-                                        <label class="form-label">Storage Capacity (TiB)</label>
-                                        <input class="form-control" type="number" min="1" step="1" .value=${this.capacityTiB}
-                                               @input=${e=>this.capacityTiB=e.target.value} required />
-                                    </div>
+                                    ${this.useExternalPayee ? html`
+                                        <div class="mt-2">
+                                            <label class="form-label" for="payee-address">Payee wallet address</label>
+                                            <input id="payee-address" class="form-control" .value=${this.payeeAddress}
+                                                   @input=${e => this.payeeAddress = e.target.value}
+                                                   pattern="\\s*0x[0-9a-fA-F]{40}\\s*" placeholder="0x…" required
+                                                   autocomplete="off" spellcheck="false" aria-describedby="payee-hint"
+                                                   ?disabled=${this.registering} />
+                                            <div class="form-text" id="payee-hint">Enter the public 0x address of your external wallet, such as a Ledger. Its private key stays in your wallet. The payee receives payments and can change the worker.</div>
+                                        </div>
+                                    ` : html`<div class="form-text">The PDP worker wallet will receive payments.</div>`}
                                 </div>
                                 <div class="modal-footer">
-                                    <button type="button" class="btn btn-secondary" @click=${this.closeRegister}>Cancel</button>
-                                    <button type="submit" class="btn btn-success">Register</button>
+                                    <button type="button" class="btn btn-secondary" @click=${this.closeRegister} ?disabled=${this.registering}>Cancel</button>
+                                    <button type="submit" class="btn btn-success" ?disabled=${this.registering}>
+                                        ${this.registering ? 'Registering…' : 'Register'}
+                                    </button>
                                 </div>
                             </form>
                         </div>
@@ -502,52 +569,22 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
                             </div>
                             <form @submit=${this.submitUpdatePDP}>
                                 <div class="modal-body">
+                                    ${this.renderPDPContractFields({ includeServiceURL: true })}
                                     <div class="mb-3">
-                                        <label class="form-label">Service URL</label>
-                                        <input
-                                                class="form-control"
-                                                .value=${this.pdpServiceURL}
-                                                @input=${e => this.pdpServiceURL = e.target.value}
-                                                required
-                                        />
+                                        <label class="form-label">Capabilities</label>
+                                        <button type="button" class="btn btn-sm btn-primary mb-2" @click=${this.addCapability}>Add Capability</button>
+                                        <ul class="list-group">
+                                            ${Object.entries(this.capabilities).map(([key, value]) => html`
+                                                <li class="list-group-item capability-item">
+                                                    <span class="capability-item-text"><strong>${key}</strong>: ${value}</span>
+                                                    <span class="capability-item-actions">
+                                                        <button type="button" class="btn btn-sm btn-warning" @click=${() => this.editCapability(key)}>Edit</button>
+                                                        <button type="button" class="btn btn-sm btn-danger" @click=${() => this.removeCapability(key)}>Remove</button>
+                                                    </span>
+                                                </li>
+                                            `)}
+                                        </ul>
                                     </div>
-                                    <div class="mb-3">
-                                        <label class="form-label">Location</label>
-                                        <input
-                                                class="form-control"
-                                                .value=${this.pdpLocation}
-                                                @input=${e => this.pdpLocation = e.target.value}
-                                                required
-                                        />
-                                        <div class="form-text text-warning">Location must be in format "C=US;ST=California;L=San Francisco"</div>
-                                    </div>
-                                    <div class="mb-3">
-                                        <label class="form-label">Storage Capacity (TiB)</label>
-                                        <input
-                                                class="form-control"
-                                                type="number"
-                                                min="1"
-                                                step="1"
-                                                .value=${this.pdpCapacityTiB}
-                                                @input=${e => this.pdpCapacityTiB = e.target.value}
-                                                required
-                                        />
-                                    </div>
-                                </div>
-                                <div class="mb-3">
-                                    <label class="form-label">Capabilities</label>
-                                    <button type="button" class="btn btn-sm btn-primary mb-2" @click=${this.addCapability}>Add Capability</button>
-                                    <ul class="list-group">
-                                        ${Object.entries(this.capabilities).map(([key, value]) => html`
-                                            <li class="list-group-item capability-item">
-                                                <span class="capability-item-text"><strong>${key}</strong>: ${value}</span>
-                                                <span class="capability-item-actions">
-                                                    <button type="button" class="btn btn-sm btn-warning" @click=${() => this.editCapability(key)}>Edit</button>
-                                                    <button type="button" class="btn btn-sm btn-danger" @click=${() => this.removeCapability(key)}>Remove</button>
-                                                </span>
-                                            </li>
-                                        `)}
-                                    </ul>
                                 </div>
                                 <div class="modal-footer">
                                     <button type="button" class="btn btn-secondary me-2" @click=${this.closeUpdatePDP}>Cancel</button>

@@ -109,7 +109,7 @@ The list below is aligned with the actual `HTTPConfig` struct in `deps/config/ty
   Default: `"0.0.0.0:12310"`.
 * **DelegateTLS**: When `true`, Curio serves **plain HTTP** on `ListenAddress` and expects a reverse proxy to terminate TLS.
 * **ReadTimeout**: Max time to read request body.
-  Default: `10s`.
+  Default: `2h`.
 * **IdleTimeout**: Max keep-alive idle time.
   Default: `1h`.
 * **ReadHeaderTimeout**: Max time to read headers.
@@ -145,6 +145,8 @@ Curio can terminate TLS itself (autocert / Let’s Encrypt) or you can terminate
   - **80/tcp** (ACME HTTP-01) and
   - **443/tcp** (HTTPS)
 
+Only TCP **80** and **443** should be public. Keep the Curio API (`12300`), the admin GUI (`4701`), and an internal HTTP listen port such as the default `12310` on the private network or behind the reverse proxy.
+
 If ports 80/443 are blocked (cloud firewall, NAT, or corporate network), Let’s Encrypt cannot validate your domain.
 
 ### Mode A: Curio terminates TLS (DelegateTLS = false)
@@ -163,13 +165,15 @@ Operational notes:
 
 ### Mode B: Reverse proxy terminates TLS (DelegateTLS = true)
 
-Use this when you already run Nginx/Caddy/Traefik or cannot (or do not want to) expose Curio directly.
+Use this when you already run Nginx/Caddy/Traefik, want to offload TLS, keep Curio hosts off the public internet, or add filtering in the proxy. Curio already serves HTTPS itself (Mode A) when `DomainName` is set; this mode is optional.
 
 In this mode:
 - Curio serves **plain HTTP** internally.
 - Your reverse proxy handles TLS + Let’s Encrypt.
 - When the proxy connects over loopback, Curio treats the rightmost `X-Forwarded-For` entry as the client IP for rate limiting and abuse controls.
 - The proxy must overwrite or append `X-Forwarded-For` on every request. Forwarding headers from non-loopback peers are ignored.
+
+For an optional nginx reverse-proxy example (TLS offload, private Curio hosts, filtering), see [Optional TLS offloading and filtering](optional-tls-offloading.md).
 
 Minimal Nginx example:
 

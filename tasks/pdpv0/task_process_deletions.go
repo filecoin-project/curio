@@ -36,13 +36,6 @@ const reasonPDPProcessDeletions = "pdp-process-deletions"
 // processDeletionsBatchSize is the starting number of queue entries drained per
 // transaction. It matches PDPVerifier's PiecesRemoved event chunk size, and sits
 // well under the block gas limit.
-//
-// With ConservativeEnqueuedRemovalsLimit at 35 this never binds in steady state
-// -- one message drains a period's whole queue. It exists for migration-seeded
-// backlogs, which predate that limit and can run to a few hundred pieces. The
-// halving loop below, not this constant, is what guarantees progress: the
-// listener's gas cost is invisible to PDPVerifier, which is the root cause of
-// FilOzone/pdp#283.
 const processDeletionsBatchSize = 100
 
 // processDeletionsScheduleLimit bounds how many data sets are claimed per tipset.
@@ -108,7 +101,8 @@ func NewProcessDeletionsTask(db *harmonydb.DB, ethClient ethchain.EthClient, fil
 			JOIN pdp_data_sets ds ON ds.id = d.data_set
 			WHERE d.task_id IS NULL
 			  AND d.msg_hash IS NULL
-			  AND (ds.prove_at_epoch + ds.challenge_window) <= $1
+			  AND ((ds.prove_at_epoch + ds.challenge_window) <= $1
+			       OR (ds.prove_at_epoch IS NULL AND ds.init_ready))
 			ORDER BY d.data_set
 			LIMIT $2
 		`, currentHeight, processDeletionsScheduleLimit)
@@ -193,9 +187,11 @@ func (p *ProcessDeletionsTask) Do(ctx context.Context, taskID harmonytask.TaskID
 		return false, nil
 	}
 
-	fromAddress, _, err := verifier.GetDataSetStorageProvider(contract.EthCallOpts(ctx), big.NewInt(dataSetID))
+	// processPieceDeletions has the same worker check as proving. The local PDP
+	// key is the current registry worker, not the address snapshotted on the data set.
+	fromAddress, err := getPDPOwner(ctx, p.db)
 	if err != nil {
-		return false, xerrors.Errorf("failed to get storage provider for data set %d: %w", dataSetID, err)
+		return false, xerrors.Errorf("failed to get pdp sender for data set %d: %w", dataSetID, err)
 	}
 
 	pabi, err := contract.PDPVerifierMetaData.GetAbi()
@@ -317,7 +313,7 @@ func (p *ProcessDeletionsTask) TypeDetails() harmonytask.TaskTypeDetails {
 			Ram: 1 << 20,
 		},
 		MaxFailures: 3,
-		RetryWait:   taskhelp.RetryWaitExp(5*time.Second, 2),
+		RetryWait:   taskhelp.RetryWaitExp(5 * time.Second),
 	}
 }
 

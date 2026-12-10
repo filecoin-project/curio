@@ -31,22 +31,11 @@ type JWTAuth struct {
 
 var _ Auth = (*JWTAuth)(nil)
 
-// JWTAuth extracts and verifies the JWT token from the request and returns the serviceID.
+// AuthService verifies the request's bearer JWT and returns its service_name claim.
 func (a *JWTAuth) AuthService(r *http.Request) (string, error) {
-	// Get the Authorization header
-	authHeader := r.Header.Get("Authorization")
-	if authHeader == "" {
-		return "", fmt.Errorf("missing Authorization header")
-	}
-
-	// Extract the token from the header
-	bearerTokenPrefix := "Bearer "
-	if !strings.HasPrefix(authHeader, bearerTokenPrefix) {
-		return "", fmt.Errorf("invalid Authorization header format")
-	}
-	tokenString := strings.TrimSpace(strings.TrimPrefix(authHeader, bearerTokenPrefix))
-	if tokenString == "" {
-		return "", fmt.Errorf("empty token")
+	tokenString, err := bearerToken(r)
+	if err != nil {
+		return "", err
 	}
 
 	// Variable to capture serviceID
@@ -69,7 +58,7 @@ func (a *JWTAuth) AuthService(r *http.Request) (string, error) {
 			return nil, fmt.Errorf("invalid token claims")
 		}
 
-		// Extract service_id from claims
+		// Extract the service label used to look up the registered public key.
 		serviceIf, ok := claims["service_name"]
 		if !ok {
 			return nil, fmt.Errorf("missing service_name claim")
@@ -80,7 +69,7 @@ func (a *JWTAuth) AuthService(r *http.Request) (string, error) {
 			return nil, fmt.Errorf("invalid service_name claim")
 		}
 
-		// Query the database for the public key using serviceID
+		// Query the database for the public key using the service label.
 		var pubKeyBytes []byte
 		ctx := r.Context()
 		err := a.db.QueryRow(ctx, `
@@ -122,4 +111,34 @@ func (a *JWTAuth) AuthService(r *http.Request) (string, error) {
 	}
 
 	return service, nil
+}
+
+// bearerToken returns the first non-empty Bearer token on r.
+// Each Authorization field is checked. A field with another scheme is skipped.
+func bearerToken(r *http.Request) (string, error) {
+	const bearerTokenPrefix = "Bearer "
+	sawAuth := false
+	sawEmptyBearer := false
+	for _, authHeader := range r.Header.Values("Authorization") {
+		if authHeader == "" {
+			continue
+		}
+		sawAuth = true
+		if !strings.HasPrefix(authHeader, bearerTokenPrefix) {
+			continue
+		}
+		tokenString := strings.TrimSpace(strings.TrimPrefix(authHeader, bearerTokenPrefix))
+		if tokenString == "" {
+			sawEmptyBearer = true
+			continue
+		}
+		return tokenString, nil
+	}
+	if sawEmptyBearer {
+		return "", fmt.Errorf("empty token")
+	}
+	if !sawAuth {
+		return "", fmt.Errorf("missing Authorization header")
+	}
+	return "", fmt.Errorf("invalid Authorization header format")
 }

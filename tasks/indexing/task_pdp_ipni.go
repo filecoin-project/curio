@@ -245,7 +245,7 @@ func (P *PDPIPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOw
 
 	var lnk ipld.Link
 
-	if pinfo.Payload {
+	if pinfo.Payload() {
 		chk := chunker.NewInitialChunker()
 		offset := multihash.Multihash{0}
 		ostr := offset.String()
@@ -317,7 +317,7 @@ func (P *PDPIPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOw
 		}
 
 		var md []byte
-		if pinfo.Payload {
+		if pinfo.Payload() {
 			mds := metadata.IpfsGatewayHttp{}
 			mdb, err := mds.MarshalBinary()
 			if err != nil {
@@ -497,6 +497,7 @@ func (P *PDPIPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTask
 											  FROM piece_cleanup pc
 											  WHERE pc.after_cleanup = TRUE
 												AND pc.complete = FALSE
+												AND pc.pdp = TRUE
 											)
 											SELECT *
 											FROM unioned
@@ -514,7 +515,7 @@ func (P *PDPIPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTask
 
 			// Mark deal is complete if:
 			// 1. We don't need to announce anything
-			// 2. Both type of announcements are done
+			// 2. Both types of announcements are complete
 			if (!p.Announce && !p.AnnouncePayload) || (p.Announced && p.AnnouncedPayload) { //nolint:staticcheck
 				isRm = p.IsRM
 				complete = &p.ID
@@ -571,7 +572,7 @@ func (P *PDPIPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTask
 			if p.AnnouncePayload && !p.AnnouncedPayload {
 				pi := &types.PdpIpniContext{
 					PieceCID: pcid,
-					Payload:  true,
+					Flags:    types.PDP_IPNI_FLAG_PAYLOAD,
 				}
 
 				iContext, err := pi.Marshal()
@@ -617,7 +618,6 @@ func (P *PDPIPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTask
 			if p.Announce && !p.Announced {
 				pi := &types.PdpIpniContext{
 					PieceCID: pcid,
-					Payload:  false,
 				}
 
 				iContext, err := pi.Marshal()

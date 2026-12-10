@@ -1,6 +1,8 @@
 # Skiff binary (`skiff`)
 
-Skiff is a lightweight Curio variant focused on Proof of Data Possession (PDP) storage. It shares the same database schema and configuration tables as `curio`, but omits PoRep/sealing, the deal market (MK20), and the worker JSON-RPC listener.
+Skiff is the lightweight Curio-PDP binary: PDP storage without PoRep/sealing, the deal market (MK20), or the worker JSON-RPC listener. It shares the same database schema and configuration tables as full `curio`.
+
+**Operators:** use the Dockerized [Curio-PDP](curio-pdp.md) path from [Getting Started](getting-started.md#curio-pdp-pdp-only). This page is the native binary, build tags, and flags.
 
 ## Build
 
@@ -25,11 +27,13 @@ Curio (`make build`) is unchanged and still builds with full FFI support.
 
 With defaults:
 
-- **Admin GUI**: `http://127.0.0.1:4701` (webrpc + config editor; local access only)
+- **Admin GUI**: `https://127.0.0.1:4701` (webrpc + config editor; first-run username/password; self-signed unless DomainName autocert applies; local access preferred)
 - **Public PDP API**: `HTTP.ListenAddress` / `HTTP.DomainName` from the `base` config layer (`80`/`443` only)
 - **Machine identity**: `127.0.0.1:skiff` (harmony task scheduling; not a public listener)
 
-Open **only TCP 80 and 443** on your public firewall for the PDP API. The admin GUI on port `4701` is unauthenticated — keep it on localhost (`127.0.0.1:4701`) and never expose it to the internet.
+Open **TCP 80 and 443** on your public firewall for the PDP API. When this host also runs Forest, open Forest's public libp2p ports as well: TCP and QUIC over UDP. Forest's default listen addresses are ephemeral (`/ip4/0.0.0.0/tcp/0` and `/ip4/0.0.0.0/udp/0/quic-v1`); pin them with `--p2p-listen-address` and allow that TCP port and UDP port. The [Curio-PDP](curio-pdp.md) Compose stack runs Forest this way. Keep Forest RPC on the private network.
+
+The admin GUI on port `4701` is HTTPS-only and requires login after first-run setup — keep it on localhost (`127.0.0.1:4701`) and never expose it without need. When `HTTP.DomainName` is set and Curio terminates TLS, `https://<DomainName>:4701` uses the same Let's Encrypt certificate; other names/IPs use a self-signed certificate.
 
 The admin GUI hides PoRep, sealing, and storage-market navigation when running Skiff. It shows PDP-focused pages (overview, PDP, config, wallets, IPNI, alerts) and displays **Curio PDP** as the product name in the navigation chrome.
 
@@ -57,7 +61,7 @@ Use a single `base` config layer. On first start, skiff **auto-seeds `base`** wi
 - `Subsystems.EnableWebGui = true` for the admin UI
 - `HTTP.Enable = true` for the public `/pdp/*` API
 
-See [Enable PDP](experimental-features/Enable-PDP.md) for full-stack Curio deployment, or the [Curio-PDP runbook](curio-pdp.md) for the skiff PDP-only deployment (Dockerized Yugabyte), including [PDP signing wallet setup via the admin GUI](curio-pdp.md#3-pdp-signing-wallet-admin-gui).
+See [Enable PDP](experimental-features/Enable-PDP.md) for full-stack Curio deployment, or [Curio-PDP](curio-pdp.md) for the Dockerized PDP-only path (from [Getting Started](getting-started.md#curio-pdp-pdp-only)), including [PDP signing wallet setup via the admin GUI](curio-pdp.md#5-pdp-signing-wallet-admin-gui).
 
 ### Chain API
 
@@ -85,4 +89,4 @@ The chain node must match the skiff build network (mainnet, calibration, etc.).
 
 ## Storage
 
-Skiff does not use `storage.json`. On startup it scans the first three directory levels of each mount point for a folder named `filecoin-hot-data` (at most one per mount point). If a discovered path has no `sectorstore.json`, one is created automatically with store enabled.
+Skiff persists attached paths in `$CURIO_REPO_PATH/storage.json` (same model as full Curio). Attach any existing directory from the admin GUI (**Storage** page): enter a custom path, or pick a suggested candidate under `/data` (or `DATA_STORAGE` / `--data` / `[Subsystems].DataPath`). Paths are **not** auto-registered. Attaching a folder creates `sectorstore.json` when missing.

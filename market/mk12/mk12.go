@@ -55,21 +55,19 @@ type MK12API interface {
 	StateDealProviderCollateralBounds(context.Context, abi.PaddedPieceSize, bool, types.TipSetKey) (api.DealCollateralBounds, error)
 	StateMarketBalance(context.Context, address.Address, types.TipSetKey) (api.MarketBalance, error)
 	StateMinerInfo(context.Context, address.Address, types.TipSetKey) (api.MinerInfo, error)
-	StateVerifiedClientStatus(ctx context.Context, addr address.Address, tsk types.TipSetKey) (*abi.StoragePower, error)
 	StateLookupID(context.Context, address.Address, types.TipSetKey) (address.Address, error)
 	WalletSign(context.Context, address.Address, []byte) (*crypto.Signature, error)
 	ctladdr.NodeApi
 }
 
 type MK12 struct {
-	miners       []address.Address
+	miners       *config.Dynamic[[]address.Address]
 	db           *harmonydb.DB
 	api          MK12API
 	si           paths.SectorIndex
 	cfg          *config.CurioConfig
-	sm           map[address.Address]abi.SectorSize
 	as           *multictladdr.MultiAddressSelector
-	cidGravity   map[address.Address]string
+	cidGravity   *config.Dynamic[map[address.Address]string]
 	backpressure *backpressure.CachedBackPressure
 
 	// OnDealInserted is called after a deal is successfully committed to the
@@ -85,7 +83,7 @@ type validationError struct {
 }
 
 func NewMK12Handler(
-	miners []address.Address,
+	miners *config.Dynamic[[]address.Address],
 	db *harmonydb.DB,
 	si paths.SectorIndex,
 	mapi MK12API,
@@ -93,37 +91,36 @@ func NewMK12Handler(
 	as *multictladdr.MultiAddressSelector,
 	bp *lazy.Lazy[*backpressure.CachedBackPressure],
 ) (*MK12, error) {
-	ctx := context.Background()
-
-	sm := make(map[address.Address]abi.SectorSize)
-
-	for _, m := range miners {
-		info, err := mapi.StateMinerInfo(ctx, m, types.EmptyTSK)
-		if err != nil {
-			return nil, xerrors.Errorf("getting miner info: %w", err)
+	cidGravity := config.NewDynamic(make(map[address.Address]string))
+	rebuildCIDGravity := func() error {
+		cgMap := make(map[address.Address]string)
+		liveMiners := miners.Get()
+		if len(cfg.Market.StorageMarketConfig.MK12.CIDGravityTokens) > 0 {
+			for _, token := range cfg.Market.StorageMarketConfig.MK12.CIDGravityTokens {
+				st := strings.SplitN(token, ":", 2)
+				m, err := address.NewFromString(st[0])
+				if err != nil {
+					return xerrors.Errorf("invalid miner in CIDGravity token: %w", err)
+				}
+				if st[1] == "" || len(st[1]) == 0 {
+					return xerrors.Errorf("invalid CIDGravity token for miner %s: %s", m.String(), st[1])
+				}
+				if lo.Contains(liveMiners, m) {
+					cgMap[m] = st[1]
+				}
+			}
 		}
-		if _, ok := sm[m]; !ok {
-			sm[m] = info.SectorSize
-		}
+		cidGravity.Set(cgMap)
+		return nil
 	}
-
-	cgMap := make(map[address.Address]string)
-
-	if len(cfg.Market.StorageMarketConfig.MK12.CIDGravityTokens) > 0 {
-		for _, token := range cfg.Market.StorageMarketConfig.MK12.CIDGravityTokens {
-			st := strings.SplitN(token, ":", 2)
-			m, err := address.NewFromString(st[0])
-			if err != nil {
-				return nil, xerrors.Errorf("invalid miner in CIDGravity token: %w", err)
-			}
-			if st[1] == "" || len(st[1]) == 0 {
-				return nil, xerrors.Errorf("invalid CIDGravity token for miner %s: %s", m.String(), st[1])
-			}
-			if lo.Contains(miners, m) {
-				cgMap[m] = st[1]
-			}
-		}
+	if err := rebuildCIDGravity(); err != nil {
+		return nil, err
 	}
+	miners.OnChange(func() {
+		if err := rebuildCIDGravity(); err != nil {
+			log.Errorf("error updating CIDGravity tokens: %s", err)
+		}
+	})
 
 	b, err := bp.Val()
 	if err != nil {
@@ -135,10 +132,9 @@ func NewMK12Handler(
 		db:           db,
 		api:          mapi,
 		si:           si,
-		sm:           sm,
 		cfg:          cfg,
 		as:           as,
-		cidGravity:   cgMap,
+		cidGravity:   cidGravity,
 		backpressure: b,
 	}, nil
 }
@@ -183,7 +179,7 @@ func (m *MK12) ExecuteDeal(ctx context.Context, dp *DealParams, clientPeer peer.
 	}
 
 	// Either use CIDGravity Filters or internal filters
-	if _, ok := m.cidGravity[ds.ClientDealProposal.Proposal.Provider]; ok {
+	if _, ok := m.cidGravity.Get()[ds.ClientDealProposal.Proposal.Provider]; ok {
 		accept, msg, err := m.cidGravityCheck(ctx, ds)
 		if err != nil {
 			log.Errorf("failed to check cid gravity: %s", err.Error())
@@ -264,6 +260,13 @@ func (m *MK12) ExecuteDeal(ctx context.Context, dp *DealParams, clientPeer peer.
 // It returns a validationError. If a nicer error message should be sent to the
 // client, the reason string will be set to that nicer error message.
 func (m *MK12) validateDealProposal(ctx context.Context, deal *ProviderDealState) *validationError {
+	// Verified deal checks
+	if deal.ClientDealProposal.Proposal.VerifiedDeal {
+		return &validationError{
+			reason: "new verified deals are not supported",
+		}
+	}
+
 	head, err := m.api.ChainHead(ctx)
 	if err != nil {
 		return &validationError{
@@ -297,8 +300,9 @@ func (m *MK12) validateDealProposal(ctx context.Context, deal *ProviderDealState
 	}
 
 	// validate deal proposal
-	if !lo.Contains(m.miners, proposal.Provider) {
-		err := xerrors.Errorf("incorrect provider for deal; proposal.Provider: %s; provider.Address: %s", proposal.Provider, m.miners)
+	liveMiners := m.miners.Get()
+	if !lo.Contains(liveMiners, proposal.Provider) {
+		err := xerrors.Errorf("incorrect provider for deal; proposal.Provider: %s; provider.Address: %s", proposal.Provider, liveMiners)
 		return &validationError{error: err}
 	}
 
@@ -342,7 +346,7 @@ func (m *MK12) validateDealProposal(ctx context.Context, deal *ProviderDealState
 		return &validationError{error: err}
 	}
 
-	bounds, err := m.api.StateDealProviderCollateralBounds(ctx, proposal.PieceSize, proposal.VerifiedDeal, types.EmptyTSK)
+	bounds, err := m.api.StateDealProviderCollateralBounds(ctx, proposal.PieceSize, false, types.EmptyTSK)
 	if err != nil {
 		return &validationError{
 			reason: "server error: getting collateral bounds",
@@ -390,31 +394,6 @@ func (m *MK12) validateDealProposal(ctx context.Context, deal *ProviderDealState
 	if clientMarketBalance.Available.LessThan(proposal.ClientBalanceRequirement()) {
 		err := xerrors.Errorf("client available funds in escrow %d not enough to meet storage cost for deal %d", clientMarketBalance.Available, proposal.ClientBalanceRequirement())
 		return &validationError{error: err}
-	}
-
-	// Verified deal checks
-	if proposal.VerifiedDeal {
-		// Get data cap
-		dataCap, err := m.api.StateVerifiedClientStatus(ctx, proposal.Client, tsk)
-		if err != nil {
-			return &validationError{
-				reason: "server error: getting verified datacap",
-				error:  xerrors.Errorf("node error fetching verified data cap: %w", err),
-			}
-		}
-
-		if dataCap == nil {
-			return &validationError{
-				reason: "client is not a verified client",
-				error:  errors.New("node error fetching verified data cap: data cap missing -- client not verified"),
-			}
-		}
-
-		pieceSize := big.NewIntUnsigned(uint64(proposal.PieceSize))
-		if dataCap.LessThan(pieceSize) {
-			err := xerrors.Errorf("verified deal DataCap %d too small for proposed piece size %d", dataCap, pieceSize)
-			return &validationError{error: err}
-		}
 	}
 
 	return nil

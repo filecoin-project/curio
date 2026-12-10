@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
 	"golang.org/x/xerrors"
@@ -18,6 +19,7 @@ import (
 	"github.com/filecoin-project/curio/pdp/contract"
 	"github.com/filecoin-project/curio/pdp/contract/FWSS"
 	"github.com/filecoin-project/curio/tasks/pdpv0"
+	"github.com/filecoin-project/curio/tasks/tasknames"
 
 	chainTypes "github.com/filecoin-project/lotus/chain/types"
 )
@@ -31,6 +33,7 @@ const (
 type settled struct {
 	Hash  string  `db:"tx_hash"`
 	Rails []int64 `db:"rail_ids"`
+	Retry bool    `db:"retry"`
 }
 
 type mwe struct {
@@ -61,7 +64,7 @@ func processPendingTransactions(ctx context.Context, db *harmonydb.DB, ethClient
 	// use JOIN or WHERE EXIST clauses.
 	var settles []settled
 	err := db.Select(ctx, &settles, `
-		SELECT tx_hash, rail_ids
+		SELECT tx_hash, rail_ids, retry
 		FROM filecoin_payment_transactions`)
 	if err != nil {
 		return xerrors.Errorf("failed to get settlements from DB: %w", err)
@@ -125,7 +128,7 @@ func processPendingTransactions(ctx context.Context, db *harmonydb.DB, ethClient
 	}
 
 	for _, settle := range goodSettles {
-		err := verifySettle(ctx, db, ethClient, fwssv, serviceAddr, settle)
+		err := verifySettle(ctx, db, ethClient, fwssv, serviceAddr, settle, al)
 		if err != nil {
 			log.Errorw("failed to verify settle, skipping", "txHash", settle.Hash, "error", err)
 		}
@@ -134,7 +137,7 @@ func processPendingTransactions(ctx context.Context, db *harmonydb.DB, ethClient
 	return nil
 }
 
-func verifySettle(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient, fwssv *FWSS.FilecoinWarmStorageServiceStateView, fwssAddr common.Address, settle settled) error {
+func verifySettle(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient, fwssv *FWSS.FilecoinWarmStorageServiceStateView, fwssAddr common.Address, settle settled, al curioalerting.AlertingInterface) error {
 	paymentContractAddr, err := filecoinpayment.PaymentContractAddress()
 	if err != nil {
 		return fmt.Errorf("failed to get payment contract address: %w", err)
@@ -150,7 +153,9 @@ func verifySettle(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthC
 		return xerrors.Errorf("failed to get current block number: %w", err)
 	}
 
+	var alerts []curioalerting.AlertEvent
 	comm, err := db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (commit bool, err error) {
+		alerts = nil
 		for _, railId := range settle.Rails {
 			view, getRailErr := payment.GetRail(contract.EthCallOpts(ctx), big.NewInt(railId))
 
@@ -173,17 +178,20 @@ func verifySettle(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthC
 					log.Errorw("rail finalized but no FWSS dataset mapping, skipping", "railId", railId)
 					continue
 				}
-				finalized, finErr := pipelineFinalizationElapsed(tx, dataSet.Int64(), current)
+				finalized, requested, finErr := pipelineFinalizationElapsed(tx, dataSet.Int64(), current)
 				if finErr != nil {
 					log.Warnw("failed to check deletion pipeline state, skipping", "railId", railId, "dataSetId", dataSet.Int64(), "error", finErr)
 					continue
 				}
 				if !finalized {
-					log.Warnw("rail finalized on chain but pipeline state not caught up, skipping", "railId", railId, "dataSetId", dataSet.Int64())
+					// Only a requested deletion follows the rail; without one there is nothing to catch up.
+					if requested {
+						log.Warnw("rail finalized on chain but pipeline state not caught up, skipping", "railId", railId, "dataSetId", dataSet.Int64())
+					}
 					continue
 				}
 				log.Infow("rail finalized, inferred from getRail revert", "railId", railId, "dataSetId", dataSet.Int64())
-				if err := ensureDataSetDeletion(tx, dataSet.Int64()); err != nil {
+				if err := allowDataSetDeletion(tx, dataSet.Int64()); err != nil {
 					return false, xerrors.Errorf("failed to ensure deletion of dataSet: %w", err)
 				}
 				continue
@@ -198,42 +206,50 @@ func verifySettle(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthC
 				continue
 			}
 
-			// If the rail is terminated ensure we are terminating the service in the deletion pipeline
-			if view.EndEpoch.Int64() > 0 {
-				// Termination is also detected by proving-task error handling, so a
-				// transient DB failure here just delays cleanup rather than losing it.
-				if err := FWSS.EnsureServiceTermination(tx, dataSet.Int64()); err != nil {
-					log.Errorw("failed to ensure service termination", "dataSetId", dataSet.Int64(), "railId", railId, "error", err)
-					return false, xerrors.Errorf("failed to ensure service termination: %w", err)
-				}
-				// When finalized, schedule dataset deletion. This may be the last
-				// time we see this rail in a finalized state, so we perform a hard-fail
-				// here to prevent tx cleanup to allow retry on next loop.
-				if view.EndEpoch.Cmp(view.SettledUpTo) == 0 {
-					if err := ensureDataSetDeletion(tx, dataSet.Int64()); err != nil {
-						return false, xerrors.Errorf("failed to ensure deletion of dataSet: %w", err)
-					}
+			// A finalized rail unblocks a requested deletion. This may be the last
+			// time we see this rail in a finalized state, so we perform a hard-fail
+			// here to prevent tx cleanup to allow retry on next loop.
+			if view.EndEpoch.Int64() > 0 && view.EndEpoch.Cmp(view.SettledUpTo) == 0 {
+				if err := allowDataSetDeletion(tx, dataSet.Int64()); err != nil {
+					return false, xerrors.Errorf("failed to ensure deletion of dataSet: %w", err)
 				}
 			}
 
-			// For live rails, allow a temporary 30 day grace beyond the lockup period.
 			threshold := big.NewInt(0).Add(view.SettledUpTo, view.LockupPeriod)
 			thresholdWithGrace := big.NewInt(0).Add(threshold, big.NewInt(temporaryDefaultGraceInEpochs))
 
-			if thresholdWithGrace.Uint64() < current {
-				log.Infow("Rail soon to default, terminating dataSet", "dataSetId", dataSet.Int64(), "railId", railId, "settleTxHash", settle.Hash)
-				if err := FWSS.EnsureServiceTermination(tx, dataSet.Int64()); err != nil {
-					log.Errorw("failed to ensure service termination for defaulting rail", "dataSetId", dataSet.Int64(), "railId", railId, "error", err)
-					return false, xerrors.Errorf("failed to ensure service termination for defaulting rail: %w", err)
+			if threshold.Uint64() < current {
+				message := fmt.Sprintf("Rail %d is soon to default (dataSet %d)", railId, dataSet.Int64())
+				if thresholdWithGrace.Uint64() < current {
+					message = fmt.Sprintf("Rail %d has been unpaid for more than 30 days past its lockup period; Curio will not terminate dataSet %d on its own", railId, dataSet.Int64())
 				}
+				alerts = append(alerts, curioalerting.AlertEvent{
+					Subsystem: alertName,
+					System:    alertType,
+					Message:   message,
+					Context: map[string]string{
+						curioalerting.CONTEXT_KEY_DATASET: dataSet.String(),
+						curioalerting.CONTEXT_KEY_RAIL:    strconv.FormatInt(railId, 10),
+					},
+				})
 			}
-
 		}
 
 		// Delete the settle message from the DB
-		_, err = tx.Exec(`DELETE FROM filecoin_payment_transactions WHERE tx_hash = $1`, settle.Hash)
+		deleted, err := tx.Exec(`DELETE FROM filecoin_payment_transactions WHERE tx_hash = $1`, settle.Hash)
 		if err != nil {
 			return false, xerrors.Errorf("failed to delete settle message from DB: %w", err)
+		}
+		if deleted == 0 {
+			// Another node already processed this settle and raised its alerts.
+			alerts = nil
+		}
+
+		if settle.Retry {
+			_, err = tx.Exec(`UPDATE harmony_task_singletons SET run_now_request = TRUE WHERE task_name = $1 AND run_now_request = FALSE`, tasknames.Settle)
+			if err != nil {
+				return false, xerrors.Errorf("setting run_now_request: %w", err)
+			}
 		}
 
 		return true, nil
@@ -247,39 +263,49 @@ func verifySettle(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthC
 		return errors.New("failed to commit the database transaction")
 	}
 
+	// EmitEvent uses db.Exec, which cannot run inside a transaction.
+	for _, event := range alerts {
+		_ = al.EmitEvent(ctx, event)
+	}
+
 	return nil
 }
 
-func ensureDataSetDeletion(tx *harmonydb.Tx, dataSetID int64) error {
-	n, err := tx.Exec(`UPDATE pdp_delete_data_set SET deletion_allowed = TRUE WHERE id = $1`, dataSetID)
+// allowDataSetDeletion lets the data set's pipeline row proceed to
+// deleteDataSet. It changes nothing when the data set has no pipeline row.
+func allowDataSetDeletion(tx *harmonydb.Tx, dataSetID int64) error {
+	_, err := tx.Exec(`UPDATE pdp_delete_data_set SET deletion_allowed = TRUE WHERE id = $1`, dataSetID)
 	if err != nil {
 		return xerrors.Errorf("failed to set deletion_allowed for data set %d: %w", dataSetID, err)
-	}
-	if n != 1 {
-		return xerrors.Errorf("expected to update 1 row, updated %d", n)
 	}
 	return nil
 }
 
 // pipelineFinalizationElapsed reports whether after_terminate_service is set
 // and service_termination_epoch (pdpEndEpoch) has elapsed. With both met, a
-// GetRail revert on the rail uniquely indicates finalization.
-func pipelineFinalizationElapsed(tx *harmonydb.Tx, dataSetID int64, current uint64) (bool, error) {
+// GetRail revert on the rail uniquely indicates finalization. requested reports
+// whether a client or the operator asked for the data set's deletion.
+func pipelineFinalizationElapsed(tx *harmonydb.Tx, dataSetID int64, current uint64) (finalized bool, requested bool, err error) {
 	type row struct {
-		Epoch *int64 `db:"service_termination_epoch"`
-		After bool   `db:"after_terminate_service"`
+		Epoch     *int64 `db:"service_termination_epoch"`
+		After     bool   `db:"after_terminate_service"`
+		Requested bool   `db:"requested"`
 	}
 	var rows []row
-	err := tx.Select(&rows, `
-		SELECT service_termination_epoch, after_terminate_service
+	err = tx.Select(&rows, `
+		SELECT service_termination_epoch, after_terminate_service,
+		       (client_requested_termination OR operator_requested_deletion) AS requested
 		FROM pdp_delete_data_set
 		WHERE id = $1
 	`, dataSetID)
 	if err != nil {
-		return false, xerrors.Errorf("query pdp_delete_data_set: %w", err)
+		return false, false, xerrors.Errorf("query pdp_delete_data_set: %w", err)
 	}
-	if len(rows) == 0 || !rows[0].After || rows[0].Epoch == nil {
-		return false, nil
+	if len(rows) == 0 {
+		return false, false, nil
 	}
-	return uint64(*rows[0].Epoch) <= current, nil
+	if !rows[0].After || rows[0].Epoch == nil {
+		return false, rows[0].Requested, nil
+	}
+	return uint64(*rows[0].Epoch) <= current, rows[0].Requested, nil
 }

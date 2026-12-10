@@ -69,6 +69,63 @@ function formatAlertRange(firstAt, lastAt, count) {
   return `last ${last} · first ${first}`
 }
 
+function normalizeAtRiskCounts(result) {
+  const grace = Number(result?.grace ?? 0)
+  const terminated = Number(result?.terminated ?? 0)
+  const terminating = Number(result?.terminating ?? 0)
+  const pendingDelete = Number(result?.pendingDelete ?? 0)
+  const total = Number(result?.total ?? (grace + terminated + terminating + pendingDelete))
+  return { grace, terminated, terminating, pendingDelete, total }
+}
+
+function paymentAtRiskTitle(counts) {
+  const kinds = [counts.grace, counts.terminated, counts.terminating, counts.pendingDelete].filter((n) => n > 0).length
+  if (kinds !== 1) return 'Payment status'
+  if (counts.grace > 0) return 'Payment Grace'
+  if (counts.terminated > 0) return 'Service Terminated'
+  if (counts.terminating > 0) return 'Service Termination'
+  return 'Pending Deletion'
+}
+
+function paymentAtRiskLines(counts) {
+  const lines = []
+  if (counts.grace === 1) {
+    lines.push('1 dataset is in payment grace. Contact the owner to bring payments current.')
+  } else if (counts.grace > 1) {
+    lines.push(`${counts.grace} datasets are in payment grace. Contact the owners to bring payments current.`)
+  }
+  if (counts.terminated === 1) {
+    lines.push('1 dataset had its service terminated or its proving stopped. Curio keeps its data until deletion is requested.')
+  } else if (counts.terminated > 1) {
+    lines.push(`${counts.terminated} datasets had their service terminated or their proving stopped. Curio keeps their data until deletion is requested.`)
+  }
+  if (counts.terminating === 1) {
+    lines.push('1 dataset has service termination confirmed and is waiting for its deletion date. Payment will not stop that.')
+  } else if (counts.terminating > 1) {
+    lines.push(`${counts.terminating} datasets have service termination confirmed and are waiting for a deletion date. Payment will not stop that.`)
+  }
+  if (counts.pendingDelete === 1) {
+    lines.push('1 dataset is pending deletion.')
+  } else if (counts.pendingDelete > 1) {
+    lines.push(`${counts.pendingDelete} datasets are pending deletion.`)
+  }
+  const other = counts.total - counts.grace - counts.terminated - counts.terminating - counts.pendingDelete
+  if (other === 1) {
+    lines.push('1 dataset is at risk of deletion.')
+  } else if (other > 1) {
+    lines.push(`${other} datasets are at risk of deletion.`)
+  }
+  return lines
+}
+
+function paymentAtRiskLinkLabel(counts) {
+  const onlyGrace = counts.grace > 0
+    && counts.terminating === 0
+    && counts.pendingDelete === 0
+    && counts.total === counts.grace
+  return onlyGrace ? 'View payment grace datasets' : 'View these datasets'
+}
+
 customElements.define('pdp-overview', class PdpOverview extends LitElement {
   static properties = {
     summary: { type: Object },
@@ -83,6 +140,8 @@ customElements.define('pdp-overview', class PdpOverview extends LitElement {
     financialLoading: { type: Boolean },
     financialError: { type: String },
     chartReady: { type: Boolean },
+    atRiskCounts: { type: Object },
+    atRiskStatus: { type: String },
   }
 
   constructor() {
@@ -99,6 +158,8 @@ customElements.define('pdp-overview', class PdpOverview extends LitElement {
     this.financialLoading = true
     this.financialError = null
     this.chartReady = false
+    this.atRiskCounts = null
+    this.atRiskStatus = 'loading'
     this._chart = null
     this._loadPromise = null
     pollRPC(async () => {
@@ -171,7 +232,16 @@ customElements.define('pdp-overview', class PdpOverview extends LitElement {
       this.requestUpdate()
       this.renderWalletAside()
     })
-    await Promise.all([summaryP, alertsP, regP])
+    const atRiskP = RPCCall('PDPDataSetAtRiskCount').then((counts) => {
+      this.atRiskCounts = normalizeAtRiskCounts(counts)
+      this.atRiskStatus = 'ok'
+      this.requestUpdate()
+    }).catch((e) => {
+      console.warn('PDPDataSetAtRiskCount failed:', e)
+      if (this.atRiskStatus !== 'ok') this.atRiskStatus = 'error'
+      this.requestUpdate()
+    })
+    await Promise.all([summaryP, alertsP, regP, atRiskP])
   }
 
   async loadFinancial() {
@@ -586,6 +656,27 @@ customElements.define('pdp-overview', class PdpOverview extends LitElement {
     })
   }
 
+  renderPaymentAtRiskAlerts() {
+    if (this.atRiskStatus === 'loading') return ''
+    const counts = this.atRiskCounts
+    if (this.atRiskStatus === 'error' || !counts || counts.total <= 0) return ''
+
+    const lines = paymentAtRiskLines(counts)
+    if (!lines.length) return ''
+
+    return html`
+      <div class="proving-alerts">
+        <p class="proving-alerts-title">${paymentAtRiskTitle(counts)}</p>
+        <ul class="proving-alerts-list">
+          ${lines.map((line) => html`<li>${line}</li>`)}
+        </ul>
+        <p class="proving-alerts-foot">
+          <a href="/pages/datasets/?risk=payment">${paymentAtRiskLinkLabel(counts)}</a>
+        </p>
+      </div>
+    `
+  }
+
   renderProvingAlerts() {
     const reasons = provingIssueReasons(this.summary)
     if (!reasons.length) return ''
@@ -610,8 +701,8 @@ customElements.define('pdp-overview', class PdpOverview extends LitElement {
         </ul>
         ${(s?.faultedPeriods30d ?? 0) > 0 && (s?.provingFailureCount ?? 0) === 0 ? html`
           <p class="proving-alerts-note">
-            Dataset faults are recorded when proving hits unrecoverable contract errors.
-            Those runs often complete as successful tasks, so they may not appear under Task Failed.
+            Datasets are marked unrecoverable when proving hits an unrecoverable contract error
+            or the dataset is removed on chain. These may not appear under Task Failed.
           </p>
         ` : ''}
         ${links.length ? html`
@@ -802,6 +893,7 @@ customElements.define('pdp-overview', class PdpOverview extends LitElement {
               <canvas id="proving-activity-chart"></canvas>
             </div>
             ${this.renderProvingAlerts()}
+            ${this.renderPaymentAtRiskAlerts()}
             ${!(this.summary?.provingActivity?.some((d) => (d.success ?? 0) + (d.failed ?? 0) + (d.faulted ?? 0) > 0)) ? html`
               <p class="kpi-sub" style="margin-top:6px">No proving activity in the last 30 days</p>
             ` : ''}

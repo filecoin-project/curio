@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -23,7 +22,6 @@ import (
 
 	"github.com/filecoin-project/go-address"
 	"github.com/filecoin-project/go-state-types/abi"
-	"github.com/filecoin-project/go-state-types/builtin/v13/verifreg"
 	"github.com/filecoin-project/go-state-types/builtin/v9/market"
 
 	"github.com/filecoin-project/curio/build"
@@ -266,40 +264,38 @@ func (d *CurioStorageDealMarket) signalNextMK20(ctx context.Context, id string) 
 func (d *CurioStorageDealMarket) StartMarket(ctx context.Context) error {
 	var err error
 
-	d.MK12Handler, err = mk12.NewMK12Handler(d.miners.Get(), d.db, d.si, d.api, d.cfg, d.as, d.bp)
+	d.MK12Handler, err = mk12.NewMK12Handler(d.miners, d.db, d.si, d.api, d.cfg, d.as, d.bp)
 	if err != nil {
 		return err
 	}
 	if d.MK12Handler != nil {
 		d.MK12Handler.OnDealInserted = d.WakeDealPoller
-	}
-	prevMiners := d.miners.Get()
-
-	if d.MK12Handler != nil {
-		for _, miner := range d.miners.Get() { // Not Dynamic for MK12
-			_, err = d.MK12Handler.GetAsk(ctx, miner)
-			if err != nil {
-				if strings.Contains(err.Error(), "no ask found") {
-					if build.BuildType != build.BuildMainnet && build.BuildType != build.BuildCalibnet {
-						err = d.MK12Handler.SetAsk(ctx, abi.NewTokenAmount(0), abi.NewTokenAmount(0), miner, legacytypes.MinPieceSize(abi.PaddedPieceSize(128)), legacytypes.MaxPieceSize(abi.PaddedPieceSize(8<<20)))
-						if err != nil {
-							return xerrors.Errorf("failed to set ask for miner %s: %w", miner, err)
-						}
-					} else {
-						err = d.MK12Handler.SetAsk(ctx, abi.NewTokenAmount(45211226852), abi.NewTokenAmount(0), miner)
-						if err != nil {
-							return xerrors.Errorf("failed to set ask for miner %s: %w", miner, err)
-						}
-					}
-				} else {
+		ensureAsks := func() error {
+			for _, miner := range d.miners.Get() {
+				_, err := d.MK12Handler.GetAsk(ctx, miner)
+				if err == nil {
+					continue
+				}
+				if !strings.Contains(err.Error(), "no ask found") {
 					return xerrors.Errorf("failed to get miner ask %s: %w", miner, err)
 				}
+				if build.BuildType != build.BuildMainnet && build.BuildType != build.BuildCalibnet {
+					err = d.MK12Handler.SetAsk(ctx, abi.NewTokenAmount(0), abi.NewTokenAmount(0), miner, legacytypes.MinPieceSize(abi.PaddedPieceSize(128)), legacytypes.MaxPieceSize(abi.PaddedPieceSize(8<<20)))
+				} else {
+					err = d.MK12Handler.SetAsk(ctx, abi.NewTokenAmount(45211226852), abi.NewTokenAmount(0), miner)
+				}
+				if err != nil {
+					return xerrors.Errorf("failed to set ask for miner %s: %w", miner, err)
+				}
 			}
+			return nil
+		}
+		if err := ensureAsks(); err != nil {
+			return err
 		}
 		d.miners.OnChange(func() {
-			newMiners := d.miners.Get()
-			if !reflect.DeepEqual(prevMiners, newMiners) {
-				log.Errorf("Miners changed from %d to %d. . Restart required for Market 1.2 Ingest to work.", len(prevMiners), len(newMiners))
+			if err := ensureAsks(); err != nil {
+				log.Errorf("failed to ensure MK12 asks after miner change: %s", err)
 			}
 		})
 	}
@@ -312,22 +308,14 @@ func (d *CurioStorageDealMarket) StartMarket(ctx context.Context) error {
 		d.MK20Handler.OnDealInserted = d.WakeDealPoller
 	}
 
-	if len(prevMiners) > 0 {
-		if d.cfg.Ingest.DoSnap {
-			d.pin, err = storageingest.NewPieceIngesterSnap(ctx, d.db, d.api, prevMiners, d.cfg)
-		} else {
-			d.pin, err = storageingest.NewPieceIngester(ctx, d.db, d.api, prevMiners, d.cfg)
-		}
-		if err != nil {
-			return err
-		}
+	if d.cfg.Ingest.DoSnap {
+		d.pin, err = storageingest.NewPieceIngesterSnap(ctx, d.db, d.api, d.miners, d.cfg)
+	} else {
+		d.pin, err = storageingest.NewPieceIngester(ctx, d.db, d.api, d.miners, d.cfg)
 	}
-	d.miners.OnChange(func() {
-		newMiners := d.miners.Get()
-		if len(prevMiners) != len(newMiners) && (len(prevMiners) == 0 || len(newMiners) == 0) {
-			log.Errorf("Miners changed from %d to %d. . Restart required for Market Ingest to work.", len(prevMiners), len(newMiners))
-		}
-	})
+	if err != nil {
+		return err
+	}
 	d.wakePollLoopCtx = ctx
 	go d.runPoller(ctx)
 
@@ -591,7 +579,15 @@ func (d *CurioStorageDealMarket) processMk12Deal(ctx context.Context, deal MK12P
 
 	// If on chain deal ID is present, we should add the deal to a sector
 	if deal.AfterFindDeal && !deal.Sector.Valid {
-		err := d.ingestDeal(ctx, deal)
+		expired, err := checkExpiry(ctx, d.db, d.api, deal.UUID, d.pin.GetExpectedSealDuration())
+		if err != nil {
+			return xerrors.Errorf("checking deal expiry: %w", err)
+		}
+		if expired {
+			return nil
+		}
+
+		err = d.ingestDeal(ctx, deal)
 		if err != nil {
 			return xerrors.Errorf("ingest deal: %w", err)
 		}
@@ -843,6 +839,7 @@ func (d *CurioStorageDealMarket) addPSDTask(ctx context.Context) error {
 	return nil
 }
 
+// ingestDeal assigns a ready MK12 or historical direct deal to a sector transactionally.
 func (d *CurioStorageDealMarket) ingestDeal(ctx context.Context, deal MK12Pipeline) error {
 	var sector *abi.SectorNumber
 
@@ -883,15 +880,6 @@ func (d *CurioStorageDealMarket) ingestDeal(ctx context.Context, deal MK12Pipeli
 				return false, xerrors.Errorf("UUID: %s: %w", deal.UUID, err)
 			}
 
-			clientAddr, err := address.NewFromString(dbdeal.Client)
-			if err != nil {
-				return false, xerrors.Errorf("UUID: %s: %w", deal.UUID, err)
-			}
-			clientId, err := address.IDFromAddress(clientAddr)
-			if err != nil {
-				return false, xerrors.Errorf("UUID: %s: %w", deal.UUID, err)
-			}
-
 			pdi = piece.PieceDealInfo{
 				DealSchedule: piece.DealSchedule{
 					StartEpoch: abi.ChainEpoch(dbdeal.StartEpoch),
@@ -900,11 +888,6 @@ func (d *CurioStorageDealMarket) ingestDeal(ctx context.Context, deal MK12Pipeli
 				PieceActivationManifest: &lminer.PieceActivationManifest{
 					CID:  pcid,
 					Size: abi.PaddedPieceSize(dbdeal.PieceSize),
-					VerifiedAllocationKey: &lminer.VerifiedAllocationKey{
-						Client: abi.ActorID(clientId),
-						ID:     verifreg.AllocationId(dbdeal.AllocationID),
-					},
-					Notify: nil,
 				},
 				KeepUnsealed: dbdeal.FastRetrieval,
 			}
@@ -1062,4 +1045,32 @@ type MarketDirectDeal struct {
 	PieceSize      int64     `db:"piece_size"`
 	FastRetrieval  bool      `db:"fast_retrieval"`
 	AnnounceToIpni bool      `db:"announce_to_ipni"`
+}
+
+func checkExpiry(ctx context.Context, db *harmonydb.DB, api headAPI, deal string, sealDuration abi.ChainEpoch) (bool, error) {
+	var starts []struct {
+		StartEpoch int64 `db:"start_epoch"`
+	}
+	err := db.Select(ctx, &starts, `SELECT start_epoch FROM market_mk12_deals WHERE uuid = $1
+										UNION ALL
+										SELECT start_epoch FROM market_direct_deals WHERE uuid = $1
+										LIMIT 1`, deal)
+	if err != nil {
+		return false, xerrors.Errorf("failed to get start epoch from DB: %w", err)
+	}
+	if len(starts) != 1 {
+		return false, xerrors.Errorf("expected 1 row but got %d", len(starts))
+	}
+	startEPoch := abi.ChainEpoch(starts[0].StartEpoch)
+	head, err := api.ChainHead(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if head.Height()+sealDuration > startEPoch {
+		err = failDeal(ctx, db, deal, true, fmt.Sprintf("deal proposal must be proven on chain by deal proposal start epoch %d, but it has expired: current chain height: %d",
+			startEPoch, head.Height()))
+		return true, err
+	}
+	return false, nil
 }

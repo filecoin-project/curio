@@ -13,7 +13,7 @@ import (
 func DefaultCurioConfig() *CurioConfig {
 	return &CurioConfig{
 		Subsystems: CurioSubsystemsConfig{
-			GuiAddress:                     "0.0.0.0:4701",
+			GuiAddress:                     "127.0.0.1:4701",
 			RequireActivationSuccess:       true,
 			RequireNotificationSuccess:     true,
 			PDPPullPieceMaxTasks:           20,
@@ -127,8 +127,8 @@ func DefaultCurioConfig() *CurioConfig {
 					MaximumChunkSize:          256 * 1024 * 1024, // 256 MiB
 				},
 				IPNI: IPNIConfig{
-					ServiceURL:         []string{"https://cid.contact", "https://filecoinpin.contact"},
-					DirectAnnounceURLs: []string{"https://cid.contact/ingest/announce", "https://filecoinpin.contact/announce"},
+					ServiceURL:         []string{"https://cid.contact"},
+					DirectAnnounceURLs: []string{"https://cid.contact/ingest/announce"},
 				},
 			},
 		},
@@ -139,7 +139,7 @@ func DefaultCurioConfig() *CurioConfig {
 		HTTP: HTTPConfig{
 			DomainName:        "",
 			ListenAddress:     "0.0.0.0:12310",
-			ReadTimeout:       time.Minute * 30,
+			ReadTimeout:       time.Hour * 2,
 			IdleTimeout:       time.Minute * 30,
 			ReadHeaderTimeout: time.Second * 5,
 			CORSOrigins:       []string{},
@@ -149,7 +149,8 @@ func DefaultCurioConfig() *CurioConfig {
 				BrotliLevel:  4,
 				DeflateLevel: 6,
 			},
-			DenylistServers: NewDynamic([]string{"https://badbits.dwebops.pub/denylist.json"}),
+			DenylistServers:      NewDynamic([]string{"https://badbits.dwebops.pub/denylist.json"}),
+			PrivateDatasetRepair: NewDynamic(true),
 		},
 	}
 }
@@ -392,7 +393,7 @@ type CurioSubsystemsConfig struct {
 	// only need to be run on a single machine in the cluster. (Default: false)
 	EnableWebGui bool
 
-	// The address that should listen for Web GUI requests. It should be in form "x.x.x.x:1234" (Default: 0.0.0.0:4701)
+	// The address that should listen for Web GUI requests. It should be in form "x.x.x.x:1234" (Default: 127.0.0.1:4701)
 	GuiAddress string
 
 	// UseSyntheticPoRep enables the synthetic PoRep for all new sectors. When set to true, will reduce the amount of
@@ -414,9 +415,9 @@ type CurioSubsystemsConfig struct {
 	// This feature is BETA and should only be enabled on nodes which are part of a PDP network.
 	EnablePDP bool
 
-	// DataPath is the root directory Curio-PDP scans for writable storage locations.
-	// The node treats this directory and every subdirectory as a candidate store path.
-	// Overridden by the DATA_STORAGE env var and the --data CLI flag. (Default: /data)
+	// DataPath is the preferred root for Curio-PDP storage folder candidates in the admin GUI.
+	// Operators can also attach any existing path via the Storage page. Candidate scanning is
+	// overridden by the DATA_STORAGE env var and the --data CLI flag. (Default: /data)
 	DataPath string
 
 	// PDPPullPieceMaxTasks is the maximum number of PDPv0 pull-piece download tasks that can run simultaneously.
@@ -983,7 +984,7 @@ type HTTPConfig struct {
 	DelegateTLS bool
 
 	// ReadTimeout is the maximum duration for reading the entire or next request, including body, from the client.
-	// Time duration string (e.g., "1h2m3s") in TOML format. (Default: "30m0s")
+	// Time duration string (e.g., "1h2m3s") in TOML format. (Default: "2h0m0s")
 	ReadTimeout time.Duration
 
 	// IdleTimeout is the maximum duration of an idle session. If set, idle connections are closed after this duration.
@@ -1000,7 +1001,7 @@ type HTTPConfig struct {
 	// "*" allows everyone, it's best to specify the UI servers' hostname.
 	CORSOrigins []string
 
-	// CSP sets the Content Security Policy for content served via the /piece/ retrieval endpoint.
+	// CSP sets the Content Security Policy for content served via the /public/ retrieval endpoint.
 	// Valid values: "off", "self", "inline" (Default: "inline")
 	//
 	// Since storage providers serve user-uploaded content on their domain, CSP helps control
@@ -1030,6 +1031,13 @@ type HTTPConfig struct {
 	// will receive HTTP 503. (Default: ["https://badbits.dwebops.pub/denylist.json"])
 	// Updates will affect running instances.
 	DenylistServers *Dynamic[[]string]
+
+	// PrivateDatasetRepair lets a FOC grant rooted by the dealbot
+	// wallet read a piece whose foc/own names another wallet. Turn this off if
+	// that wallet's private key has leaked or FOC is untrusted.
+	// The piece owner can still read their own piece. (Default: true)
+	// Updates will affect running instances.
+	PrivateDatasetRepair *Dynamic[bool]
 }
 
 // CompressionConfig holds the compression levels for supported types

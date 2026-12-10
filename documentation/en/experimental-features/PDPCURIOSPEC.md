@@ -20,7 +20,6 @@ TODO: the pdp datasets table etc
 ## Managing Pieces
 TODO: add, upload, delete, pull, info
 TODO: the pdp pieceref table etc
-TODO: "finalization" notify task
 
 # Storage
 
@@ -95,7 +94,7 @@ Curio waits for the `init_ready` flag to be set for a data set table entry.  Thi
 
 ## Retries and unrecoverable errors
 
-Curio classifies contract reverts from `provePossession` and `nextProvingPeriod` before deciding how to proceed. Known terminal proving errors mark `unrecoverable_proving_failure_epoch` and schedule FWSS termination. Non-terminal contract reverts are handled by their specific category or surfaced through alerting while Harmony task retry controls subsequent attempts.
+Curio classifies contract reverts from `provePossession` and `nextProvingPeriod` before deciding how to proceed. Known terminal proving errors mark `unrecoverable_proving_failure_epoch`. Unless a deletion of the data set is already in progress, Curio also records it in `pdp_data_set_review` and alerts the operator, who decides whether to delete it. Non-terminal contract reverts are handled by their specific category or surfaced through alerting while Harmony task retry controls subsequent attempts.
 
 Scheduling of the three proving-clock tasks only checks that `unrecoverable_proving_failure_epoch` is unset in addition to the normal scheduling conditions already described.
 
@@ -114,24 +113,37 @@ Because the full settlement of payments is an important precondition for the ful
 
 ## Settle Task 
 
-The settle task is scheduled twice a day through the IAmBored entrypoint.  Upon waking up the settle task queries the `eth_keys` table for the first keys it finds with role == `pdp`.  The task then queries the provider registry to learn the payee address.  `Settle` task then delegates to the `filecoinpayment` library method `SettleLockupPeriod` to attempt to settle all rails in need of settlement that are paying out to the payee address using the FWSS contract as the rail's operator contract.
+The settle task is scheduled hourly through the IAmBored entrypoint using `SingletonTaskAdder`. The settlement watcher can request an earlier pass after a partial settlement is confirmed. Upon waking up the settle task queries the `eth_keys` table for the first keys it finds with role == `pdp`. The task then queries the provider registry to learn the payee address. `Settle` task then delegates to the `filecoinpayment` library method `SettleLockupPeriod` to attempt to settle all rails in need of settlement that are paying out to the payee address using the FWSS contract as the rail's operator contract.
 
-`SettleLockupPeriod` uses eth call methods on the filecoin-pay contract to lookup all rails operator and payee.  The method's purpose is to periodically settle payment rails paying out to the payee address.  To achieve this gas and local-resource efficiently the method schedules settlement as lazily as safely possible.  It settles rails that have any possibility of client default between this run of the task and the next expected run in 12 hours.  To determine this condition each rail's `settledUpTo` and `lockupPeriod` value is inspected.  When a rail has not been settled for over one `lockupPeriod` the client can be in default.  `SettleLockupPeriod` settles all rails that are within one day of meeting this condition.  Additionally all termianted rails in the process of finishing out their last `lockupPeriod` of life are marked for settlement.  For more about the details of termination and lockup periods and how this exactly determines default risk see the filecoin-pay [documentation](https://github.com/FilOzone/filecoin-pay/blob/main/README.md#per-rail-lockup-the-guarantee-mechanism).
+`SettleLockupPeriod` queries Filecoin Pay for rails paying the provider and selects those managed by a configured operator. Settlement is sent as rarely as possible:
 
-Using `multicall.Multicall3Call` the task settles rails in batches of 10 and atomically adds the tx hashes to `message_waits_eth` and the settlement tracking table `filecoin_payment_transactions`.
+1. **Empty rails are never settled.** An active rail with a zero payment rate and an empty rate-change queue owes nothing; Filecoin Pay skips that zero-rate gap automatically when the rate next rises. Payment status uses the same rule, so a dataset on an empty rail is not unpaid and does not raise payment-default or deletion warnings while `settledUpTo` stays behind.
+2. **Lockup horizon:** an active rail is settled regardless of amount once the chain head is strictly later than `settledUpTo + lockupPeriod - 1 day`. This keeps a one-day safety buffer before the lockup period becomes the only remaining payment guarantee. Rails with a lockup period of one day or less are considered on every pass. The horizon is measured from `settledUpTo`, the last epoch accounted for by Pay, rather than from the time the last transaction was sent.
+3. **Early only for gas size:** each queued rate change costs a separate validator call inside `settleRail`, so a rail with queued changes could outgrow one transaction if left to its horizon. For an active rail with a non-empty rate-change queue, the task estimates the gas of settling to the resolver's target and settles early once the estimate reaches `MAX_DEFERRED_SETTLE_GAS` (a quarter of the block gas limit) or the estimate runs out of gas. Rails whose estimate stays below that are remembered by `(settledUpTo, queue size, settle target)` and are not re-estimated until one of those changes. The settle target can advance while the queue length stays the same, which brings previously unsettleable rate changes into the call. Rails with an empty queue never settle early, since waiting does not grow their settlement's gas meaningfully.
+
+Rails therefore settle roughly once per lockup period, one day before lockup protection runs out, unless rate-change churn makes the settlement too large first.
+
+Terminated rails are considered on every pass until Filecoin Pay finalizes them. The operator's resolver determines how far a selected rail can settle; it can defer a rail even when the interval has elapsed. For more about termination and lockup periods, see the filecoin-pay [documentation](https://github.com/FilOzone/filecoin-pay/blob/main/README.md#per-rail-lockup-the-guarantee-mechanism).
+
+The task sends a separate `settleRail` transaction for each selected rail and atomically records its hash in `message_waits_eth` and `filecoin_payment_transactions`. Later passes skip rails that still appear in `filecoin_payment_transactions`, until the watcher finishes processing those transactions and removes their tracking rows. This prevents another settlement from being queued while the previous attempt is outstanding. Each out-of-gas estimate reduces the remaining epoch range to 75% of its previous size, rounded down, before trying again. If gas estimation requires a smaller settlement range than the resolver's target, the tracking row has `retry = TRUE` so the watcher can request another pass after confirmation.
 
 ## Settle Watcher
 
 The settle is a chain handler triggered on new blocks.  It waits for `filecoin_payment_transactions` table entries to be marked as confirmed by `message_waits_eth` and then verifies that settlement worked correctly and runs follow on work.
 
-If the settle transaction fails on chain then watcher logs an error. Each rail is checked for three end of life conditions:
-1. The rail has been terminated on chain, potentially by the client, and the local database state must be updated with `EnsureServiceTermination`
-2. The rail is past the 1 month safety threshold / grace period and by curio policy should be terminated to begin end of service.  Again this happens with a call to `EnsureServiceTermination`
-3. The rail has previously been terminated and is now finalized, i.e. settled through the entire lockup period.  In this case the watcher calls `ensureDataSetDeletion` to unlock the final gate of the service termination pipeline
+If the settle transaction fails on chain then watcher logs an error. Each rail is checked for two end of life conditions:
+1. The rail is unpaid past its lockup period. The watcher alerts the operator, with a different message once it has been unpaid for a further 30 days. Terminating the service is the operator's decision.
+2. The rail has previously been terminated and is now finalized, i.e. settled through the entire lockup period.  In this case the watcher calls `allowDataSetDeletion` to unlock the final gate of the service termination pipeline for a data set whose deletion was requested.
 
 For a more complete description of the fwss service termination pipeline see [the section above](#fwss-termination)
 
-After processing a settlement verification without error the watcher removes the associated entry from the `filecoin_payment_transactions` table for single time processing.  In the case of unrecoverable errors the watcher will not remove the transaction from the next processing queue and log an error for very aggressive log signalling that something is wrong.
+After processing a settlement verification without error, the watcher removes the associated entry from `filecoin_payment_transactions`. If the entry has `retry = TRUE`, it also sets `run_now_request` for the `Settle` singleton in the same database transaction. This requests another pass without waiting for the hourly interval. That pass reads current rail state and applies the usual eligibility and resolver checks, so it does not guarantee an immediate transaction for every partially settled rail. If verification returns an error, the tracking entry remains for retry, including when scheduling dataset deletion fails.
+
+## Income Task
+
+`PDPv0_Income` records Filecoin Pay payments to the PDP and cache-miss rails of data sets owned by this node's PDP keys in `pdp_income_events`, whoever sent the transaction. Records start at the chain head of the task's first run and trail the chain by `ChainFinality` (about 7.5 hours).
+
+If four runs fail to read payment events at one height but the chain node still returns the latest finalized heights, the task skips to those heights and records the skipped range in `pdp_income_gaps`; income paid in that range is not recorded.
 
 # PDP Harmony Tasks
 
@@ -142,8 +154,8 @@ All PDP-related functionality is implemented as harmony tasks and chain-handler 
 Harmony tasks are created through three trigger mechanisms:
 
 - **Chain handlers** — Registered via `chainsched.AddHandler`, these callbacks fire on every chain head change. They inspect on-chain state (e.g. transaction receipts, epoch thresholds) and call `AddTask` to insert work into the harmony_task queue when conditions are met. The proving-cycle tasks (InitPP, ProvPeriod, Prove) use this mechanism so they respond immediately to new tipsets.
-- **IAmBored** — An optional callback in `TaskTypeDetails` that the task engine invokes when a machine has spare capacity and no queued work exists for that task type. A `passcall.Every(duration, ...)` wrapper rate-limits invocations. Tasks like TerminateFWSS (1 min), DeleteDataSet (1 hour), and Settle (12 hours) use IAmBored because they generate work opportunistically rather than in response to chain events.
-- **Polling** — Some tasks use a dedicated poller goroutine that periodically queries the database for pending work and calls `AddTask`. The Notify (2s) and PullPiece (10s) tasks use this pattern because their triggers are purely database-driven (new uploads or pull requests) with no chain dependency.
+- **IAmBored** — An optional callback in `TaskTypeDetails` that the task engine invokes when a machine has spare capacity and no queued work exists for that task type. A `passcall.Every(duration, ...)` wrapper rate-limits invocations. Tasks like TerminateFWSS (1 min) and DeleteDataSet (1 hour) use this mechanism. Settle uses `SingletonTaskAdder` with a one-hour interval and supports earlier runs requested by its watcher.
+- **Polling** — Some tasks use a dedicated poller goroutine that periodically queries the database for pending work and calls `AddTask`. PullPiece uses this pattern because its trigger is a database-backed pull request rather than a chain event.
 
 All three mechanisms funnel through `harmonytask.AddTask()`, which atomically inserts a task record. The main poller loop (every 3s) then discovers unowned tasks and assigns them to machines with available resources.
 
@@ -154,13 +166,14 @@ All three mechanisms funnel through `harmonytask.AddTask()`, which atomically in
 | `PDPv0_InitPP` | `InitProvingPeriodTask` | `tasks/pdpv0/task_init_pp.go` | Chain handler |
 | `PDPv0_ProvPeriod` | `NextProvingPeriodTask` | `tasks/pdpv0/task_next_pp.go` | Chain handler |
 | `PDPv0_Prove` | `ProveTask` | `tasks/pdpv0/task_prove.go` | Chain handler |
-| `PDPv0_Notify` | `PDPNotifyTask` | `tasks/pdpv0/notify_task.go` | Polling (2s) |
+| `PDPv0_Notify` | `PDPNotifyTask` | `tasks/pdpv0/notify_task.go` | IAmBored (5s, rollout compatibility only) |
 | `PDPv0_PullPiece` | `PDPPullPieceTask` | `tasks/pdpv0/task_pull_piece.go` | Polling (10s) |
 | `PDPv0_Indexing` | `PDPIndexingTask` | `tasks/indexing/task_pdp_v0_indexing.go` | IAmBored (3s) |
 | `PDPv0_IPNI` | `PDPIPNITask` | `tasks/indexing/task_pdp_v0_ipni.go` | IAmBored (30s) |
 | `PDPv0_TermFWSS` | `TerminateFWSSTask` | `tasks/pdpv0/task_terminate_fwss.go` | IAmBored (1 min) |
 | `PDPv0_DelDataSet` | `DeleteDataSetTask` | `tasks/pdpv0/task_delete_data_set.go` | IAmBored (1 hour) |
-| `Settle` | `SettleTask` | `tasks/pay/settle_task.go` | IAmBored (12 hours) |
+| `Settle` | `SettleTask` | `tasks/pay/settle_task.go` | IAmBored (1 hour, or earlier on a watcher request) |
+| `PDPv0_Income` | `IncomeTask` | `tasks/pay/income_task.go` | IAmBored (1 hour) |
 
 ## Chain-Handler Watchers
 
@@ -172,7 +185,7 @@ These are not harmony tasks but chain-event handlers registered via `chainsched.
 | `TerminateServiceWatcher` | `tasks/pdpv0/watch_fwss_terminate.go` | Monitors `terminateService` transaction completion. Retrieves `PdpEndEpoch` from the FWSS contract and updates `service_termination_epoch` in `pdp_delete_data_set`. |
 | `DataSetDeleteWatcher` | `tasks/pdpv0/watch_data_set_delete.go` | Monitors `deleteDataSet` transaction completion. Verifies dataset is no longer live on-chain, then deletes the `pdp_data_sets` row (CASCADE deletes pieces and prove tasks). |
 | `PieceDeleteWatcher` | `tasks/pdpv0/watch_piece_delete.go` | Cleans up orphaned PDP piece refs and, when appropriate, publishes IPNI removal advertisements. The earlier liveness-driven deletion of `pdp_data_set_pieces` rows is currently disabled while removed-piece proving behavior is investigated. |
-| `SettleWatcher` | `tasks/pay/watcher.go` | Monitors settlement transaction completion. Verifies settlement status on-chain via the FWSS contract. Detects terminated or defaulting rails and triggers service termination and dataset deletion via `pdp.EnsureServiceTermination` and `ensureDataSetDeletion`. |
+| `SettleWatcher` | `tasks/pay/watcher.go` | Monitors settlement transaction completion. Verifies settlement status on-chain via the FWSS contract. Alerts the operator about defaulting rails and, once a terminated rail is finalized, unlocks a requested dataset deletion via `allowDataSetDeletion`. |
 
 # Task Dependency Tree
 
@@ -180,11 +193,19 @@ The sections below describe how tasks and watchers connect to form the PDP lifec
 
 ## Piece Ingestion
 
-There are two paths for getting pieces into the system:
+There are three paths for getting pieces into the system:
 
-**Direct upload path:**
-1. Client uploads piece data via HTTP. The data is written to `parked_pieces`.
-2. When the upload completes (`parked_pieces.complete = TRUE`), **PDPv0_Notify** picks it up, sends an HTTP callback to `notify_url` if configured, and moves the reference from `pdp_piece_uploads` to `pdp_piecerefs`.
+**Known-CID direct upload path:**
+1. The client posts the PieceCID. If a complete long-term copy already exists, the handler creates its `parked_piece_refs` and `pdp_piecerefs` rows immediately.
+2. Otherwise, the client PUTs the bytes to the returned upload URL. The handler claims a `parked_pieces` row, writes the request body once directly to final piece storage while computing CommP, and validates the declared size and PieceCID.
+3. After the write succeeds, one database transaction marks the parked piece complete, creates `pdp_piecerefs`, and deletes the upload row. The legacy `notify` request field is accepted for compatibility but this path does not call the URL or schedule a notify task.
+
+During the upload-pipeline rollout, a compatibility-only PDP v0 task publishes completed uploads left by the previous scratch-backed pipeline. It never calls notification URLs, and the direct upload transaction above cannot create work for it. The historical PDP v0 task name remains registered temporarily so tasks assigned before the upgrade can finish. Operators must stop old upload ingress and wait for accepted scratch-backed uploads to reach final storage before restarting Curio because scratch files are deleted when storage paths reopen.
+
+**Streaming upload path:**
+1. The client creates an upload session and PUTs bytes without declaring a PieceCID. The handler claims a provisional `parked_pieces` identity for that session, then streams the request once directly into final piece storage while calculating CommP and the raw size.
+2. After the PieceCID is known, one transaction promotes the provisional row to the calculated identity. If a matching complete piece already exists, the session is pointed at that piece and the unreferenced provisional copy is left for normal parked-piece cleanup.
+3. The client finalizes with the calculated PieceCID. The handler validates it, creates `pdp_piecerefs`, and deletes the streaming session in one transaction. It does not use scratch space, create an intermediate `pdp_piece_uploads` row, or schedule a notify task.
 
 **Pull path:**
 1. Client submits a pull request via HTTP, creating a row in `pdp_piece_pull_items`.
@@ -206,14 +227,15 @@ There are two paths for getting pieces into the system:
 ## Payment Settlement and Termination
 
 1. **Settle** periodically calls `filecoinpayment.SettleLockupPeriod()` and writes the transaction to `filecoin_payment_transactions` + `message_waits_eth`.
-2. When the transaction lands, **SettleWatcher** verifies settlement on-chain and inspects each rail's status.
+2. When the transaction lands, **SettleWatcher** verifies settlement on-chain, inspects each rail's status, and alerts the operator about a defaulting rail.
+3. **PDPv0_ChainSync** periodically reads each data set from the FWSS contract, and from PDPVerifier when FWSS has no record of it, at a height `ChainFinality` epochs behind the head. A data set whose service was terminated, or that is no longer live in PDPVerifier, is recorded in `pdp_data_set_review` and raises one alert, unless a deletion of the data set is already in progress.
 
-**If a rail is terminated or near default:**
-3. SettleWatcher calls `pdp.EnsureServiceTermination()`, which creates a `pdp_delete_data_set` row.
-4. **PDPv0_TermFWSS** picks it up, calls `FWSS.terminateService()`.
-5. When that transaction lands, **TerminateServiceWatcher** retrieves `PdpEndEpoch` from the FWSS contract and sets `service_termination_epoch`.
-6. Once `service_termination_epoch <= current_block` and `deletion_allowed = TRUE`, **PDPv0_DelDataSet** calls `PDPVerifier.deleteDataSet()`.
-7. When the delete transaction lands, **DataSetDeleteWatcher** verifies the dataset is no longer live on-chain and deletes the `pdp_data_sets` row (CASCADE removes pieces and prove tasks).
+**When a client or the operator requests deletion:**
+4. The client's `POST /pdp/data-sets/{dataSetId}/terminate` or the operator's `PDPDataSetRequestDeletion` Web RPC call creates a `pdp_delete_data_set` row. The client's request is refused when the data set is no longer live in PDPVerifier.
+5. **PDPv0_TermFWSS** picks it up, calls `FWSS.terminateService()`. A data set that is no longer live in PDPVerifier has no service to terminate: an operator-requested row goes straight to step 7 with the current epoch as `service_termination_epoch`.
+6. When that transaction lands, **TerminateServiceWatcher** retrieves `PdpEndEpoch` from the FWSS contract and sets `service_termination_epoch`.
+7. Once `service_termination_epoch <= current_block` and `deletion_allowed = TRUE`, **PDPv0_DelDataSet** calls `PDPVerifier.deleteDataSet()`. A data set already deleted on chain is not deleted again: Curio finishes its cleanup on chain if needed, then removes the local data.
+8. When the delete transaction lands, **DataSetDeleteWatcher** verifies the dataset is no longer live on-chain and deletes the `pdp_data_sets` row (CASCADE removes pieces and prove tasks).
 
 ## Piece Removal
 

@@ -22,16 +22,18 @@ import (
 	"github.com/filecoin-project/curio/harmony/harmonytask"
 	"github.com/filecoin-project/curio/harmony/resources"
 	"github.com/filecoin-project/curio/harmony/taskhelp"
+	"github.com/filecoin-project/curio/lib/hashfolder"
 	"github.com/filecoin-project/curio/lib/parkpiece"
+	"github.com/filecoin-project/curio/lib/paths"
 	"github.com/filecoin-project/curio/lib/piecestore"
 	"github.com/filecoin-project/curio/lib/promise"
+	"github.com/filecoin-project/curio/lib/proof"
 	"github.com/filecoin-project/curio/lib/robusthttp"
 	"github.com/filecoin-project/curio/lib/storiface"
 	"github.com/filecoin-project/curio/pdp"
+	"github.com/filecoin-project/curio/tasks/hashspace"
 	"github.com/filecoin-project/curio/tasks/tasknames"
 )
-
-const pullMinPieceSizeForCache = abi.PaddedPieceSize(uint64(32 * 1024 * 1024))
 
 const pullItemMaxAttempts = 3
 
@@ -40,12 +42,12 @@ var (
 	PullPiecePollInterval = 5 * time.Second
 
 	// PullAttemptTimeout is the maximum duration for a single download attempt.
-	PullAttemptTimeout = 10 * time.Minute
+	PullAttemptTimeout = 2 * time.Hour
 
 	// PullItemBudget is the wall-clock budget for a pull item. It is checked
 	// only at scheduling boundaries so an in-flight successful write can still
 	// complete the item.
-	PullItemBudget = 30 * time.Minute
+	PullItemBudget = 6 * time.Hour
 
 	// PullIdleReadTimeout cancels a download if no bytes are received for this
 	// duration, detecting stalled connections that hold TCP sockets open
@@ -137,12 +139,24 @@ var (
 // the local piece file best-effort. Cleanup errors are logged and do not replace
 // the main task error.
 type PDPPullPieceTask struct {
-	db  *harmonydb.DB
-	pio piecestore.PieceIO
+	db         *harmonydb.DB
+	pio        piecestore.PieceIO
+	hashSpaces *hashfolder.Cluster
+	local      *paths.Local
 
 	TF promise.Promise[harmonytask.AddTaskFunc]
 
 	max int
+}
+
+// UseOpenPieces copies a piece into its hash space when its PDP ref is published.
+// Restricted pulls are visible to Place through pieceacl and go to acl-pieces.
+func (t *PDPPullPieceTask) UseOpenPieces(hashSpaces *hashfolder.Cluster, local *paths.Local, pio piecestore.PieceIO) {
+	t.hashSpaces = hashSpaces
+	t.local = local
+	if pio != nil {
+		t.pio = pio
+	}
 }
 
 func NewPDPPullPieceTask(ctx context.Context, db *harmonydb.DB, pio piecestore.PieceIO, max int) *PDPPullPieceTask {
@@ -236,7 +250,9 @@ type pullItemToComplete struct {
 
 // completeAlreadyParkedItems completes pull items whose long-term piece already exists.
 func (t *PDPPullPieceTask) completeAlreadyParkedItems(ctx context.Context) error {
+	var placedRefs []int64
 	_, err := t.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+		placedRefs = nil
 		var items []pullItemToComplete
 		err := tx.Select(&items, `
 			SELECT DISTINCT ON (fi.fetch_id, fi.piece_cid, fi.source_url)
@@ -272,15 +288,21 @@ func (t *PDPPullPieceTask) completeAlreadyParkedItems(ctx context.Context) error
 			if item.PieceRef != nil {
 				existingRef = *item.PieceRef
 			}
-			err := completePullItemWithParkedPiece(tx, item.Service, item.FetchID, item.PieceCid, uint64(item.PieceRawSize), item.SourceURL, item.ParkedPieceID, existingRef)
+			ref, err := completePullItemWithParkedPiece(tx, item.Service, item.FetchID, item.PieceCid, uint64(item.PieceRawSize), item.SourceURL, item.ParkedPieceID, existingRef)
 			if err != nil {
 				return false, xerrors.Errorf("complete already parked pull item %d/%s: %w", item.FetchID, item.PieceCid, err)
+			}
+			if ref != 0 {
+				placedRefs = append(placedRefs, ref)
 			}
 		}
 
 		return len(items) > 0, nil
 	}, harmonydb.OptionRetry())
-	return err
+	if err != nil {
+		return err
+	}
+	return t.placeRefs(ctx, placedRefs)
 }
 
 // expireStalePullItems fails unscheduled over-budget rows and cleans pull-created refs.
@@ -331,6 +353,7 @@ func (t *PDPPullPieceTask) expireStalePullItems(ctx context.Context) error {
 				AND failed = TRUE
 				AND task_id IS NULL
 				AND (parked_piece_ref IS NOT NULL OR pull_parked_piece_id IS NOT NULL)
+				AND created_at <= NOW()
 		`)
 		if err != nil {
 			return false, xerrors.Errorf("query failed pull items with refs: %w", err)
@@ -633,6 +656,7 @@ func (t *PDPPullPieceTask) Do(ctx context.Context, taskID harmonytask.TaskID, st
 				fi.fetch_id,
 				pp.service,
 				fi.source_url,
+				fi.source_ord,
 				fi.parked_piece_ref,
 				fi.created_at
 			FROM assigned_groups ag
@@ -646,7 +670,7 @@ func (t *PDPPullPieceTask) Do(ctx context.Context, taskID harmonytask.TaskID, st
 		)
 		SELECT piece_cid, piece_raw_size, fetch_id, service, source_url, parked_piece_ref
 		FROM items
-		ORDER BY created_at ASC, fetch_id ASC
+		ORDER BY source_ord ASC, created_at ASC, fetch_id ASC
 	`, taskID, pullItemMaxAttempts)
 	if err != nil {
 		return false, xerrors.Errorf("query pull task sources: %w", err)
@@ -851,9 +875,10 @@ func (t *PDPPullPieceTask) Do(ctx context.Context, taskID harmonytask.TaskID, st
 	attemptedSources := map[string]struct{}{}
 	var sourceErrors error
 	var sourceFailures []pullSourceError
+	// sources is ordered by source_ord, so a piece's first URL is tried
+	// before later fallbacks. The first successful URL completes the piece.
+	// Other pulls of this piece can repeat a URL, so each distinct URL is tried once.
 	for _, source := range sources {
-		// Multiple pull items can carry the same URL. Try each distinct URL
-		// once; if every URL fails, failures are recorded by source_url.
 		if _, ok := attemptedSources[source.SourceURL]; ok {
 			continue
 		}
@@ -865,13 +890,16 @@ func (t *PDPPullPieceTask) Do(ctx context.Context, taskID harmonytask.TaskID, st
 
 		sourceErr := t.tryPullSource(ctx, source.SourceURL, group, expectedCid, parkedPieceID, ssrfPolicy)
 		if sourceErr != nil {
-			log.Warnw("pull source URL failed", "error", sourceErr.err, "pieceCid", group.PieceCid, "sourceURL", source.SourceURL)
-			sourceErrors = multierror.Append(sourceErrors, xerrors.Errorf("%s: %w", source.SourceURL, sourceErr.err))
+			loggedURL := pdp.RedactPullSourceURL(source.SourceURL)
+			log.Warnw("pull source URL failed", "error", sourceErr.err, "pieceCid", group.PieceCid, "sourceURL", loggedURL)
+			sourceErrors = multierror.Append(sourceErrors, xerrors.Errorf("%s: %w", loggedURL, sourceErr.err))
 			sourceFailures = append(sourceFailures, *sourceErr)
 			continue
 		}
 
+		var placedRefs []int64
 		comm, err := t.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+			placedRefs = nil
 			n, err := tx.Exec(`
 				UPDATE parked_pieces
 				SET complete = TRUE
@@ -917,9 +945,12 @@ func (t *PDPPullPieceTask) Do(ctx context.Context, taskID harmonytask.TaskID, st
 					existingRef = *item.PieceRef
 				}
 
-				err := completePullItemWithParkedPiece(tx, item.Service, item.FetchID, item.PieceCid, uint64(item.PieceRawSize), item.SourceURL, item.ParkedPieceID, existingRef)
+				ref, err := completePullItemWithParkedPiece(tx, item.Service, item.FetchID, item.PieceCid, uint64(item.PieceRawSize), item.SourceURL, item.ParkedPieceID, existingRef)
 				if err != nil {
 					return false, xerrors.Errorf("complete pull item %d/%s: %w", item.FetchID, item.PieceCid, err)
+				}
+				if ref != 0 {
+					placedRefs = append(placedRefs, ref)
 				}
 			}
 
@@ -934,8 +965,11 @@ func (t *PDPPullPieceTask) Do(ctx context.Context, taskID harmonytask.TaskID, st
 			return false, mainErr
 		}
 
-		log.Infow("pull piece complete", "pieceCid", group.PieceCid, "pieceID", parkedPieceID, "taskID", taskID)
 		shouldCleanup = false
+		if err := t.placeRefs(ctx, placedRefs); err != nil {
+			return false, err
+		}
+		log.Infow("pull piece complete", "pieceCid", group.PieceCid, "pieceID", parkedPieceID, "taskID", taskID)
 		return true, nil
 	}
 
@@ -957,7 +991,13 @@ func (t *PDPPullPieceTask) tryPullSource(ctx context.Context, sourceURL string, 
 
 	// Validation-stage errors are treated as permanent because they are request
 	// shape or policy failures, not source availability failures.
-	parsedURL, err := url.Parse(sourceURL)
+	// FOC grant userinfo is basic auth for the first copy. It is not part of the
+	// URL the SSRF check dials.
+	cleanURL, grantUser, err := pdp.SplitPullGrantURL(sourceURL)
+	if err != nil {
+		return fail(pullSourceValidate, err)
+	}
+	parsedURL, err := url.Parse(cleanURL)
 	if err != nil {
 		return fail(pullSourceValidate, err)
 	}
@@ -967,7 +1007,7 @@ func (t *PDPPullPieceTask) tryPullSource(ctx context.Context, sourceURL string, 
 
 	downloadPolicy := ssrfPolicy
 	downloadPolicy.ResponseHeaderTimeout = 2 * time.Minute
-	if _, err := robusthttp.ValidateClientFetchURL(sourceURL, nil, &downloadPolicy); err != nil {
+	if _, err := robusthttp.ValidateClientFetchURL(cleanURL, nil, &downloadPolicy); err != nil {
 		return fail(pullSourceValidate, err)
 	}
 
@@ -976,9 +1016,12 @@ func (t *PDPPullPieceTask) tryPullSource(ctx context.Context, sourceURL string, 
 
 	// Request failures are classified from typed network/context errors later.
 	client, _ := robusthttp.NewSSRFProtectedHTTPClient(&downloadPolicy, nil)
-	req, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, sourceURL, nil)
+	req, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, cleanURL, nil)
 	if err != nil {
 		return fail(pullSourceValidate, err)
+	}
+	if grantUser != nil {
+		req.URL.User = grantUser
 	}
 
 	resp, err := client.Do(req)
@@ -1248,8 +1291,19 @@ func cleanupPullCreatedParkedPieceTx(tx *harmonydb.Tx, parkedPieceID int64) (boo
 	return false, nil
 }
 
+func (t *PDPPullPieceTask) placeRefs(ctx context.Context, refs []int64) error {
+	for _, ref := range refs {
+		if err := hashspace.Place(ctx, t.db, t.hashSpaces, t.local, t.pio, ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // completePullItemWithParkedPiece creates the ref records and marks one item complete.
-func completePullItemWithParkedPiece(tx *harmonydb.Tx, service string, fetchID int64, pieceCID string, rawSize uint64, sourceURL string, parkedPieceID int64, existingPieceRef int64) error {
+// The returned ref is the parked piece ref that was published, or 0 when the
+// item was already complete.
+func completePullItemWithParkedPiece(tx *harmonydb.Tx, service string, fetchID int64, pieceCID string, rawSize uint64, sourceURL string, parkedPieceID int64, existingPieceRef int64) (int64, error) {
 	n, err := tx.Exec(`
 		UPDATE pdp_piece_pull_items
 		SET complete = TRUE,
@@ -1264,13 +1318,13 @@ func completePullItemWithParkedPiece(tx *harmonydb.Tx, service string, fetchID i
 			AND failed = FALSE
 	`, fetchID, pieceCID, rawSize, sourceURL)
 	if err != nil {
-		return xerrors.Errorf("mark pull item complete: %w", err)
+		return 0, xerrors.Errorf("mark pull item complete: %w", err)
 	}
 	if n == 0 {
-		return nil
+		return 0, nil
 	}
 	if n != 1 {
-		return xerrors.Errorf("mark pull item complete: expected 1, got %d", n)
+		return 0, xerrors.Errorf("mark pull item complete: expected 1, got %d", n)
 	}
 
 	pieceRef := existingPieceRef
@@ -1284,7 +1338,7 @@ func completePullItemWithParkedPiece(tx *harmonydb.Tx, service string, fetchID i
 			RETURNING ref_id
 		`, parkedPieceID, sourceURL).Scan(&pieceRef)
 		if err != nil {
-			return xerrors.Errorf("insert parked_piece_refs: %w", err)
+			return 0, xerrors.Errorf("insert parked_piece_refs: %w", err)
 		}
 
 		n, err = tx.Exec(`
@@ -1296,26 +1350,26 @@ func completePullItemWithParkedPiece(tx *harmonydb.Tx, service string, fetchID i
 				AND source_url = $4
 		`, fetchID, pieceCID, rawSize, sourceURL, pieceRef)
 		if err != nil {
-			return xerrors.Errorf("attach parked_piece_ref to completed pull item: %w", err)
+			return 0, xerrors.Errorf("attach parked_piece_ref to completed pull item: %w", err)
 		}
 		if n != 1 {
-			return xerrors.Errorf("attach parked_piece_ref to completed pull item: expected 1, got %d", n)
+			return 0, xerrors.Errorf("attach parked_piece_ref to completed pull item: expected 1, got %d", n)
 		}
 	}
 
-	needsSaveCache := padreader.PaddedSize(rawSize).Padded() >= pullMinPieceSizeForCache
+	needsSaveCache := padreader.PaddedSize(rawSize).Padded() > proof.MIN_PADDED_PIECE_SIZE_FOR_CACHE
 	n, err = tx.Exec(`
 		INSERT INTO pdp_piecerefs (service, piece_cid, piece_ref, created_at, needs_save_cache)
 		VALUES ($1, $2, $3, NOW(), $4)
 	`, service, pieceCID, pieceRef, needsSaveCache)
 	if err != nil {
-		return xerrors.Errorf("insert pdp_piecerefs: %w", err)
+		return 0, xerrors.Errorf("insert pdp_piecerefs: %w", err)
 	}
 	if n != 1 {
-		return xerrors.Errorf("insert pdp_piecerefs: expected 1, got %d", n)
+		return 0, xerrors.Errorf("insert pdp_piecerefs: expected 1, got %d", n)
 	}
 
-	return nil
+	return pieceRef, nil
 }
 
 // findCompleteParkedPiece returns the oldest complete long-term row for a piece key.
@@ -1347,9 +1401,8 @@ func (t *PDPPullPieceTask) CanAccept(ids []harmonytask.TaskID, engine *harmonyta
 
 func (t *PDPPullPieceTask) TypeDetails() harmonytask.TaskTypeDetails {
 	return harmonytask.TaskTypeDetails{
-		Name:      tasknames.PDPv0_PullPiece,
-		Max:       taskhelp.Max(t.max),
-		MayFollow: []string{tasknames.PDPv0_Notify},
+		Name: tasknames.PDPv0_PullPiece,
+		Max:  taskhelp.Max(t.max),
 		Cost: resources.Resources{
 			Cpu:     0,
 			Gpu:     0,

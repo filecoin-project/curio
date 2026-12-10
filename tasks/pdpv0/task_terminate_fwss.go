@@ -88,6 +88,18 @@ func (t *TerminateFWSSTask) Do(ctx context.Context, taskID harmonytask.TaskID, s
 		return true, nil
 	}
 
+	state, err := readDataSetCleanupState(ctx, t.ethClient, dataSet.ID)
+	if err != nil {
+		return false, xerrors.Errorf("failed to read PDP cleanup state for data set %d: %w", dataSet.ID, err)
+	}
+	// Only the contract can authorize a client request, so it never takes this shortcut.
+	if !state.Live && !dataSet.ClientRequested {
+		if err := t.skipTermination(ctx, taskID, dataSet.ID); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
 	sender, err := getPDPOwner(ctx, t.db)
 	if err != nil {
 		return false, xerrors.Errorf("failed to get pdp owner: %w", err)
@@ -205,6 +217,7 @@ func (t *TerminateFWSSTask) schedule(ctx context.Context, addTaskFunc harmonytas
 					FROM pdp_delete_data_set
 					WHERE terminate_service_task_id IS NULL
 					  AND after_terminate_service = FALSE
+					  AND (client_requested_termination OR operator_requested_deletion)
 					LIMIT 1
 				)
 				UPDATE pdp_delete_data_set p
@@ -216,7 +229,8 @@ func (t *TerminateFWSSTask) schedule(ctx context.Context, addTaskFunc harmonytas
 				FROM pending
 				WHERE p.id = pending.id
 				  AND p.terminate_service_task_id IS NULL
-				  AND p.after_terminate_service = FALSE`, taskID)
+				  AND p.after_terminate_service = FALSE
+				  AND (p.client_requested_termination OR p.operator_requested_deletion)`, taskID)
 			if err != nil {
 				return false, xerrors.Errorf("failed to update pdp_delete_data_set: %w", err)
 			}
@@ -244,6 +258,36 @@ func (t *TerminateFWSSTask) Adder(taskFunc harmonytask.AddTaskFunc) {}
 var _ harmonytask.TaskInterface = &TerminateFWSSTask{}
 var _ = harmonytask.Reg(&TerminateFWSSTask{})
 
+// skipTermination hands a data set that is gone from PDPVerifier to the
+// deleteDataSet stage. It has no service to terminate and FWSS no longer
+// reports when its service ended, so the current epoch is recorded.
+func (t *TerminateFWSSTask) skipTermination(ctx context.Context, taskID harmonytask.TaskID, dataSetID int64) error {
+	current, err := t.ethClient.BlockNumber(ctx)
+	if err != nil {
+		return xerrors.Errorf("failed to get current block number: %w", err)
+	}
+
+	n, err := t.db.Exec(ctx, `UPDATE pdp_delete_data_set
+								SET after_terminate_service = TRUE,
+								    terminate_service_task_id = NULL,
+								    client_terminate_service_task_id = NULL,
+								    service_termination_epoch = $2,
+								    deletion_allowed = TRUE
+								WHERE terminate_service_task_id = $1`, taskID, int64(current))
+	if err != nil {
+		return xerrors.Errorf("failed to update pdp_delete_data_set: %w", err)
+	}
+	if n != 1 {
+		return xerrors.Errorf("expected to update 1 row but got %d", n)
+	}
+
+	log.Infow("skipped service termination for a PDP data set that is gone on chain", "dataSetId", dataSetID)
+	return nil
+}
+
+// getPDPOwner returns the local PDP worker key. PDPVerifier authorizes that
+// current worker for a data set even when the data set still records a former
+// worker as its storage provider. The caller has a database.
 func getPDPOwner(ctx context.Context, db *harmonydb.DB) (common.Address, error) {
 	var owner string
 	err := db.QueryRow(ctx, `SELECT address FROM eth_keys WHERE role = 'pdp' LIMIT 1`).Scan(&owner)

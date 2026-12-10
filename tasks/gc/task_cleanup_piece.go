@@ -348,6 +348,7 @@ func (p *PieceCleanupTask) Do(ctx context.Context, taskID harmonytask.TaskID, st
 		}
 	}
 
+	// remove_piece_deal deletes the parked ref, which cascades pdp_piecerefs.
 	comm, err := p.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (commit bool, err error) {
 		if task.PDP {
 			_, err = tx.Exec(`SELECT remove_piece_deal($1, $2, $3, $4)`, task.ID, -1, pi.PieceCIDV1.String(), pi.Size)

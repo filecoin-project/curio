@@ -140,6 +140,7 @@ func balanceCheck(al *alerts) {
 		balance, err := al.api.WalletBalance(al.ctx, addr)
 		if err != nil {
 			al.alertMap[Name].err = err
+			return
 		}
 
 		if abi.TokenAmount(al.cfg.MinimumWalletBalance).GreaterThanEqual(balance) {
@@ -213,17 +214,13 @@ var pdpTasks = []string{
 	tasknames.PDPDelDataSet,
 	tasknames.PDPInitPP,
 	tasknames.PDPProvingPeriod,
-	tasknames.PDPNotify,
 	tasknames.PDPCommP,
 	tasknames.PDPSaveCache,
 	tasknames.AggregatePDPDeal,
 	// PDP v0
 	tasknames.PDPv0_Prove,
-	tasknames.PDPv0_PullPiece,
-	tasknames.PDPv0_SaveCache,
 	tasknames.PDPv0_InitPP,
 	tasknames.PDPv0_ProvPeriod,
-	tasknames.PDPv0_Notify,
 }
 
 // taskFailureCheckWith is the parameterized core shared by taskFailureCheck
@@ -363,9 +360,9 @@ func permanentStorageCheck(al *alerts) {
 
 		sectorMap[key] = false
 
-		for _, strg := range storages {
-			if space <= strg.Available {
-				strg.Available -= space
+		for i := range storages {
+			if space <= storages[i].Available {
+				storages[i].Available -= space
 				sectorMap[key] = true
 				break
 			}
@@ -375,7 +372,7 @@ func permanentStorageCheck(al *alerts) {
 	missingSpace := big.NewInt(0)
 	for sec, accounted := range sectorMap {
 		if !accounted {
-			big.Add(missingSpace, big.NewInt(sec.size))
+			missingSpace = big.Add(missingSpace, big.NewInt(sec.size))
 		}
 	}
 
@@ -815,9 +812,36 @@ func wnPostCheck(al *alerts) {
 			continue
 		}
 		if !*wn.Included {
-			al.alertMap[Name].alertString += fmt.Sprintf("Epoch %d: does not contain our block %s. ", wn.Epoch, wn.Block)
+			// A missed block stays inside the lookback window for FullAlertInterval while
+			// this check runs every AlertManagerInterval. Record each epoch and block once.
+			problem := winningPostMissedBlockProblem(wn.Epoch, wn.Block)
+			if strings.Contains(al.alertMap[Name].alertString, problem) {
+				continue
+			}
+			// not checking DB as duplicates when restarting is ok.
+			al.alertMap[Name].alertString += problem + " "
 		}
 	}
+}
+
+func winningPostMissedBlockProblem(epoch abi.ChainEpoch, block string) string {
+	return fmt.Sprintf("Epoch %d: does not contain our block %s.", epoch, block)
+}
+
+func winningPostProblemAlreadyAlerted(al *alerts, problem string) (bool, error) {
+	var already bool
+	err := al.db.QueryRow(al.ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM alert_history
+			WHERE alert_name = $1
+			  AND strpos(message, $2) > 0
+		)
+	`, Name_WinningPost, problem).Scan(&already)
+	if err != nil {
+		return false, xerrors.Errorf("checking existing winning post alert: %w", err)
+	}
+	return already, nil
 }
 
 func chainSyncCheck(al *alerts) {

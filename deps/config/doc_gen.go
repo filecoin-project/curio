@@ -856,7 +856,7 @@ only need to be run on a single machine in the cluster. (Default: false)`,
 			Name: "GuiAddress",
 			Type: "string",
 
-			Comment: `The address that should listen for Web GUI requests. It should be in form "x.x.x.x:1234" (Default: 0.0.0.0:4701)`,
+			Comment: `The address that should listen for Web GUI requests. It should be in form "x.x.x.x:1234" (Default: 127.0.0.1:4701)`,
 		},
 		{
 			Name: "UseSyntheticPoRep",
@@ -896,9 +896,9 @@ This feature is BETA and should only be enabled on nodes which are part of a PDP
 			Name: "DataPath",
 			Type: "string",
 
-			Comment: `DataPath is the root directory Curio-PDP scans for writable storage locations.
-The node treats this directory and every subdirectory as a candidate store path.
-Overridden by the DATA_STORAGE env var and the --data CLI flag. (Default: /data)`,
+			Comment: `DataPath is the preferred root for Curio-PDP storage folder candidates in the admin GUI.
+Operators can also attach any existing path via the Storage page. Candidate scanning is
+overridden by the DATA_STORAGE env var and the --data CLI flag. (Default: /data)`,
 		},
 		{
 			Name: "PDPPullPieceMaxTasks",
@@ -1059,7 +1059,7 @@ HTTP and the reverse proxy will handle TLS termination.`,
 			Type: "time.Duration",
 
 			Comment: `ReadTimeout is the maximum duration for reading the entire or next request, including body, from the client.
-Time duration string (e.g., "1h2m3s") in TOML format. (Default: "30m0s")`,
+Time duration string (e.g., "1h2m3s") in TOML format. (Default: "2h0m0s")`,
 		},
 		{
 			Name: "IdleTimeout",
@@ -1088,7 +1088,7 @@ This is required for third-party UI servers.
 			Name: "CSP",
 			Type: "string",
 
-			Comment: `CSP sets the Content Security Policy for content served via the /piece/ retrieval endpoint.
+			Comment: `CSP sets the Content Security Policy for content served via the /public/ retrieval endpoint.
 Valid values: "off", "self", "inline" (Default: "inline")
 
 Since storage providers serve user-uploaded content on their domain, CSP helps control
@@ -1122,6 +1122,16 @@ Consider the trust level of your users and whether you need to support interacti
 Each URL should serve a JSON array of objects with an "anchor" field containing a SHA256 hash.
 Denylisted CIDs will be rejected with HTTP 451. Requests arriving before denylists are loaded
 will receive HTTP 503. (Default: ["https://badbits.dwebops.pub/denylist.json"])
+Updates will affect running instances.`,
+		},
+		{
+			Name: "PrivateDatasetRepair",
+			Type: "bool",
+
+			Comment: `PrivateDatasetRepair lets a FOC grant rooted by the dealbot
+wallet read a piece whose foc/own names another wallet. Turn this off if
+that wallet's private key has leaked or FOC is untrusted.
+The piece owner can still read their own piece. (Default: true)
 Updates will affect running instances.`,
 		},
 	},

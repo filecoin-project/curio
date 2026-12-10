@@ -5,9 +5,11 @@ package alertmanager
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -56,8 +58,8 @@ type AlertTask struct {
 	db      *harmonydb.DB
 	plugins []plugin.Plugin
 
-	pingMu       sync.Mutex
-	pingProblems bool
+	pingMu            sync.Mutex
+	pingProblemDetail string
 }
 
 type alertOut struct {
@@ -83,9 +85,10 @@ type alertMute struct {
 }
 
 type pendingAlertEvent struct {
-	ID        int64  `db:"id"`
-	AlertName string `db:"alert_name"`
-	Message   string `db:"message"`
+	ID        int64           `db:"id"`
+	AlertName string          `db:"alert_name"`
+	Message   string          `db:"message"`
+	Context   json.RawMessage `db:"context"`
 }
 
 type pendingAlertCondition struct {
@@ -169,14 +172,15 @@ func NewAlertTask(
 	}
 }
 
-// Problems returns the ping-relevant alert results from the most recent
-// AlertTask run (ChainSync, PermanentStorageSpace, Balance Check).
-// Returns nil before the first run — the node is assumed healthy until
-// the first periodic check completes.
-func (a *AlertTask) Problems() bool {
+// ProblemDetail returns which ping-relevant check (ChainSync,
+// PermanentStorageSpace, Balance Check, ...) last reported a problem, empty
+// if healthy. Empty before the first run — the node is assumed healthy until
+// the first periodic check completes. Meant for server-side logging, not for
+// exposing to unauthenticated callers of /pdp/ping.
+func (a *AlertTask) ProblemDetail() string {
 	a.pingMu.Lock()
 	defer a.pingMu.Unlock()
-	return a.pingProblems
+	return a.pingProblemDetail
 }
 
 func (a *AlertTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwned func() bool) (done bool, err error) {
@@ -198,7 +202,7 @@ func (a *AlertTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwne
 		al(altrs)
 	}
 
-	problme := false
+	detail := ""
 	// Update the ping-relevant subset for the /ping health endpoint.
 	for name := range PingHealthFuncs {
 		out, ok := altrs.alertMap[name]
@@ -208,18 +212,18 @@ func (a *AlertTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwne
 		// Only say unhealthy if PDP IPNI sync is failing, PoRep provider should not fail health check
 		if name == Name_IPNISync {
 			if strings.Contains(out.alertString, "PDP") {
-				log.Warnf("Ping health check problem: %s %s %s", name, out.err, out.alertString)
-				problme = true
+				log.Warnf("Ping health check problem: %s %v %s", name, out.err, out.alertString)
+				detail = fmt.Sprintf("%s: %v %s", name, out.err, out.alertString)
 				break
 			}
 		} else {
-			log.Warnf("Ping health check problem: %s %s %s", name, out.err, out.alertString)
-			problme = true
+			log.Warnf("Ping health check problem: %s %v %s", name, out.err, out.alertString)
+			detail = fmt.Sprintf("%s: %v %s", name, out.err, out.alertString)
 			break
 		}
 	}
 	a.pingMu.Lock()
-	a.pingProblems = problme
+	a.pingProblemDetail = detail
 	a.pingMu.Unlock()
 
 	if isPingHealthOnly(now) {
@@ -322,7 +326,7 @@ func (a *AlertTask) collectQueuedAlerts(ctx context.Context, mutes []alertMute, 
 
 	var events []pendingAlertEvent
 	err := a.db.Select(ctx, &events, `
-		SELECT id, alert_name, message
+		SELECT id, alert_name, message, context
 		FROM alert_history
 		WHERE kind = 'event'
 		  AND sent_at IS NULL
@@ -340,7 +344,7 @@ func (a *AlertTask) collectQueuedAlerts(ctx context.Context, mutes []alertMute, 
 			continue
 		}
 
-		addAlertDetail(details, event.AlertName, event.Message)
+		addAlertDetail(details, event.AlertName, alertContextPrefix(event.ID, event.Context)+event.Message)
 		if hasPlugins {
 			refs.sentEventIDs = append(refs.sentEventIDs, event.ID)
 		} else {
@@ -439,6 +443,26 @@ func addAlertDetail(details map[string]any, alertName string, alertMessage strin
 		return
 	}
 	details[alertName] = combined
+}
+
+// alertContextPrefix formats context in key order, omitting unreadable context.
+func alertContextPrefix(alertID int64, raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var entries map[string]string
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		log.Warnw("sending alert without its context", "alertID", alertID, "error", err)
+		return ""
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(entries))
+	for _, key := range slices.Sorted(maps.Keys(entries)) {
+		parts = append(parts, key+"="+entries[key])
+	}
+	return "[" + strings.Join(parts, " ") + "] "
 }
 
 func conditionAlertName(system, subsystem, condition string) string {

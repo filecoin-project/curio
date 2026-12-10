@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	etypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -45,10 +46,12 @@ const (
 
 	// Optional PDP keys, including advertised storage capacity, are documented in ServiceProviderRegistry.sol:
 	// https://github.com/FilOzone/filecoin-services/blob/main/service_contracts/src/ServiceProviderRegistry.sol#L22
-	CapIpniPiece   = "ipniPiece"
-	CapIpniIpfs    = "ipniIpfs"
-	CapIpniPeerID  = "ipniPeerId"
-	CapCapacityTiB = "capacityTiB"
+	CapIpniPiece    = "ipniPiece"
+	CapIpniIpfs     = "ipniIpfs"
+	CapIpniPeerID   = "ipniPeerId"
+	CapCapacityGiB  = "capacityGiB"
+	CapCapacityTiB  = "capacityTiB" // legacy: whole TiB only; read for older registrations, no longer written
+	CapContactEmail = "contactEmail"
 
 	// CapIpniPeerIDDeprecated is the old key for the IPNI peer ID. It was incorrectly cased
 	// and does not match the suggested key in the ServiceProviderRegistry contract. New
@@ -86,7 +89,8 @@ type PDPOfferingData struct {
 	MinProvingPeriodInEpochs *mbig.Int
 	Location                 string
 	PaymentTokenAddress      common.Address
-	CapacityTiB              *mbig.Int
+	CapacityGiB              *mbig.Int
+	ContactEmail             string
 }
 
 func encodeBigIntCapability(i *mbig.Int) []byte {
@@ -142,9 +146,14 @@ func OfferingToCapabilities(offering PDPOfferingData, additionalCaps map[string]
 		values = append(values, []byte(offering.IpniPeerID))
 	}
 
-	if offering.CapacityTiB != nil {
-		keys = append(keys, CapCapacityTiB)
-		values = append(values, encodeBigIntCapability(offering.CapacityTiB))
+	if offering.CapacityGiB != nil {
+		keys = append(keys, CapCapacityGiB)
+		values = append(values, encodeBigIntCapability(offering.CapacityGiB))
+	}
+
+	if email := strings.TrimSpace(offering.ContactEmail); email != "" {
+		keys = append(keys, CapContactEmail)
+		values = append(values, []byte(email))
 	}
 
 	// Add custom capabilities
@@ -207,6 +216,13 @@ func ResolveViewAddress(ctx context.Context, serviceAddr common.Address, ethClie
 		return cached.(common.Address), nil
 	}
 
+	if viewAddr, ok := knownFWSSViewAddress(serviceAddr); ok {
+		if err := viewAddressCache.Set(key, viewAddr); err != nil {
+			log.Warnw("Failed to cache known FWSS view address", "serviceAddr", serviceAddr, "error", err)
+		}
+		return viewAddr, nil
+	}
+
 	svc, err := NewContractWithView(serviceAddr, ethClient)
 	if err != nil {
 		return common.Address{}, xerrors.Errorf("failed to bind to service at %s: %w", serviceAddr, err)
@@ -262,7 +278,17 @@ func GetDataSetMetadataAtKey(ctx context.Context, listenerAddr common.Address, e
 	return out.Exists, out.Value, nil
 }
 
+// FSRegister registers the local PDP wallet as a service provider and names that
+// same wallet as the payee.
 func FSRegister(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient, name, description string, pdpOffering PDPOfferingData, capabilities map[string]string) error {
+	return FSRegisterWithPayee(ctx, db, ethClient, common.Address{}, name, description, pdpOffering, capabilities)
+}
+
+// FSRegisterWithPayee registers the local PDP wallet as a service provider and
+// names payee as the address that receives its payments. The local wallet sends
+// the transaction and becomes the provider's worker. A zero payee means the
+// local wallet.
+func FSRegisterWithPayee(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient, payee common.Address, name, description string, pdpOffering PDPOfferingData, capabilities map[string]string) error {
 	if len(name) > 128 {
 		return xerrors.Errorf("name is too long, max 128 characters allowed")
 	}
@@ -329,10 +355,9 @@ func FSRegister(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthCli
 		return xerrors.Errorf("failed to get service registry ABI: %w", err)
 	}
 
-	// Prepare EVM calldata - registerProvider(address payee, string name, string description, ProductType productType, string[] capabilityKeys, bytes[] capabilityValues)
-	calldata, err := srAbi.Pack("registerProvider", common.Address(walletEvm), name, description, uint8(0), keys, values)
+	calldata, err := packRegisterProvider(srAbi, common.Address(walletEvm), payee, name, description, keys, values)
 	if err != nil {
-		return fmt.Errorf("failed to serialize parameters for registerProvider: %w", err)
+		return err
 	}
 
 	signedTx, err := createSignedTransaction(ctx, ethClient, privateKey, sender, contractAddr, amount.Int, calldata)
@@ -347,6 +372,20 @@ func FSRegister(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthCli
 
 	log.Infof("Sent Register Service Provider transaction %s at %s", signedTx.Hash().String(), time.Now().Format(time.RFC3339Nano))
 	return nil
+}
+
+// packRegisterProvider builds calldata for
+// registerProvider(address payee, string name, string description, ProductType productType, string[] capabilityKeys, bytes[] capabilityValues).
+// A zero payee registers wallet, the sending wallet, as its own payee.
+func packRegisterProvider(srAbi *abi.ABI, wallet, payee common.Address, name, description string, keys []string, values [][]byte) ([]byte, error) {
+	if payee == (common.Address{}) {
+		payee = wallet
+	}
+	calldata, err := srAbi.Pack("registerProvider", payee, name, description, uint8(0), keys, values)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize parameters for registerProvider: %w", err)
+	}
+	return calldata, nil
 }
 
 func getSender(ctx context.Context, db *harmonydb.DB) (common.Address, address.Address, *ecdsa.PrivateKey, error) {

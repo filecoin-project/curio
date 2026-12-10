@@ -3,6 +3,7 @@ package retrieval
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"net/http"
 	"path"
 	"strconv"
@@ -46,16 +47,30 @@ var (
 )
 
 type Provider struct {
-	db  *harmonydb.DB
-	bs  *remoteblockstore.RemoteBlockstore
-	fr  *frisbii.HttpIpfs
-	cpr *cachedreader.CachedPieceReader
+	db         *harmonydb.DB
+	bs         *remoteblockstore.RemoteBlockstore
+	fr         *frisbii.HttpIpfs
+	cpr        *cachedreader.CachedPieceReader
+	blockChain *big.Int
+	privateIdx privatePieceIndex
+}
+
+// SetBlockChain records the blockchain FOC grants must name.
+// id is copied. A nil id leaves ACL downloads without a blockchain to check against.
+func (p *Provider) SetBlockChain(id *big.Int) {
+	if id == nil {
+		p.blockChain = nil
+		return
+	}
+	p.blockChain = new(big.Int).Set(id)
 }
 
 const (
-	piecePrefix = "/piece/"
-	ipfsPrefix  = "/ipfs/"
-	infoPage    = "/info"
+	piecePrefix    = "/piece/"
+	publicPrefix   = "/public/"
+	downloadPrefix = "/download/"
+	ipfsPrefix     = "/ipfs/"
+	infoPage       = "/info"
 )
 
 var RetrievalBlockCache = must.One(lru.NewARC[blockstore.MhString, blocks.Block](4096))
@@ -73,10 +88,11 @@ func NewRetrievalProvider(ctx context.Context, db *harmonydb.DB, idxStore *index
 	fr := frisbii.NewHttpIpfs(ctx, lsys, frisbii.WithBlockHasCheck(cbs.Has))
 
 	return &Provider{
-		db:  db,
-		bs:  bs,
-		fr:  fr,
-		cpr: cpr,
+		db:         db,
+		bs:         bs,
+		fr:         fr,
+		cpr:        cpr,
+		privateIdx: idxStore,
 	}
 }
 
@@ -241,12 +257,21 @@ func Router(mux *chi.Mux, rp *Provider, df *denylist.Filter) {
 	mux.Group(func(r chi.Router) {
 		r.Use(metricsMiddleware)
 
-		// Piece endpoint with denylist and limiter
+		// Canonical piece retrieval. /download/ serves acl-pieces.
 		r.Group(func(r chi.Router) {
 			r.Use(denylist.Middleware(df))
 			r.Use(limiterMiddleware(pieceRequestLimiter))
-			r.Get(piecePrefix+"{cid}", rp.handleByPieceCid)
-			r.Head(piecePrefix+"{cid}", rp.handleByPieceCid)
+			r.Get(publicPrefix+"{cid}", rp.handleByPieceCid)
+			r.Head(publicPrefix+"{cid}", rp.handleByPieceCid)
+			r.Get(downloadPrefix+"{cid}", rp.handleDownload)
+			r.Head(downloadPrefix+"{cid}", rp.handleDownload)
+		})
+
+		// Legacy /piece/{cid} redirects to /public/{cid}
+		r.Group(func(r chi.Router) {
+			r.Use(denylist.Middleware(df))
+			r.Get(piecePrefix+"{cid}", handlePieceToPublicRedirect)
+			r.Head(piecePrefix+"{cid}", handlePieceToPublicRedirect)
 		})
 
 		// IPFS endpoints with denylist and limiter
@@ -265,6 +290,14 @@ func Router(mux *chi.Mux, rp *Provider, df *denylist.Filter) {
 		// Info endpoint without limiter or denylist
 		r.Get(infoPage, handleInfo)
 	})
+}
+
+func handlePieceToPublicRedirect(w http.ResponseWriter, r *http.Request) {
+	target := publicPrefix + chi.URLParam(r, "cid")
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	http.Redirect(w, r, target, http.StatusMovedPermanently)
 }
 
 func handleInfo(rw http.ResponseWriter, r *http.Request) {

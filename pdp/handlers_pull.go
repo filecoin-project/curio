@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 
@@ -15,9 +16,12 @@ import (
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 	"github.com/filecoin-project/curio/lib/ethchain"
+	"github.com/filecoin-project/curio/lib/keysmith"
 	"github.com/filecoin-project/curio/pdp/contract"
 	"github.com/filecoin-project/curio/pdp/contract/FWSS"
 )
+
+const MaxPullRequestBodySize = 4 * 1024 * 1024 // 4MB
 
 // getPDPSenderAddress retrieves the PDP key address from the database
 func getPDPSenderAddress(ctx context.Context, db *harmonydb.DB) (common.Address, error) {
@@ -151,15 +155,17 @@ type PullHandler struct {
 	store     PullStore
 	validator AddPiecesValidator
 	db        *harmonydb.DB
+	ethClient ethchain.EthClient
 }
 
 // NewPullHandler creates a new PullHandler
-func NewPullHandler(auth Auth, store PullStore, validator AddPiecesValidator, db *harmonydb.DB) *PullHandler {
+func NewPullHandler(auth Auth, store PullStore, validator AddPiecesValidator, db *harmonydb.DB, ethClient ethchain.EthClient) *PullHandler {
 	return &PullHandler{
 		auth:      auth,
 		store:     store,
 		validator: validator,
 		db:        db,
+		ethClient: ethClient,
 	}
 }
 
@@ -187,11 +193,14 @@ func NewPullHandler(auth Auth, store PullStore, validator AddPiecesValidator, db
 //     will receive callbacks from PDPVerifier (typically FilecoinWarmStorageService).
 //     Must be in the allowed list for public services.
 //
-//   - pieces (required): Array of pieces to pull, each containing:
+//   - pieces (required): Array of {pieceCid, sourceUrls} entries. sourceUrls are
+//     tried in order for that piece. sourceUrl is still accepted; when both are
+//     set, both are used with sourceUrl tried first.
 //
-//   - pieceCid: PieceCIDv2 format (encodes both CommP and raw size)
-//
-//   - sourceUrl: HTTPS URL ending in /piece/{pieceCid} on a public host
+// A FOC grant on this request is copied onto each source URL as basic-auth
+// userinfo before the pull is stored. Send it on the first call; a later
+// request with the same extraData only polls. The grant's read request lasts
+// about five minutes.
 //
 // # ExtraData and Authorization
 //
@@ -216,8 +225,8 @@ func NewPullHandler(auth Auth, store PullStore, validator AddPiecesValidator, db
 //
 //  1. Client calls POST /pdp/piece/pull with piece CIDs and source URLs
 //  2. Server validates extraData via eth_call (ensures authorization)
-//  3. Server creates pull tracking records; duplicate pieces with different
-//     source URLs are kept so the server can try each supplied source.
+//  3. Server creates pull tracking records. Each piece keeps its source URLs
+//     in the order given so ingest tries them in that order.
 //  4. Client polls the same endpoint to check status (idempotent)
 //  5. Once all pieces are "complete", client calls the contract to add pieces to dataset
 //
@@ -238,8 +247,8 @@ func NewPullHandler(auth Auth, store PullStore, validator AddPiecesValidator, db
 //
 // Several safety measures protect against malicious sources:
 //
-//   - Source URL validation: Must be HTTPS, path must match /piece/{pieceCid},
-//     host must not be localhost/private IP/link-local
+//   - Source URL validation: Must be HTTPS. Hosts are checked against the SSRF
+//     policy at fetch time (localhost/private IP/link-local are blocked).
 //
 //   - Size limits: Piece size (encoded in PieceCIDv2) must not exceed PieceSizeMaxLimit.
 //     Downloads are capped at the declared size to prevent abuse.
@@ -284,7 +293,8 @@ func (h *PullHandler) HandlePull(w http.ResponseWriter, r *http.Request) {
 
 	// Parse request body
 	var req PullRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	limitedReader := &io.LimitedReader{R: r.Body, N: MaxPullRequestBodySize}
+	if err := json.NewDecoder(limitedReader).Decode(&req); err != nil {
 		httpServerError(w, http.StatusBadRequest, "Invalid request body: "+err.Error(), err)
 		return
 	}
@@ -292,6 +302,12 @@ func (h *PullHandler) HandlePull(w http.ResponseWriter, r *http.Request) {
 	// Validate request
 	if err := req.Validate(); err != nil {
 		httpServerError(w, http.StatusBadRequest, "Validation error: "+err.Error(), err)
+		return
+	}
+
+	grantToken, err := keysmith.GrantToken(r)
+	if err != nil && !errors.Is(err, keysmith.ErrNoGrant) {
+		httpServerError(w, http.StatusBadRequest, "Invalid FOC grant: "+err.Error(), err)
 		return
 	}
 
@@ -360,6 +376,20 @@ func (h *PullHandler) HandlePull(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	readRestricted := false
+	if dataSetId > 0 {
+		// Unit tests pass a nil DB; production always has one after verifyDataSetForService.
+		if h.db != nil {
+			readRestricted, err = ResolveDatasetACL(ctx, h.db, h.ethClient, dataSetId)
+			if err != nil {
+				httpServerError(w, http.StatusBadRequest, "Failed to resolve data set read access: "+err.Error(), err)
+				return
+			}
+		}
+	} else if known, acl := ACLFromExtraData(extraDataBytes); known && acl {
+		readRestricted = true
+	}
+
 	var payer common.Address
 	if dataSetId == 0 {
 		payer, err = FWSSPayerFromExtraData(extraDataBytes)
@@ -371,29 +401,56 @@ func (h *PullHandler) HandlePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse all piece CIDs (validates PieceCIDv2 format, extracts v1, size info)
-	pieceInfos := make([]*PieceCidInfo, len(req.Pieces))
-	pieceData := make([]contract.CidsCid, len(req.Pieces))
-	for i, piece := range req.Pieces {
+	// One addPieces entry per piece. Each of that piece's URLs is its own pull item.
+	pieceData := make([]contract.CidsCid, 0, len(req.Pieces))
+	pullPieces := make([]PullPiece, 0, len(req.Pieces))
+	for _, piece := range req.Pieces {
 		info, err := ParsePieceCidV2(piece.PieceCid)
 		if err != nil {
-			msg := fmt.Sprintf("Invalid pieceCid[%d]: %s", i, err.Error())
+			msg := fmt.Sprintf("Invalid pieceCid %s: %s", piece.PieceCid, err.Error())
 			httpServerError(w, http.StatusBadRequest, msg, err)
-
 			return
 		}
 		if info.RawSize < uint64(PieceSizeMinLimit) {
-			msg := fmt.Sprintf("pieceCid[%d]: size %d is below minimum %d", i, info.RawSize, PieceSizeMinLimit)
+			msg := fmt.Sprintf("pieceCid %s: size %d is below minimum %d", piece.PieceCid, info.RawSize, PieceSizeMinLimit)
 			httpServerError(w, http.StatusBadRequest, msg, nil)
 			return
 		}
 		if info.RawSize > uint64(PieceSizeMaxLimit) {
-			msg := fmt.Sprintf("pieceCid[%d]: size %d exceeds maximum %d", i, info.RawSize, PieceSizeMaxLimit)
+			msg := fmt.Sprintf("pieceCid %s: size %d exceeds maximum %d", piece.PieceCid, info.RawSize, PieceSizeMaxLimit)
 			httpServerError(w, http.StatusBadRequest, msg, nil)
 			return
 		}
-		pieceInfos[i] = info
-		pieceData[i] = contract.CidsCid{Data: info.CidV2.Bytes()}
+		pieceData = append(pieceData, contract.CidsCid{Data: info.CidV2.Bytes()})
+		for j, sourceURL := range piece.orderedSourceURLs() {
+			if grantToken != "" {
+				sourceURL, err = WithFOCGrantUserinfo(sourceURL, grantToken)
+				if err != nil {
+					httpServerError(w, http.StatusBadRequest, "Invalid source URL: "+err.Error(), err)
+					return
+				}
+			}
+			pullPieces = append(pullPieces, PullPiece{
+				CidV1:       info.CidV1,
+				RawSize:     info.RawSize,
+				SourceURL:   sourceURL,
+				SourceOrder: j,
+			})
+		}
+	}
+
+	abiData, err := contract.PDPVerifierMetaData.GetAbi()
+	if err != nil {
+		httpServerError(w, http.StatusInternalServerError, "Failed to get contract ABI: "+err.Error(), err)
+		return
+	}
+	if _, err := packAddPiecesWithinMessageLimit(abiData, big.NewInt(int64(dataSetId)), recordKeeperAddr, pieceData, extraDataBytes); err != nil {
+		if errors.Is(err, errAddPiecesMessageTooLarge) {
+			httpServerError(w, http.StatusBadRequest, err.Error(), err)
+			return
+		}
+		httpServerError(w, http.StatusInternalServerError, "Failed to pack addPieces: "+err.Error(), err)
+		return
 	}
 
 	// Validate extraData via eth_call
@@ -408,27 +465,23 @@ func (h *PullHandler) HandlePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Build normalized pull pieces for persistence.
-	pullPieces := make([]PullPiece, len(pieceInfos))
-	for i, info := range pieceInfos {
-		pullPieces[i] = PullPiece{
-			CidV1:     info.CidV1,
-			RawSize:   info.RawSize,
-			SourceURL: req.Pieces[i].SourceURL,
-		}
-	}
-
 	// Create pull record
 	pullRecord := &PullRecord{
-		Service:       service,
-		ExtraDataHash: extraDataHash[:],
-		DataSetId:     dataSetId,
-		RecordKeeper:  recordKeeperStr,
-		ClientAddress: payer.Hex(),
+		Service:        service,
+		ExtraDataHash:  extraDataHash[:],
+		DataSetId:      dataSetId,
+		RecordKeeper:   recordKeeperStr,
+		ClientAddress:  payer.Hex(),
+		ReadRestricted: readRestricted,
 	}
 
 	pullID, backpressure, err := h.store.CreatePullWithPieces(ctx, pullRecord, pullPieces)
 	if err != nil {
+		if errors.Is(err, errPullTooManyPieces) {
+			msg := fmt.Sprintf("A pull request can contain at most %d unique pieces.", pullClientBorrowLimit())
+			httpServerError(w, http.StatusBadRequest, msg, err)
+			return
+		}
 		log.Errorw("failed to create pull record", "error", err)
 		httpServerError(w, http.StatusInternalServerError, "Internal error", err)
 		return

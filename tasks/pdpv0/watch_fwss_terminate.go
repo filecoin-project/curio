@@ -33,7 +33,7 @@ type serviceTerminationMessageWait struct {
 
 func NewTerminateServiceWatcher(w *Watcher) {
 	if err := w.AddWatcher(func(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient, al curioalerting.AlertingInterface, revert, apply *chainTypes.TipSet) {
-		err := processTerminations(ctx, db, ethClient)
+		err := processTerminations(ctx, db, ethClient, al)
 		if err != nil {
 			log.Warnf("Failed to process pending service termination transactions: %s", err)
 			_ = al.EmitEvent(ctx, curioalerting.AlertEvent{
@@ -47,7 +47,7 @@ func NewTerminateServiceWatcher(w *Watcher) {
 	}
 }
 
-func processTerminations(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient) error {
+func processTerminations(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient, al curioalerting.AlertingInterface) error {
 	var pending []pendingServiceTermination
 	err := db.Select(ctx, &pending, `
 		SELECT id, terminate_tx_hash, client_requested_termination
@@ -134,7 +134,11 @@ func processSuccessfulTerminations(ctx context.Context, db *harmonydb.DB, ethCli
 
 		epoch := fwssServiceTerminationEpoch(ds)
 		if epoch == nil {
-			return xerrors.Errorf("data set %d has no termination epoch", detail.DataSetId)
+			// Nothing about this row may hold back the others.
+			if err := confirmTerminationWithoutEndEpoch(ctx, db, ethClient, detail); err != nil {
+				log.Warnw("failed to handle a confirmed service termination without an end epoch", "dataSetId", detail.DataSetId, "txHash", detail.TxHash, "error", err)
+			}
+			continue
 		}
 
 		if err := markServiceTerminationConfirmed(ctx, db, detail, *epoch); err != nil {
@@ -222,6 +226,43 @@ func markServiceTerminationConfirmed(ctx context.Context, db *harmonydb.DB, deta
 	}
 	if n == 0 {
 		log.Warnw("service termination row was already reconciled or removed", "dataSetId", detail.DataSetId, "txHash", detail.TxHash)
+	}
+	return nil
+}
+
+func confirmTerminationWithoutEndEpoch(ctx context.Context, db *harmonydb.DB, ethClient ethchain.EthClient, detail pendingServiceTermination) error {
+	state, err := readDataSetCleanupState(ctx, ethClient, detail.DataSetId)
+	if err != nil {
+		return xerrors.Errorf("failed to read PDP cleanup state for data set %d: %w", detail.DataSetId, err)
+	}
+	if state.Live {
+		log.Warnw("service termination confirmed but FWSS reports no end epoch", "dataSetId", detail.DataSetId, "txHash", detail.TxHash)
+		return nil
+	}
+
+	headCtx, cancel := context.WithTimeout(ctx, contract.EthCallTimeout)
+	current, err := ethClient.BlockNumber(headCtx)
+	cancel()
+	if err != nil {
+		return xerrors.Errorf("failed to get current block number: %w", err)
+	}
+
+	n, err := db.Exec(ctx, `
+		UPDATE pdp_delete_data_set
+		SET service_termination_epoch = $1,
+		    deletion_allowed = TRUE,
+		    terminate_service_task_id = NULL,
+		    client_terminate_service_task_id = NULL
+		WHERE id = $2
+		  AND terminate_tx_hash = $3
+		  AND after_terminate_service = TRUE
+		  AND service_termination_epoch IS NULL
+	`, int64(current), detail.DataSetId, detail.TxHash)
+	if err != nil {
+		return xerrors.Errorf("failed to update pdp_delete_data_set: %w", err)
+	}
+	if n == 1 {
+		log.Infow("confirmed service termination of a PDP data set that is gone on chain", "dataSetId", detail.DataSetId, "epoch", current, "txHash", detail.TxHash)
 	}
 	return nil
 }

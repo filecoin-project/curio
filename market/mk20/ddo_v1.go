@@ -36,11 +36,11 @@ type DDOV1 struct {
 	// StartEpoch optionally specifies the epoch by which a deal should be active on the chain
 	StartEpoch *abi.ChainEpoch `json:"start_epoch"`
 
-	// Duration represents the deal duration in epochs. This value is ignored for the deal with allocationID.
+	// Duration represents the deal duration in epochs.
 	// It must be at least 518400
 	Duration abi.ChainEpoch `json:"duration"`
 
-	// AllocationId represents an allocation identifier for the deal.
+	// AllocationId is retained for previously accepted deals and rejected on new intake.
 	AllocationId *verifreg.AllocationId `json:"allocation_id,omitempty"`
 
 	// MarketAddress specifies the address of the market governing the deal
@@ -85,16 +85,9 @@ func (d *DDOV1) Validate(ctx context.Context, db *harmonydb.DB, cfg *config.MK20
 		return ErrProductValidationFailed, xerrors.Errorf("provider is disabled")
 	}
 
-	if d.AllocationId != nil {
-		if *d.AllocationId == verifreg.NoAllocationID {
-			return ErrProductValidationFailed, xerrors.Errorf("incorrect allocation id")
-		}
-	}
-
-	if d.AllocationId == nil {
-		if d.Duration < 518400 {
-			return ErrDurationTooShort, xerrors.Errorf("duration must be at least 518400")
-		}
+	// Previously accepted allocation deals retain their original duration rules.
+	if d.AllocationId == nil && d.Duration < 518400 {
+		return ErrDurationTooShort, xerrors.Errorf("duration must be at least 518400")
 	}
 
 	if d.MarketAddress != "" {
@@ -161,19 +154,36 @@ func (d *DDOV1) VerifyMarketDeal(ctx context.Context, db *harmonydb.DB, eth ethc
 	if err != nil {
 		return ErrServerInternalError, xerrors.Errorf("calling market version: %w", err)
 	}
-	if version == nil || version.Uint64() != 1 {
-		return ErrMarketNotEnabled, xerrors.Errorf("unsupported market interface version: %v", version)
+	if version == nil || !version.IsUint64() || version.Uint64() != 1 {
+		return ErrMarketNotEnabled, xerrors.Errorf("unsupported market interface version %v: expected 1", version)
 	}
 
-	// Match on-chain values with local deal values.
+	mdeal, err := d.marketDealView(deal)
+	if err != nil {
+		return ErrProductValidationFailed, err
+	}
+
+	seal, err := market.VerifyDeal(&bind.CallOpts{Context: ctx}, mdeal)
+	if err != nil {
+		if isDealNotFoundRevert(err) {
+			return ErrDealRejectedByMarket, xerrors.Errorf("deal %d not found in market", *d.MarketDealID)
+		}
+		return ErrServerInternalError, xerrors.Errorf("calling market verifyDeal: %w", err)
+	}
+
+	if !seal {
+		return ErrDealRejectedByMarket, xerrors.Errorf("Deal rejected by market")
+	}
+
+	return Ok, nil
+}
+
+// marketDealView constructs the V1 contract payload without changing stored allocation data.
+// The caller must have checked that deal.Data and d.MarketDealID are non-nil.
+func (d *DDOV1) marketDealView(deal *Deal) (mk20contract.ICurioDealViewV1CurioDealView, error) {
 	localProviderID, err := address.IDFromAddress(d.Provider)
 	if err != nil {
-		return ErrProductValidationFailed, xerrors.Errorf("invalid provider for market verification: %w", err)
-	}
-
-	alloc := new(big.Int).SetUint64(uint64(verifreg.NoAllocationID))
-	if d.AllocationId != nil {
-		alloc = new(big.Int).SetUint64(uint64(*d.AllocationId))
+		return mk20contract.ICurioDealViewV1CurioDealView{}, xerrors.Errorf("invalid provider for market verification: %w", err)
 	}
 
 	startEpoch := new(big.Int).SetUint64(0)
@@ -183,10 +193,10 @@ func (d *DDOV1) VerifyMarketDeal(ctx context.Context, db *harmonydb.DB, eth ethc
 
 	localClient, err := localClientIDBytes(deal.Client)
 	if err != nil {
-		return ErrProductValidationFailed, xerrors.Errorf("invalid client for market verification: %w", err)
+		return mk20contract.ICurioDealViewV1CurioDealView{}, xerrors.Errorf("invalid client for market verification: %w", err)
 	}
 
-	mdeal := mk20contract.ICurioDealViewV1CurioDealView{
+	return mk20contract.ICurioDealViewV1CurioDealView{
 		DealId:          new(big.Int).SetUint64(*d.MarketDealID),
 		State:           mk20contract.DealStatusOpen,
 		ProviderActorId: new(big.Int).SetUint64(localProviderID),
@@ -194,23 +204,9 @@ func (d *DDOV1) VerifyMarketDeal(ctx context.Context, db *harmonydb.DB, eth ethc
 		PieceCidV2:      deal.Data.PieceCID.Bytes(),
 		StartEpoch:      startEpoch,
 		Duration:        new(big.Int).SetUint64(uint64(d.Duration)),
-		AllocationId:    alloc,
+		AllocationId:    new(big.Int),
 		FinalizedEpoch:  new(big.Int).SetUint64(0),
-	}
-
-	seal, err := market.VerifyDeal(&bind.CallOpts{Context: ctx}, mdeal)
-	if err != nil {
-		if isDealNotFoundRevert(err) {
-			return ErrDealRejectedByMarket, xerrors.Errorf("deal %d not found in market", *d.MarketDealID)
-		}
-		return ErrServerInternalError, xerrors.Errorf("calling market getDeal: %w", err)
-	}
-
-	if !seal {
-		return ErrDealRejectedByMarket, xerrors.Errorf("Deal rejected by market")
-	}
-
-	return Ok, nil
+	}, nil
 }
 
 func isDealNotFoundRevert(err error) bool {

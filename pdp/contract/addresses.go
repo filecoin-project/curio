@@ -4,6 +4,7 @@ import (
 	"math/big"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -56,6 +57,7 @@ type Addresses struct {
 	SimpleRK        common.Address // AllowedPublicRecordKeepers.Simple; optional
 	ServiceRegistry common.Address
 	USDFC           common.Address
+	Payments        common.Address // Filecoin Pay
 }
 
 // configured, when non-nil, overrides address resolution for the whole process;
@@ -68,6 +70,15 @@ var configured atomic.Pointer[Addresses]
 // network defaults and the CURIO_DEVNET_* env vars, so consumers can source
 // addresses from their own config rather than a build tag.
 func SetAddresses(a Addresses) { configured.Store(&a) }
+
+// ConfiguredPaymentsAddress returns the Filecoin Pay address given to
+// SetAddresses; ok is false when SetAddresses was never called.
+func ConfiguredPaymentsAddress() (addr common.Address, ok bool) {
+	if c := configured.Load(); c != nil {
+		return c.Payments, true
+	}
+	return common.Address{}, false
+}
 
 func (a RecordKeeperAddresses) List() []common.Address {
 	return []common.Address{a.FWSService, a.Simple}
@@ -179,6 +190,34 @@ func ServiceRegistryAddress() (common.Address, error) {
 
 const USDFCAddressMainnet = "0x80B98d3aa09ffff255c3ba4A241111Ff1262F045"
 const USDFCAddressCalibnet = "0xb3042734b608a1B16e9e86B374A3f3e389B4cDf0"
+
+// Bundled FWSS state view addresses from @filoz/synapse-core/chains. Used to
+// avoid an eth_call to viewContractAddress() on well-known networks.
+const (
+	fwssViewAddressMainnet  = "0xdDd8F083a3fe9C66547D46bee24e5AaF56BCa0ab"
+	fwssViewAddressCalibnet = "0x9BF9e67e83EC8613883FDdDec4D3b38AEE937177"
+)
+
+func knownFWSSViewAddress(serviceAddr common.Address) (common.Address, bool) {
+	// Addresses set through SetAddresses replace the build-type defaults, and
+	// these view addresses belong to those defaults; the caller then asks the
+	// service contract for its view instead.
+	if configured.Load() != nil {
+		return common.Address{}, false
+	}
+	fwssService := ContractAddresses().AllowedPublicRecordKeepers.FWSService
+	if !strings.EqualFold(serviceAddr.Hex(), fwssService.Hex()) {
+		return common.Address{}, false
+	}
+	switch build.BuildType {
+	case build.BuildMainnet:
+		return common.HexToAddress(fwssViewAddressMainnet), true
+	case build.BuildCalibnet:
+		return common.HexToAddress(fwssViewAddressCalibnet), true
+	default:
+		return common.Address{}, false
+	}
+}
 
 func USDFCAddress() (common.Address, error) {
 	if c := configured.Load(); c != nil {

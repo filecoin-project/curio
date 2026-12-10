@@ -19,14 +19,13 @@ import (
 	"github.com/filecoin-project/go-state-types/abi"
 	"github.com/filecoin-project/go-state-types/big"
 
+	"github.com/filecoin-project/curio/lib/curiochain"
 	"github.com/filecoin-project/curio/lib/paths"
 	"github.com/filecoin-project/curio/lib/storiface"
 
 	"github.com/filecoin-project/lotus/chain/actors/builtin/miner"
 	"github.com/filecoin-project/lotus/chain/types"
 )
-
-const verifiedPowerGainMul = 9
 
 // SectorPartitionState contains the sector's state within its assigned deadline/partition
 type SectorPartitionState struct {
@@ -58,7 +57,7 @@ type SectorInfo struct {
 	CommitMsg          string
 	ActivationEpoch    abi.ChainEpoch
 	ExpirationEpoch    *int64
-	DealWeight         string
+	QAPower            string
 	Deadline           *int64
 	Partition          *int64
 	UnsealedCid        string
@@ -764,18 +763,9 @@ func (a *PoRep) SectorInfo(ctx context.Context, sp string, intid int64) (*Sector
 	}
 
 	if onChainInfo != nil {
-		dw, vp := .0, .0
-		dealWeight := "CC"
-		{
-			rdw := big.Add(onChainInfo.DealWeight, onChainInfo.VerifiedDealWeight)
-			dw = float64(big.Div(rdw, big.NewInt(int64(onChainInfo.Expiration-onChainInfo.PowerBaseEpoch))).Uint64())
-			vp = float64(big.Div(big.Mul(onChainInfo.VerifiedDealWeight, big.NewInt(verifiedPowerGainMul)), big.NewInt(int64(onChainInfo.Expiration-onChainInfo.PowerBaseEpoch))).Uint64())
-			if vp > 0 {
-				dw = vp
-			}
-			if dw > 0 {
-				dealWeight = units.BytesSize(dw)
-			}
+		qaPower, err := curiochain.SectorQAPower(onChainInfo)
+		if err != nil {
+			return nil, xerrors.Errorf("getting sector power: %w", err)
 		}
 
 		if si.Deadline == nil || si.Partition == nil {
@@ -794,7 +784,7 @@ func (a *PoRep) SectorInfo(ctx context.Context, sp string, intid int64) (*Sector
 		if si.ExpirationEpoch == nil || *si.ExpirationEpoch != expr {
 			si.ExpirationEpoch = &expr
 		}
-		si.DealWeight = dealWeight
+		si.QAPower = units.BytesSize(float64(qaPower.Uint64()))
 
 		// Populate on-chain comparison fields
 		si.OnChain = true
@@ -1704,12 +1694,13 @@ type SectorExpManagerPreset struct {
 	TopUpCountLowWaterMark  *int64 `json:"top_up_count_low_water_mark" db:"top_up_count_low_water_mark"`
 	TopUpCountHighWaterMark *int64 `json:"top_up_count_high_water_mark" db:"top_up_count_high_water_mark"`
 	CC                      *bool  `json:"cc" db:"cc"`
-	DropClaims              bool   `json:"drop_claims" db:"drop_claims"`
 }
 
 func (a *PoRep) SectorExpManagerPresets(ctx context.Context) ([]SectorExpManagerPreset, error) {
 	var presets []SectorExpManagerPreset
-	err := a.Deps.DB.Select(ctx, &presets, `SELECT * FROM sectors_exp_manager_presets ORDER BY name`)
+	err := a.Deps.DB.Select(ctx, &presets, `SELECT name, action_type, info_bucket_above_days, info_bucket_below_days,
+		target_expiration_days, max_candidate_days, top_up_count_low_water_mark,
+		top_up_count_high_water_mark, cc FROM sectors_exp_manager_presets ORDER BY name`)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to query sector expiration manager presets: %w", err)
 	}
@@ -1721,11 +1712,11 @@ func (a *PoRep) SectorExpManagerPresetAdd(ctx context.Context, preset SectorExpM
 		INSERT INTO sectors_exp_manager_presets 
 		(name, action_type, info_bucket_above_days, info_bucket_below_days, 
 		 target_expiration_days, max_candidate_days, 
-		 top_up_count_low_water_mark, top_up_count_high_water_mark, cc, drop_claims)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		 top_up_count_low_water_mark, top_up_count_high_water_mark, cc)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		preset.Name, preset.ActionType, preset.InfoBucketAboveDays, preset.InfoBucketBelowDays,
 		preset.TargetExpirationDays, preset.MaxCandidateDays,
-		preset.TopUpCountLowWaterMark, preset.TopUpCountHighWaterMark, preset.CC, preset.DropClaims)
+		preset.TopUpCountLowWaterMark, preset.TopUpCountHighWaterMark, preset.CC)
 	if err != nil {
 		return xerrors.Errorf("failed to add sector expiration manager preset: %w", err)
 	}
@@ -1738,11 +1729,11 @@ func (a *PoRep) SectorExpManagerPresetUpdate(ctx context.Context, preset SectorE
 		SET action_type = $2, info_bucket_above_days = $3, info_bucket_below_days = $4,
 		    target_expiration_days = $5, max_candidate_days = $6,
 		    top_up_count_low_water_mark = $7, top_up_count_high_water_mark = $8, 
-		    cc = $9, drop_claims = $10
+		    cc = $9
 		WHERE name = $1`,
 		preset.Name, preset.ActionType, preset.InfoBucketAboveDays, preset.InfoBucketBelowDays,
 		preset.TargetExpirationDays, preset.MaxCandidateDays,
-		preset.TopUpCountLowWaterMark, preset.TopUpCountHighWaterMark, preset.CC, preset.DropClaims)
+		preset.TopUpCountLowWaterMark, preset.TopUpCountHighWaterMark, preset.CC)
 	if err != nil {
 		return xerrors.Errorf("failed to update sector expiration manager preset: %w", err)
 	}

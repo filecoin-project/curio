@@ -93,7 +93,7 @@ func (I *IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwned
 	}
 
 	if len(tasks) == 0 {
-		// orphans are normal actually
+		// orphans are actually normal
 		return true, nil
 	}
 	if len(tasks) != 1 {
@@ -524,6 +524,7 @@ func (I *IPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTaskFun
 												FROM piece_cleanup
 												WHERE after_cleanup = TRUE
 												  AND complete = FALSE
+												  AND pdp = FALSE
 											)
 											SELECT *
 											FROM unioned

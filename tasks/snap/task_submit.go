@@ -14,7 +14,6 @@ import (
 	logging "github.com/ipfs/go-log/v2"
 	"go.opencensus.io/stats"
 	"go.opencensus.io/tag"
-	"go.uber.org/multierr"
 	"golang.org/x/exp/maps"
 	"golang.org/x/xerrors"
 
@@ -23,7 +22,6 @@ import (
 	"github.com/filecoin-project/go-state-types/big"
 	"github.com/filecoin-project/go-state-types/builtin"
 	miner13 "github.com/filecoin-project/go-state-types/builtin/v13/miner"
-	verifregtypes9 "github.com/filecoin-project/go-state-types/builtin/v9/verifreg"
 	"github.com/filecoin-project/go-state-types/dline"
 	"github.com/filecoin-project/go-state-types/exitcode"
 
@@ -36,7 +34,6 @@ import (
 	"github.com/filecoin-project/curio/lib/multictladdr"
 	"github.com/filecoin-project/curio/lib/passcall"
 	"github.com/filecoin-project/curio/tasks/message"
-	"github.com/filecoin-project/curio/tasks/seal"
 	"github.com/filecoin-project/curio/tasks/tasknames"
 
 	"github.com/filecoin-project/lotus/api"
@@ -50,7 +47,6 @@ var ImmutableSubmitGate = abi.ChainEpoch(2) // don't submit more than 2 minutes 
 
 type SubmitTaskNodeAPI interface {
 	StateSectorPartition(ctx context.Context, maddr address.Address, sectorNumber abi.SectorNumber, tsk types.TipSetKey) (*miner.SectorLocation, error)
-	StateGetAllocation(ctx context.Context, clientAddr address.Address, allocationId verifregtypes9.AllocationId, tsk types.TipSetKey) (*verifregtypes9.Allocation, error)
 	ChainHead(ctx context.Context) (*types.TipSet, error)
 
 	WalletBalance(context.Context, address.Address) (types.BigInt, error)
@@ -176,7 +172,7 @@ func (s *SubmitTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwn
 		return false, xerrors.Errorf("getting chain head: %w", err)
 	}
 
-	mi, err := s.api.StateMinerInfo(ctx, maddr, types.EmptyTSK)
+	mi, err := s.api.StateMinerInfo(ctx, maddr, ts.Key())
 	if err != nil {
 		return false, xerrors.Errorf("getting miner info: %w", err)
 	}
@@ -220,11 +216,9 @@ func (s *SubmitTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwn
 
 		var pieces []struct {
 			Manifest json.RawMessage `db:"direct_piece_activation_manifest"`
-			Size     int64           `db:"piece_size"`
-			Start    int64           `db:"direct_start_epoch"`
 		}
 		err = s.db.Select(ctx, &pieces, `
-		SELECT direct_piece_activation_manifest, piece_size, direct_start_epoch
+		SELECT direct_piece_activation_manifest
 		FROM sectors_snap_initial_pieces
 		WHERE sp_id = $1 AND sector_number = $2 ORDER BY piece_index ASC`, update.SpID, update.SectorNumber)
 		if err != nil {
@@ -262,7 +256,7 @@ func (s *SubmitTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwn
 			continue // Skip this sector
 		}
 
-		sl, err := s.api.StateSectorPartition(ctx, maddr, snum, types.EmptyTSK)
+		sl, err := s.api.StateSectorPartition(ctx, maddr, snum, ts.Key())
 		if err != nil {
 			return false, xerrors.Errorf("getting sector location: %w", err)
 		}
@@ -309,39 +303,15 @@ func (s *SubmitTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwn
 
 		// Process pieces, prepare PAMs
 		pams := make([]miner.PieceActivationManifest, 0, len(pieces))
-		var verifiedSize int64
-		pieceCheckFailed := false
 		for _, piece := range pieces {
 			var pam *miner.PieceActivationManifest
 			err = json.Unmarshal(piece.Manifest, &pam)
 			if err != nil {
 				return false, xerrors.Errorf("marshalling json to PieceManifest: %w", err)
 			}
-			unrecoverable, err := seal.AllocationCheck(ctx, s.api, pam, onChainInfo.Expiration, abi.ActorID(update.SpID), ts)
-			if err != nil {
-				if unrecoverable {
-					_, err2 := s.db.Exec(ctx, `UPDATE sectors_snap_pipeline SET 
-                                 failed = TRUE, failed_at = NOW(), failed_reason = 'alloc-check', failed_reason_msg = $1,
-                                 task_id_submit = NULL, after_submit = FALSE
-                             WHERE sp_id = $2 AND sector_number = $3`, err.Error(), update.SpID, update.SectorNumber)
-
-					log.Errorw("allocation check failed with an unrecoverable issue", "sp", update.SpID, "sector", update.SectorNumber, "err", err)
-					return true, xerrors.Errorf("allocation check failed with an unrecoverable issue: %w", multierr.Combine(err, err2))
-				}
-
-				pieceCheckFailed = true
-				break
-			}
-
-			if pam.VerifiedAllocationKey != nil {
-				verifiedSize += piece.Size
-			}
+			pam.VerifiedAllocationKey = nil
 
 			pams = append(pams, *pam)
-		}
-
-		if pieceCheckFailed {
-			continue // Skip this sector
 		}
 
 		newSealedCID, err := cid.Parse(update.UpdateSealedCID)
@@ -358,23 +328,10 @@ func (s *SubmitTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwn
 			unsealed: newUnsealedCID,
 		}
 
-		ssize, err := onChainInfo.SealProof.SectorSize()
+		secCollateral, err := s.calculateSectorCollateral(ctx, onChainInfo, ts)
 		if err != nil {
-			return false, xerrors.Errorf("getting sector size: %w", err)
+			return false, err
 		}
-
-		duration := onChainInfo.Expiration - ts.Height()
-
-		secCollateral, err := s.api.StateMinerInitialPledgeForSector(ctx, duration, ssize, uint64(verifiedSize), ts.Key())
-		if err != nil {
-			return false, xerrors.Errorf("calculating pledge: %w", err)
-		}
-
-		secCollateral = big.Sub(secCollateral, onChainInfo.InitialPledge)
-		if secCollateral.LessThan(big.Zero()) {
-			secCollateral = big.Zero()
-		}
-
 		collateral = big.Add(collateral, secCollateral)
 
 		// Prepare params
@@ -402,11 +359,9 @@ func (s *SubmitTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwn
 		if s.cfg.DisableCollateralFallback {
 			collateral = big.Zero()
 		}
-		balance, err := s.api.StateMinerAvailableBalance(ctx, maddr, types.EmptyTSK)
+		balance, err := s.api.StateMinerAvailableBalance(ctx, maddr, ts.Key())
 		if err != nil {
-			if err != nil {
-				return false, xerrors.Errorf("getting miner balance: %w", err)
-			}
+			return false, xerrors.Errorf("getting miner balance: %w", err)
 		}
 		collateral = big.Sub(collateral, balance)
 		if collateral.LessThan(big.Zero()) {
@@ -460,6 +415,31 @@ func (s *SubmitTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwn
 	}
 
 	return true, nil
+}
+
+// calculateSectorCollateral estimates the pledge increase for a sector with valid on-chain power metadata.
+func (s *SubmitTask) calculateSectorCollateral(ctx context.Context, onChainInfo *miner.SectorOnChainInfo, ts *types.TipSet) (abi.TokenAmount, error) {
+	ssize, err := onChainInfo.SealProof.SectorSize()
+	if err != nil {
+		return big.Zero(), xerrors.Errorf("getting sector size: %w", err)
+	}
+
+	if miner.SectorIsFullQaPower(onChainInfo) {
+		return big.Zero(), nil
+	}
+
+	estimate, err := s.api.StateMinerInitialPledgeForSector(ctx, onChainInfo.Expiration-ts.Height(), ssize, uint64(ssize), ts.Key())
+	if err != nil {
+		return big.Zero(), xerrors.Errorf("calculating pledge: %w", err)
+	}
+
+	// The API floors its 110% estimate; round up when removing that buffer to recover the pledge.
+	scaled := big.Mul(estimate, big.NewInt(100))
+	pledge := big.Div(big.Add(scaled, big.NewInt(109)), big.NewInt(110))
+	delta := big.Max(big.Sub(pledge, onChainInfo.InitialPledge), big.Zero())
+
+	// Apply 10% headroom only to the additional pledge.
+	return big.Div(big.Mul(delta, big.NewInt(110)), big.NewInt(100)), nil
 }
 
 func (s *SubmitTask) transferUpdatedSectorData(ctx context.Context, spID int64, transferMap map[int64]*updateCids, mcid cid.Cid) error {

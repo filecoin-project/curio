@@ -40,6 +40,8 @@ import (
 	"github.com/filecoin-project/curio/lib/curiochain"
 	"github.com/filecoin-project/curio/lib/ethchain"
 	harmonypeerhttp "github.com/filecoin-project/curio/lib/harmony_peer_http"
+	"github.com/filecoin-project/curio/lib/hashfolder"
+	"github.com/filecoin-project/curio/lib/keysmith"
 	"github.com/filecoin-project/curio/lib/lazy"
 	"github.com/filecoin-project/curio/lib/multictladdr"
 	"github.com/filecoin-project/curio/lib/paths"
@@ -179,6 +181,7 @@ type Deps struct {
 	EthSender         *message.SenderETH // set when PDP ETH send task is registered; nil otherwise
 	PeerHTTP          *harmonypeerhttp.PeerHTTP
 	WakeDealPoller    func()
+	HashSpaces        *hashfolder.Cluster // set when PDP is enabled; nil otherwise
 }
 
 const (
@@ -216,31 +219,8 @@ func (deps *Deps) PopulateRemainingDeps(ctx context.Context, cctx *cli.Context, 
 
 	log.Debugw("config", "config", deps.Cfg)
 
-	// Wire SSRF policy override from config so that all nil-policy callers
-	// (deal data fetchers, proposal validators) pick up the operator settings.
-	applySSRFOverride := func() {
-		disabled := deps.Cfg.Ingest.DisableSSRFProtection.Get()
-		hosts := deps.Cfg.Ingest.SSRFAllowedHosts.Get()
-		if !disabled && len(hosts) == 0 {
-			robusthttp.SetGlobalSSRFOverride(nil)
-			return
-		}
-		robusthttp.SetGlobalSSRFOverride(&robusthttp.SSRFPolicy{
-			Disabled:            disabled,
-			AllowLoopbackIPs:    disabled,
-			AllowLocalHostnames: disabled,
-			AllowPrivateIPs:     disabled,
-			AllowedHosts:        hosts,
-		})
-		if disabled {
-			log.Warnw("SSRF protection is disabled — do not use in production")
-		} else {
-			log.Infow("SSRF allowed hosts configured", "hosts", hosts)
-		}
-	}
-	applySSRFOverride()
-	deps.Cfg.Ingest.DisableSSRFProtection.OnChange(applySSRFOverride)
-	deps.Cfg.Ingest.SSRFAllowedHosts.OnChange(applySSRFOverride)
+	ConfigureSSRF(deps.Cfg.Ingest)
+	ConfigurePrivateDatasetRepair(deps.Cfg.HTTP)
 
 	if deps.As == nil {
 		deps.As, err = multictladdr.AddressSelector(deps.Cfg.Addresses)()
@@ -418,6 +398,51 @@ Get it with: jq .PrivateKey ~/.lotus-miner/keystore/MF2XI2BNNJ3XILLQOJUXMYLUMU`,
 	return nil
 }
 
+// ConfigureSSRF applies the ingest policy and keeps it updated as config changes.
+func ConfigureSSRF(ingest config.CurioIngestConfig) {
+	// Wire SSRF policy override from config so that all nil-policy callers
+	// (deal data fetchers, proposal validators) pick up the operator settings.
+	applySSRFOverride := func() {
+		disabled := ingest.DisableSSRFProtection.Get()
+		hosts := ingest.SSRFAllowedHosts.Get()
+		if !disabled && len(hosts) == 0 {
+			robusthttp.SetGlobalSSRFOverride(nil)
+			return
+		}
+		robusthttp.SetGlobalSSRFOverride(&robusthttp.SSRFPolicy{
+			Disabled:            disabled,
+			AllowLoopbackIPs:    disabled,
+			AllowLocalHostnames: disabled,
+			AllowPrivateIPs:     disabled,
+			AllowedHosts:        hosts,
+		})
+		if disabled {
+			log.Warnw("SSRF protection is disabled — do not use in production")
+		} else {
+			log.Infow("SSRF allowed hosts configured", "hosts", hosts)
+		}
+	}
+	applySSRFOverride()
+	ingest.DisableSSRFProtection.OnChange(applySSRFOverride)
+	ingest.SSRFAllowedHosts.OnChange(applySSRFOverride)
+}
+
+// ConfigurePrivateDatasetRepair applies the dealbot-grant setting and keeps it updated.
+func ConfigurePrivateDatasetRepair(http config.HTTPConfig) {
+	if http.PrivateDatasetRepair == nil {
+		return
+	}
+	apply := func() {
+		allow := http.PrivateDatasetRepair.Get()
+		keysmith.SetPrivateDatasetRepair(allow)
+		if !allow {
+			log.Warnw("dealbot grants are limited to pieces that wallet owns")
+		}
+	}
+	apply()
+	http.PrivateDatasetRepair.OnChange(apply)
+}
+
 func LoadConfigWithUpgrades(text string, curioConfigWithDefaults *config.CurioConfig) (toml.MetaData, error) {
 	return config.LoadConfigWithUpgrades(text, curioConfigWithDefaults)
 }
@@ -500,7 +525,7 @@ func updateBaseLayer(ctx context.Context, db *harmonydb.DB) error {
 		}
 
 		// Save the updated base with merged comments
-		_, err = tx.Exec("UPDATE harmony_config SET config=$1 WHERE title='base'", finalConfig)
+		_, err = tx.Exec("UPDATE harmony_config SET config=$1, timestamp=NOW() WHERE title='base'", finalConfig)
 		if err != nil {
 			return false, xerrors.Errorf("cannot update base config: %w", err)
 		}
@@ -740,7 +765,7 @@ func CreateMinerConfig(ctx context.Context, full CreateMinerConfigChainAPI, db *
 	if err != nil {
 		return xerrors.Errorf("cannot interpret config: %w", err)
 	}
-	_, err = db.Exec(ctx, "UPDATE harmony_config SET config=$1 WHERE title='base'", string(cb))
+	_, err = db.Exec(ctx, "UPDATE harmony_config SET config=$1, timestamp=NOW() WHERE title='base'", string(cb))
 	if err != nil {
 		return xerrors.Errorf("cannot update base config: %w", err)
 	}

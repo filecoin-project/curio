@@ -33,6 +33,8 @@ import (
 var SlowPoStCheckThreshold = 45 * time.Second
 var LocalSinfoTTL = 30 * time.Second
 
+const STORAGE_REPORT_INTERVAL = 5 * time.Minute
+
 var ParallelDeclare = 5
 
 func init() {
@@ -84,6 +86,9 @@ type Local struct {
 	paths map[storiface.ID]*path
 
 	localLk sync.RWMutex
+
+	healthReportTrigger chan struct{}
+	healthReportPending atomic.Bool
 }
 
 type sectorFile struct {
@@ -255,6 +260,7 @@ func (p *path) sectorPath(sid abi.SectorID, fileType storiface.SectorFileType) s
 // The random order should tend toward less disk activity than purely-parallel searching.
 func (st *Local) ExistingLocalFile(sid abi.SectorID, ft storiface.SectorFileType) (string, bool) {
 	candidates := make([]string, 0, len(st.paths))
+	tooMany := false
 	st.localLk.RLock()
 	for _, p := range st.paths {
 		if p.Local == "" || !ft.Allowed(p.AllowTypes, p.DenyTypes) {
@@ -262,10 +268,14 @@ func (st *Local) ExistingLocalFile(sid abi.SectorID, ft storiface.SectorFileType
 		}
 		candidates = append(candidates, p.sectorPath(sid, ft))
 		if len(candidates) >= 5 {
-			return "", false // this is no fast path, return false
+			tooMany = true
+			break
 		}
 	}
 	st.localLk.RUnlock()
+	if tooMany {
+		return "", false // too many roots for a stat fast path
+	}
 	for _, spath := range candidates {
 		// Worst= O(Log(dirLength)) which should be very fast for most cases.
 		if fi, err := os.Stat(spath); err == nil && !fi.IsDir() {
@@ -300,6 +310,8 @@ func NewLocal(ctx context.Context, ls LocalStorage, index SectorIndex, url strin
 		url:          url,
 
 		paths: map[storiface.ID]*path{},
+
+		healthReportTrigger: make(chan struct{}, 1),
 	}
 
 	localPathPublisher.Store(new(func() any {
@@ -500,7 +512,7 @@ func (st *Local) open(ctx context.Context) error {
 	declareCtr := declareCounter.Load() - startCtr
 	log.Infof("declared %d sectors in %s, %d/s", declareCtr, time.Since(startTime), int(float64(declareCtr)/time.Since(startTime).Seconds()))
 
-	go st.reportHealth(ctx)
+	go st.refreshHealth(ctx)
 
 	go st.startPeriodicRedeclare(ctx)
 
@@ -629,13 +641,16 @@ func (st *Local) declareSectors(ctx context.Context, p string, id storiface.ID, 
 		}
 
 		for _, ent := range ents {
-			if ent.Name() == FetchTempSubdir {
+			info, err := ent.Info()
+			if err != nil {
+				log.Warnw("skipping unreadable storage entry", "path", p, "type", t, "name", ent.Name(), "err", err)
 				continue
 			}
 
-			sid, err := storiface.ParseSectorID(ent.Name())
-			if err != nil {
-				return xerrors.Errorf("parse sector id %s: %w", ent.Name(), err)
+			sid, ok := declareableSectorEntry(ent.Name(), t, info)
+			if !ok {
+				log.Warnw("skipping unreadable storage entry", "path", p, "type", t, "name", ent.Name(), "info", info)
+				continue
 			}
 
 			delete(indexed, storiface.Decl{
@@ -674,7 +689,32 @@ func (st *Local) declareSectors(ctx context.Context, p string, id storiface.ID, 
 
 	return nil
 }
-func (st *Local) reportHealth(ctx context.Context) {
+
+func declareableSectorEntry(name string, t storiface.SectorFileType, info os.FileInfo) (abi.SectorID, bool) {
+	if name == FetchTempSubdir || strings.HasSuffix(name, storiface.TempSuffix) {
+		return abi.SectorID{}, false
+	}
+
+	sid, err := storiface.ParseSectorID(name)
+	if err != nil {
+		return abi.SectorID{}, false
+	}
+
+	if t.IsDirectory() {
+		if !info.IsDir() {
+			return abi.SectorID{}, false
+		}
+		return sid, true
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return abi.SectorID{}, false
+	}
+	return sid, true
+}
+
+func (st *Local) refreshHealth(ctx context.Context) {
+	go st.reportHealth(ctx)
+
 	// randomize interval by ~10%
 	interval := (HeartbeatInterval*100_000 + time.Duration(rand.Int63n(10_000))) / 100_000
 
@@ -684,13 +724,36 @@ func (st *Local) reportHealth(ctx context.Context) {
 	for {
 		select {
 		case <-timer.C:
-			st.reportStorage(ctx)
+			st.triggerReportStorage()
 			// Update interval for next iteration (randomize again)
 			interval = (HeartbeatInterval*100_000 + time.Duration(rand.Int63n(10_000))) / 100_000
 			timer.Reset(interval)
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+func (st *Local) reportHealth(ctx context.Context) {
+	for {
+		select {
+		case <-st.healthReportTrigger:
+			select {
+			case <-time.After(STORAGE_REPORT_INTERVAL):
+			case <-ctx.Done():
+				return
+			}
+			st.reportStorage(ctx)
+			st.healthReportPending.Store(false)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (st *Local) triggerReportStorage() {
+	if st.healthReportPending.CompareAndSwap(false, true) {
+		st.healthReportTrigger <- struct{}{}
 	}
 }
 
@@ -1103,7 +1166,7 @@ func (st *Local) removeSector(ctx context.Context, sid abi.SectorID, typ storifa
 		log.Errorf("removing sector (%v) from %s: %+v", sid, spath, err)
 	}
 
-	st.reportStorage(ctx) // report freed space
+	st.triggerReportStorage()
 
 	return nil
 }
@@ -1174,7 +1237,7 @@ func (st *Local) MoveStorage(ctx context.Context, s storiface.SectorRef, types s
 		}
 	}
 
-	st.reportStorage(ctx) // report space use changes
+	st.triggerReportStorage()
 
 	return nil
 }

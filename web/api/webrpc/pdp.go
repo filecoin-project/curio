@@ -364,8 +364,12 @@ type FSPDPOffering struct {
 	MinProvingPeriodInEpochs int64  `json:"min_proving_period"`
 	Location                 string `json:"location"`
 	PaymentTokenAddress      string `json:"payment_token_address"`
-	CapacityTiB              int64  `json:"capacity_tib"`
+	CapacityGiB              int64  `json:"capacity_gib"`
+	ContactEmail             string `json:"contact_email"`
 }
+
+// fsMinCapacityGiB is the smallest storage capacity a provider can advertise.
+const fsMinCapacityGiB = 100
 
 // capabilitiesToOffering converts contract capabilities to FSPDPOffering and remaining custom capabilities
 func capabilitiesToOffering(keys []string, values [][]byte) (*FSPDPOffering, map[string]string) {
@@ -399,8 +403,14 @@ func capabilitiesToOffering(keys []string, values [][]byte) (*FSPDPOffering, map
 			offering.Location = string(value)
 		case contract.CapPaymentToken:
 			offering.PaymentTokenAddress = contract.DecodeAddressCapability(value).Hex()
+		case contract.CapCapacityGiB:
+			offering.CapacityGiB = new(big.Int).SetBytes(value).Int64()
 		case contract.CapCapacityTiB:
-			offering.CapacityTiB = new(big.Int).SetBytes(value).Int64()
+			if offering.CapacityGiB == 0 { // capacityGiB wins if both are present
+				offering.CapacityGiB = new(big.Int).SetBytes(value).Int64() * 1024
+			}
+		case contract.CapContactEmail:
+			offering.ContactEmail = string(value)
 		default:
 			// Custom capability - encode for safe round-trip through JSON/browser
 			customCaps[key] = contract.EncodeCapabilityForDisplay(value)
@@ -497,7 +507,61 @@ func (a *WebRPC) FSRegistryStatus(ctx context.Context) (*FSRegistryStatus, error
 	}, nil
 }
 
-func (a *WebRPC) FSRegister(ctx context.Context, name, description, location string, capacityTiB int64) error {
+// validateContactEmail checks an optional contact email for on-chain capability limits.
+// Empty input is allowed and returns "". Non-empty values must be at most 128 bytes,
+// contain one @, and have no spaces.
+func validateContactEmail(contactEmail string) (string, error) {
+	email := strings.TrimSpace(contactEmail)
+	if email == "" {
+		return "", nil
+	}
+	if len(email) > 128 {
+		return "", fmt.Errorf("contact email cannot be longer than 128 characters")
+	}
+	if strings.ContainsAny(email, " \t\r\n") {
+		return "", fmt.Errorf("contact email cannot contain spaces")
+	}
+	at := strings.IndexByte(email, '@')
+	if at <= 0 || at != strings.LastIndexByte(email, '@') || at == len(email)-1 {
+		return "", fmt.Errorf("contact email must contain a single @ with local and domain parts")
+	}
+	return email, nil
+}
+
+func (a *WebRPC) FSRegister(ctx context.Context, name, description, location string, capacityGiB int64, contactEmail string) error {
+	return a.fsRegister(ctx, name, description, location, capacityGiB, contactEmail, common.Address{})
+}
+
+// FSRegisterWithPayee registers the local PDP worker with a separate payee address.
+func (a *WebRPC) FSRegisterWithPayee(ctx context.Context, name, description, location string, capacityGiB int64, contactEmail, payeeAddress string) error {
+	payee, err := parseExternalPayeeAddress(payeeAddress)
+	if err != nil {
+		return err
+	}
+	return a.fsRegister(ctx, name, description, location, capacityGiB, contactEmail, payee)
+}
+
+// parseExternalPayeeAddress validates the public address provided during registration.
+func parseExternalPayeeAddress(input string) (common.Address, error) {
+	input = strings.TrimSpace(input)
+	if !strings.HasPrefix(input, "0x") || !common.IsHexAddress(input) {
+		return common.Address{}, fmt.Errorf("enter a valid 0x payee wallet address")
+	}
+
+	payee := common.HexToAddress(input)
+	if payee == (common.Address{}) {
+		return common.Address{}, fmt.Errorf("payee wallet address cannot be zero")
+	}
+	hex := input[2:]
+	if hex != strings.ToLower(hex) && hex != strings.ToUpper(hex) && input != payee.Hex() {
+		return common.Address{}, fmt.Errorf("payee wallet address checksum is invalid")
+	}
+	return payee, nil
+}
+
+// fsRegister validates the offering and submits registration. A zero payee
+// selects the local worker and is reserved for the single-wallet RPC.
+func (a *WebRPC) fsRegister(ctx context.Context, name, description, location string, capacityGiB int64, contactEmail string, payee common.Address) error {
 	if name == "" {
 		return fmt.Errorf("name cannot be empty")
 	}
@@ -517,13 +581,21 @@ func (a *WebRPC) FSRegister(ctx context.Context, name, description, location str
 		return xerrors.Errorf("location must be less than 128 characters")
 	}
 
-	if capacityTiB <= 0 {
-		return xerrors.Errorf("storage capacity must be greater than 0 TiB")
+	if capacityGiB < fsMinCapacityGiB {
+		return xerrors.Errorf("storage capacity must be at least %d GiB", fsMinCapacityGiB)
+	}
+
+	contactEmail, err := validateContactEmail(contactEmail)
+	if err != nil {
+		return err
 	}
 
 	pdpAddress, err := a.getPDPAddress(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get PDP address: %w", err)
+	}
+	if payee == pdpAddress && payee != (common.Address{}) {
+		return fmt.Errorf("external payee wallet address must differ from the PDP worker address")
 	}
 
 	eclient, err := a.Deps.EthClient.Val()
@@ -583,10 +655,11 @@ func (a *WebRPC) FSRegister(ctx context.Context, name, description, location str
 		MinProvingPeriodInEpochs: big.NewInt(1440),              // 12 hours
 		Location:                 location,
 		PaymentTokenAddress:      tokenAddress,
-		CapacityTiB:              big.NewInt(capacityTiB),
+		CapacityGiB:              big.NewInt(capacityGiB),
+		ContactEmail:             contactEmail,
 	}
 
-	err = contract.FSRegister(ctx, a.Deps.DB, eclient, name, description, offering, nil)
+	err = contract.FSRegisterWithPayee(ctx, a.Deps.DB, eclient, payee, name, description, offering, nil)
 	if err != nil {
 		return xerrors.Errorf("failed to register storage provider with service contract: %w", err)
 	}
@@ -667,8 +740,16 @@ func (a *WebRPC) FSUpdatePDP(ctx context.Context, pdpOffering *FSPDPOffering, ca
 		return fmt.Errorf("location cannot be longer than 128 characters")
 	}
 
-	if pdpOffering.CapacityTiB <= 0 {
-		return fmt.Errorf("storage capacity must be greater than 0 TiB")
+	if pdpOffering.CapacityGiB < fsMinCapacityGiB {
+		return fmt.Errorf("storage capacity must be at least %d GiB", fsMinCapacityGiB)
+	}
+
+	contactEmail, err := validateContactEmail(pdpOffering.ContactEmail)
+	if err != nil {
+		return err
+	}
+	if capabilities != nil {
+		delete(capabilities, contract.CapContactEmail)
 	}
 
 	pdpAddress, err := a.getPDPAddress(ctx)
@@ -721,7 +802,8 @@ func (a *WebRPC) FSUpdatePDP(ctx context.Context, pdpOffering *FSPDPOffering, ca
 	currentOffering, _ := capabilitiesToOffering(providerWithProduct.Product.CapabilityKeys, providerWithProduct.ProductCapabilityValues)
 	currentOffering.ServiceURL = pdpOffering.ServiceURL
 	currentOffering.Location = pdpOffering.Location
-	currentOffering.CapacityTiB = pdpOffering.CapacityTiB
+	currentOffering.CapacityGiB = pdpOffering.CapacityGiB
+	currentOffering.ContactEmail = contactEmail
 
 	if currentOffering.MinPieceSizeInBytes < 127 {
 		return fmt.Errorf("minimum piece size must be at least 127 bytes")
@@ -771,7 +853,8 @@ func (a *WebRPC) FSUpdatePDP(ctx context.Context, pdpOffering *FSPDPOffering, ca
 		MinProvingPeriodInEpochs: big.NewInt(currentOffering.MinProvingPeriodInEpochs),
 		Location:                 currentOffering.Location,
 		PaymentTokenAddress:      tokenAddress,
-		CapacityTiB:              big.NewInt(currentOffering.CapacityTiB),
+		CapacityGiB:              big.NewInt(currentOffering.CapacityGiB),
+		ContactEmail:             currentOffering.ContactEmail,
 	}
 
 	hash, err := contract.FSUpdatePDPService(ctx, a.Deps.DB, eclient, offering, capabilities)

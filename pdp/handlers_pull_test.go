@@ -3,6 +3,7 @@ package pdp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/snadrus/must"
 	"github.com/stretchr/testify/require"
+
+	commcid "github.com/filecoin-project/go-fil-commcid"
 )
 
 // mockPullStore implements PullStore for testing
@@ -55,13 +58,18 @@ func (m *mockPullStore) GetPullStatus(ctx context.Context, pullID int64) ([]Pull
 	if m.pullPieces != nil {
 		return m.pullPieces, nil
 	}
-	pieces := make([]PullPieceStatus, len(m.createdPieces))
-	for i, piece := range m.createdPieces {
+	pieces := make([]PullPieceStatus, 0, len(m.createdPieces))
+	seen := map[string]struct{}{}
+	for _, piece := range m.createdPieces {
 		info, err := PieceCidV2FromV1(piece.CidV1, piece.RawSize)
 		if err != nil {
 			return nil, err
 		}
-		pieces[i] = PullPieceStatus{PieceCid: info.CidV2.String(), Status: PullStatusPending}
+		if _, ok := seen[info.CidV2.String()]; ok {
+			continue
+		}
+		seen[info.CidV2.String()] = struct{}{}
+		pieces = append(pieces, PullPieceStatus{PieceCid: info.CidV2.String(), Status: PullStatusPending})
 	}
 	return pieces, nil
 }
@@ -170,7 +178,7 @@ func testPullPieceStatus(cidV2Str string, status PullStatus) PullPieceStatus {
 }
 
 func TestHandlePull_MethodNotAllowed(t *testing.T) {
-	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil)
+	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/pdp/piece/pull", nil)
 	rec := httptest.NewRecorder()
@@ -181,7 +189,7 @@ func TestHandlePull_MethodNotAllowed(t *testing.T) {
 }
 
 func TestHandlePull_InvalidJSON(t *testing.T) {
-	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil)
+	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/pdp/piece/pull", bytes.NewBufferString("not json"))
 	rec := httptest.NewRecorder()
@@ -193,12 +201,12 @@ func TestHandlePull_InvalidJSON(t *testing.T) {
 }
 
 func TestHandlePull_MissingExtraData(t *testing.T) {
-	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil)
+	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil, nil)
 
 	body := PullRequest{
 		ExtraData: "",
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -212,7 +220,7 @@ func TestHandlePull_MissingExtraData(t *testing.T) {
 }
 
 func TestHandlePull_NoPieces(t *testing.T) {
-	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil)
+	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
@@ -226,17 +234,17 @@ func TestHandlePull_NoPieces(t *testing.T) {
 	handler.HandlePull(rec, req)
 
 	require.Equal(t, http.StatusBadRequest, rec.Code)
-	require.Contains(t, rec.Body.String(), "at least one piece")
+	require.Contains(t, rec.Body.String(), "at least one piece is required")
 }
 
 func TestHandlePull_InvalidSourceURL(t *testing.T) {
-	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil)
+	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "http://example.com/piece/" + testCid1}, // HTTP not HTTPS
+			{PieceCid: testCid1, SourceURLs: []string{"http://example.com/piece/" + testCid1}}, // HTTP not HTTPS
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -252,13 +260,13 @@ func TestHandlePull_InvalidSourceURL(t *testing.T) {
 func TestHandlePull_ValidatorFails(t *testing.T) {
 	store := &mockPullStore{}
 	validator := &mockValidator{shouldPass: false, err: errors.New("contract validation failed")}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -276,14 +284,14 @@ func TestHandlePull_ValidatorFails(t *testing.T) {
 func TestHandlePull_NewRequest_Success(t *testing.T) {
 	store := &mockPullStore{}
 	validator := &mockValidator{shouldPass: true}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
-			{PieceCid: testCid2, SourceURL: "https://example.com/piece/" + testCid2},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
+			{PieceCid: testCid2, SourceURLs: []string{"https://example.com/piece/" + testCid2}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -319,17 +327,96 @@ func TestHandlePull_NewRequest_Success(t *testing.T) {
 	require.True(t, cidSet[testCid2])
 }
 
+func TestHandlePull_GrantBecomesBasicAuthUserinfo(t *testing.T) {
+	store := &mockPullStore{}
+	handler := NewPullHandler(&NullAuth{}, store, &mockValidator{shouldPass: true}, nil, nil)
+
+	token := base64.RawURLEncoding.EncodeToString([]byte("presentation"))
+	own := "https://FOC%20Grant:already@first.example/download/" + testCid1
+	body := PullRequest{
+		ExtraData: testExtraData(t),
+		DataSetId: &testDataSetId,
+		Pieces: []PullPieceRequest{
+			{PieceCid: testCid1, SourceURLs: []string{
+				"https://first.example/download/" + testCid1,
+				own,
+			}},
+		},
+	}
+	bodyBytes := must.One(json.Marshal(body))
+	req := httptest.NewRequest(http.MethodPost, "/pdp/piece/pull", bytes.NewReader(bodyBytes))
+	req.Header.Set("Authorization", "FOC-Grant "+token)
+	rec := httptest.NewRecorder()
+
+	handler.HandlePull(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, store.createdPieces, 2)
+
+	clean, user, err := SplitPullGrantURL(store.createdPieces[0].SourceURL)
+	require.NoError(t, err)
+	require.Equal(t, "https://first.example/download/"+testCid1, clean)
+	require.Equal(t, "FOC Grant", user.Username())
+	pass, ok := user.Password()
+	require.True(t, ok)
+	require.Equal(t, token, pass)
+
+	require.Equal(t, own, store.createdPieces[1].SourceURL)
+}
+
+func TestHandlePull_MultipleSourceURLs(t *testing.T) {
+	store := &mockPullStore{}
+	validator := &mockValidator{shouldPass: true}
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
+
+	body := PullRequest{
+		ExtraData: testExtraData(t),
+		DataSetId: &testDataSetId,
+		Pieces: []PullPieceRequest{
+			{PieceCid: testCid1, SourceURLs: []string{
+				"https://legacy.example/piece/" + testCid1,
+				"https://backup.example/piece/" + testCid1,
+			}},
+			{PieceCid: testCid2, SourceURLs: []string{"https://sp.example.com/piece/" + testCid2}},
+		},
+	}
+	bodyBytes := must.One(json.Marshal(body))
+	req := httptest.NewRequest(http.MethodPost, "/pdp/piece/pull", bytes.NewReader(bodyBytes))
+	rec := httptest.NewRecorder()
+
+	handler.HandlePull(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.True(t, store.createPullCalled)
+	require.Len(t, store.createdPieces, 3)
+
+	got := make([]string, len(store.createdPieces))
+	for i, piece := range store.createdPieces {
+		got[i] = piece.SourceURL
+	}
+	require.Equal(t, []string{
+		"https://legacy.example/piece/" + testCid1,
+		"https://backup.example/piece/" + testCid1,
+		"https://sp.example.com/piece/" + testCid2,
+	}, got)
+	require.Equal(t, []int{0, 1, 0}, []int{
+		store.createdPieces[0].SourceOrder,
+		store.createdPieces[1].SourceOrder,
+		store.createdPieces[2].SourceOrder,
+	})
+}
+
 func TestHandlePull_ExistingDataSetUsesFWSSPayer(t *testing.T) {
 	store := &mockPullStore{}
 	payer := common.HexToAddress("0x2222222222222222222222222222222222222222")
 	validator := &mockValidator{shouldPass: true, payer: payer}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testAddPiecesOnlyExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -346,7 +433,7 @@ func TestHandlePull_ExistingDataSetUsesFWSSPayer(t *testing.T) {
 }
 
 func TestHandlePull_CreateNew_MissingRecordKeeper(t *testing.T) {
-	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil)
+	handler := NewPullHandler(&NullAuth{}, &mockPullStore{}, &mockValidator{shouldPass: true}, nil, nil)
 
 	// dataSetId omitted (nil) requires recordKeeper
 	body := PullRequest{
@@ -354,7 +441,7 @@ func TestHandlePull_CreateNew_MissingRecordKeeper(t *testing.T) {
 		// DataSetId: nil (omitted = create new)
 		// RecordKeeper: nil (missing - should fail)
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -381,14 +468,14 @@ func TestHandlePull_CreateNew_Success(t *testing.T) {
 	store := &mockPullStore{}
 	validator := &mockValidator{shouldPass: true}
 	// Use non-public service auth to test create-new flow without AllowedRecordKeepers restriction
-	handler := NewPullHandler(&privateServiceAuth{}, store, validator, nil)
+	handler := NewPullHandler(&privateServiceAuth{}, store, validator, nil, nil)
 
 	// dataSetId omitted (nil) with recordKeeper = create new dataset
 	body := PullRequest{
 		ExtraData:    testExtraData(t),
 		RecordKeeper: &testRecordKeeper,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -404,6 +491,34 @@ func TestHandlePull_CreateNew_Success(t *testing.T) {
 	require.NotNil(t, store.createdPull)
 	require.Equal(t, uint64(0), store.createdPull.DataSetId) // create-new uses 0
 	require.Equal(t, testRecordKeeper, store.createdPull.RecordKeeper)
+	require.False(t, store.createdPull.ReadRestricted)
+}
+
+func TestHandlePull_CreateNew_Restricted(t *testing.T) {
+	store := &mockPullStore{}
+	validator := &mockValidator{shouldPass: true}
+	handler := NewPullHandler(&privateServiceAuth{}, store, validator, nil, nil)
+
+	payer := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	createPayload := packCreatePayloadWithValues(t, payer, 1, []string{MetadataKeyACL}, []string{DATASET_READ_RESTRICTED})
+	extraData := "0x" + hex.EncodeToString(createPayload)
+	body := PullRequest{
+		ExtraData:    extraData,
+		RecordKeeper: &testRecordKeeper,
+		Pieces: []PullPieceRequest{
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
+		},
+	}
+	bodyBytes := must.One(json.Marshal(body))
+	req := httptest.NewRequest(http.MethodPost, "/pdp/piece/pull", bytes.NewReader(bodyBytes))
+	rec := httptest.NewRecorder()
+
+	handler.HandlePull(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.True(t, store.createPullCalled)
+	require.NotNil(t, store.createdPull)
+	require.True(t, store.createdPull.ReadRestricted)
 }
 
 func TestHandlePull_Idempotent(t *testing.T) {
@@ -416,13 +531,13 @@ func TestHandlePull_Idempotent(t *testing.T) {
 		pullPieces: []PullPieceStatus{testPullPieceStatus(testCid1, PullStatusComplete)},
 	}
 	validator := &mockValidator{shouldPass: true}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -455,15 +570,15 @@ func TestHandlePull_MixedStatuses(t *testing.T) {
 		},
 	}
 	validator := &mockValidator{shouldPass: true}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
-			{PieceCid: testCid2, SourceURL: "https://example.com/piece/" + testCid2},
-			{PieceCid: testCid3, SourceURL: "https://example.com/piece/" + testCid3},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
+			{PieceCid: testCid2, SourceURLs: []string{"https://example.com/piece/" + testCid2}},
+			{PieceCid: testCid3, SourceURLs: []string{"https://example.com/piece/" + testCid3}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -495,13 +610,13 @@ func TestHandlePull_CreateError(t *testing.T) {
 		createError: errors.New("database error"),
 	}
 	validator := &mockValidator{shouldPass: true}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -518,13 +633,13 @@ func TestHandlePull_Backpressure(t *testing.T) {
 		backpressure: &PullBackpressure{RetryAfter: 2 * time.Minute},
 	}
 	validator := &mockValidator{shouldPass: true}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -537,6 +652,44 @@ func TestHandlePull_Backpressure(t *testing.T) {
 	require.Equal(t, "120", rec.Header().Get("Retry-After"))
 	require.True(t, store.createPullCalled)
 	require.False(t, store.getPullPiecesCalled)
+}
+
+func TestHandlePullPieceSizeBoundary(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		raw         uint64
+		status      int
+		errContains string
+	}{
+		{name: "64 GiB padded", raw: 68182605824, status: http.StatusOK},
+		{name: "one byte above maximum", raw: 68182605825, status: http.StatusBadRequest, errContains: "exceeds maximum"},
+		{name: "64 GiB raw", raw: 64 << 30, status: http.StatusBadRequest, errContains: "exceeds maximum"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pieceCID, err := commcid.DataCommitmentToPieceCidv2(make([]byte, 32), test.raw)
+			require.NoError(t, err)
+			store := &mockPullStore{}
+			handler := NewPullHandler(&NullAuth{}, store, &mockValidator{shouldPass: true}, nil, nil)
+			body := PullRequest{
+				ExtraData: testAddPiecesOnlyExtraData(t),
+				DataSetId: &testDataSetId,
+				Pieces: []PullPieceRequest{
+					{PieceCid: pieceCID.String(), SourceURL: "https://example.com/piece/" + pieceCID.String()},
+				},
+			}
+			req := httptest.NewRequest(http.MethodPost, "/pdp/piece/pull", bytes.NewReader(must.One(json.Marshal(body))))
+			rec := httptest.NewRecorder()
+			handler.HandlePull(rec, req)
+			require.Equal(t, test.status, rec.Code, rec.Body.String())
+			if test.status == http.StatusOK {
+				require.Len(t, store.createdPieces, 1)
+				require.Equal(t, test.raw, store.createdPieces[0].RawSize)
+			} else {
+				require.False(t, store.createPullCalled)
+				require.Contains(t, rec.Body.String(), test.errContains)
+			}
+		})
+	}
 }
 
 func TestPadPieceSize(t *testing.T) {
@@ -566,6 +719,8 @@ func TestPadPieceSize(t *testing.T) {
 		{name: "192 -> 256", rawSize: 192, expected: 256},
 		{name: "384 -> 512", rawSize: 384, expected: 512},
 		{name: "768 -> 1024", rawSize: 768, expected: 1024},
+		{name: "64 GiB padded maximum", rawSize: 68182605824, expected: 64 << 30},
+		{name: "one byte above 64 GiB padded", rawSize: 68182605825, expected: 128 << 30},
 	}
 
 	for _, tt := range tests {
@@ -587,13 +742,13 @@ func TestHandlePull_RetryingStatus(t *testing.T) {
 		pullPieces: []PullPieceStatus{testPullPieceStatus(testCid1, PullStatusRetrying)},
 	}
 	validator := &mockValidator{shouldPass: true}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -623,13 +778,13 @@ func TestHandlePull_FailedFromPullItems(t *testing.T) {
 		pullPieces: []PullPieceStatus{testPullPieceStatus(testCid1, PullStatusFailed)},
 	}
 	validator := &mockValidator{shouldPass: true}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))
@@ -660,13 +815,13 @@ func TestHandlePull_OrphanedTaskWithoutTerminalStateIsPending(t *testing.T) {
 		pullPieces: []PullPieceStatus{testPullPieceStatus(testCid1, PullStatusPending)},
 	}
 	validator := &mockValidator{shouldPass: true}
-	handler := NewPullHandler(&NullAuth{}, store, validator, nil)
+	handler := NewPullHandler(&NullAuth{}, store, validator, nil, nil)
 
 	body := PullRequest{
 		ExtraData: testExtraData(t),
 		DataSetId: &testDataSetId,
 		Pieces: []PullPieceRequest{
-			{PieceCid: testCid1, SourceURL: "https://example.com/piece/" + testCid1},
+			{PieceCid: testCid1, SourceURLs: []string{"https://example.com/piece/" + testCid1}},
 		},
 	}
 	bodyBytes := must.One(json.Marshal(body))

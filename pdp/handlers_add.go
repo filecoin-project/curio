@@ -22,7 +22,9 @@ import (
 	"github.com/filecoin-project/go-state-types/abi"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
+	"github.com/filecoin-project/curio/lib/keysmith"
 	"github.com/filecoin-project/curio/pdp/contract"
+	"github.com/filecoin-project/curio/tasks/hashspace"
 )
 
 type SubPieceEntry struct {
@@ -45,6 +47,7 @@ type SubPieceInfo struct {
 	PaddedSize     abi.PaddedPieceSize
 	RawSize        uint64 // RawSize is the size of the piece with no padding applied
 	PDPPieceRefID  int64
+	PieceRef       int64 // parked_piece_refs.ref_id
 	SubPieceOffset uint64
 }
 
@@ -131,6 +134,7 @@ func (p *PDPService) transformAddPiecesRequest(ctx context.Context, serviceLabel
 				PaddedSize:     abi.PaddedPieceSize(piecePaddedSize),
 				RawSize:        pieceRawSize,
 				PDPPieceRefID:  pdpPieceRefID,
+				PieceRef:       pieceRefID,
 				SubPieceOffset: 0, // Will compute offset later
 			}
 
@@ -321,11 +325,6 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		httpServerError(w, http.StatusBadRequest, "At least one piece must be provided", err)
 		return
 	}
-	if len(payload.Pieces) > MaxAddPiecesBatchSize {
-		errMsg := fmt.Sprintf("piece count (%d) exceeds the maximum allowed per AddPieces call (%d)", len(payload.Pieces), MaxAddPiecesBatchSize)
-		httpServerError(w, http.StatusBadRequest, errMsg, err)
-		return
-	}
 
 	subPieceCidV1List, err := subPieceCidV1ListFromPieces(payload.Pieces)
 	if err != nil {
@@ -380,10 +379,12 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Step 6: Prepare the Ethereum transaction
-	// Pack the method call data
-	// The extraDataBytes variable is now correctly populated above
-	data, err := abiData.Pack("addPieces", dataSetId, common.Address{}, pieceDataArray, extraDataBytes)
+	data, err := packAddPiecesWithinMessageLimit(abiData, dataSetId, common.Address{}, pieceDataAsCids(pieceDataArray), extraDataBytes)
 	if err != nil {
+		if errors.Is(err, errAddPiecesMessageTooLarge) {
+			httpServerError(w, http.StatusBadRequest, err.Error(), err)
+			return
+		}
 		httpServerError(w, http.StatusInternalServerError, "Failed to pack method call: "+err.Error(), err)
 		return
 	}
@@ -405,7 +406,7 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		data,
 	)
 
-	// Step 8: Resolve indexing intent from cached pdp_data_sets.ipfs_indexing (chain-fill if NULL).
+	// Step 8: Resolve indexing and ACL intent from cached pdp_data_sets columns (chain-fill if NULL).
 	mustIndex, err := ResolveDatasetIPFSIndexing(workCtx, p.db, p.ethClient, dataSetIdUint64)
 	if err != nil {
 		log.Errorw("Failed to resolve indexing requirements", "error", err, "dataSetId", dataSetId)
@@ -414,6 +415,22 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	}
 	if mustIndex {
 		log.Infow("Data set has withIPFSIndexing enabled, pieces will be indexed", "dataSetId", dataSetId)
+	}
+	acl, err := ResolveDatasetACL(workCtx, p.db, p.ethClient, dataSetIdUint64)
+	if err != nil {
+		log.Errorw("Failed to resolve ACL requirements", "error", err, "dataSetId", dataSetId)
+		httpServerError(w, http.StatusInternalServerError, "Internal server error", err)
+		return
+	}
+	if acl {
+		if err := p.requireACLEnvelopes(workCtx, subPieceInfoMap); err != nil {
+			if errors.Is(err, keysmith.ErrInvalidEnvelope) {
+				httpServerError(w, http.StatusBadRequest, "Piece is missing a valid encryption envelope", err)
+				return
+			}
+			httpServerError(w, http.StatusInternalServerError, "Failed to read piece envelope", err)
+			return
+		}
 	}
 
 	// Step 9: Send the transaction
@@ -488,6 +505,12 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if err := p.placePieceRefs(workCtx, subPieceInfoMap, acl, false); err != nil {
+		log.Errorw("Failed to place added pieces", "error", err, "txHash", txHashLower)
+		httpPlaceError(w, err)
+		return
+	}
+
 	// Step 10: Respond with 201 Created
 	w.Header().Set("Location", path.Join("/pdp/data-sets", dataSetIdStr, "pieces/added", txHashLower))
 	w.WriteHeader(http.StatusCreated)
@@ -527,6 +550,35 @@ func (p *PDPService) insertPieceAdds(txdb *harmonydb.Tx, dataSetId *uint64, txHa
 			if n != 1 {
 				return fmt.Errorf("expected 1 row to be inserted into pdp_data_set_piece_adds, got %d", n)
 			}
+		}
+	}
+	return nil
+}
+
+// placePieceRefs copies each parked piece into the hash space its data sets require.
+// forceACL and forceOpen apply before the data set row is linked; forceOpen is ignored when forceACL is set.
+// The caller has committed the piece-add rows, or decoded read metadata from create extraData.
+func (p *PDPService) placePieceRefs(ctx context.Context, infos map[string]*SubPieceInfo, forceACL, forceOpen bool) error {
+	seen := map[int64]struct{}{}
+	for _, info := range infos {
+		if info == nil || info.PieceRef == 0 {
+			continue
+		}
+		if _, ok := seen[info.PieceRef]; ok {
+			continue
+		}
+		seen[info.PieceRef] = struct{}{}
+		var err error
+		switch {
+		case forceACL:
+			err = hashspace.PlaceACL(ctx, p.db, p.hashSpaces, p.local, p.pieceIO, info.PieceRef)
+		case forceOpen:
+			err = hashspace.PlaceOpen(ctx, p.db, p.hashSpaces, p.local, p.pieceIO, info.PieceRef)
+		default:
+			err = hashspace.Place(ctx, p.db, p.hashSpaces, p.local, p.pieceIO, info.PieceRef)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil
