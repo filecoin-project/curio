@@ -9,7 +9,7 @@ Status: implemented on this branch.
 Shipped here:
 - `market/ipni/types`: a private piece ad uses metadata `0x0922` (`0x0920` plus 2, not in the multicodec table) and does not include `0x0920`. Public payload ads stay `transport-ipfs-gateway-http` (`0x0920`). Helpers: `BuildPieceMetadata`, `MetadataIsSecure`, `DecideIPNIAds`, `PieceAdIsPrivate`
 - PDP v0 announce: one run publishes one ad. `open-pieces` publishes the public payload ad and `acl-pieces` publishes the private piece ad. A piece in both spaces is announced in two runs; the first does not read or update the other context. They use different ContextIDs (payload flag `0x01`, and flags `0`), so a removal of one leaves the other. A piece in neither hash space is released and scheduled again after one minute. ContextID no longer sets `ENCRYPTED`
-- Legacy private ads (`flags=0x03`) are requeued once: one removal of that ContextID, then one replacement whose only entry is the piece CID, whose address path is `/download`, and whose metadata is `0x0922`
+- Legacy private ads (`flags=0x03`) are requeued once: one removal of that ContextID, then one replacement whose only entry is the piece CID and whose metadata is `0x0922`. Every advertisement uses the provider host root. Metadata `0x0922` selects `/download`; metadata `0x0920` selects `/ipfs/`
 - Serve-chunker: dual-read Metadata then legacy ContextID
 - Piece info UI: latest non-removal ad by `piece_cid_v2`
 
@@ -94,7 +94,7 @@ Fallback when not yet placed (mirroring indexing): if neither space has it, trea
 Publish one transport protocol:
 
 - Public payload ads: `transport-ipfs-gateway-http` (`0x0920`, `IpfsGatewayHttp`) on the host root. Entries are the public CAR index. `/ipfs/` serves them. ContextID is flags `0x01` plus the piece CID.
-- Private piece ads: metadata `0x0922` only, address path `/download`, and a single entry (the piece CID). These ads do not publish payload multihashes and do not include `0x0920`. ContextID is flags `0` plus the piece CID. A piece in both `open-pieces` and `acl-pieces` has both ads. Removing one ContextID does not remove the other.
+- Private piece ads: metadata `0x0922` only and a single entry (the piece CID). These ads do not publish payload multihashes and do not include `0x0920`. ContextID is flags `0` plus the piece CID. A piece in both `open-pieces` and `acl-pieces` has both ads. Removing one ContextID does not remove the other. The provider address is the host root on every ad. Clients choose `/download/{pieceCid}` from metadata `0x0922` and `/ipfs/` from `0x0920`.
 
 `0x0930` stays `transport-filecoin-piece-http` and is not the private signal. `0x0922` is unassigned in the multicodec table. Presence of `0x0922` means the provider has that piece at `/download/{pieceCid}`. There is no secure bit in ContextID.
 
@@ -112,7 +112,7 @@ Same private-index branch as today.
 `PDPV0IPNITask` needs hash-space visibility (inject `CachedPieceReader` / `PieceInSpaces`, or a narrow interface). Decision order:
 
 1. `inOpen` → public payload ad (`0x0920`, ContextID flags `0x01`).
-2. `inACL` → private piece ad (`0x0922`, `/download`, ContextID flags `0`).
+2. `inACL` → private piece ad (`0x0922`, ContextID flags `0`). Retrieval is `/download`; the provider address stays the host root.
 3. Both → the private ad on this run, then another run for the public ad. Either ContextID can be removed without removing the other.
 4. Neither space → placement has not finished. Clear the claim, set `ipni_not_before`, and let the scheduler try again. Do not read data-set ACL.
 
@@ -137,7 +137,7 @@ Private-index chunking is not used for the ad. A private ad is the piece CID onl
 
 2. **Announce (`task_pdp_v0_ipni.go`)**
    - Inject space check.
-   - Set announcements from hash-space membership once the piece is placed. A public piece publishes the payload index and `0x0920`. A private piece publishes the piece CID only, on `/download`, with metadata `0x0922`. A piece in both spaces publishes both, under different ContextIDs.
+   - Set announcements from hash-space membership once the piece is placed. A public piece publishes the payload index and `0x0920`. A private piece publishes the piece CID only, with metadata `0x0922`. Both use the provider host root. A piece in both spaces publishes both, under different ContextIDs.
    - An unplaced piece is not announced. The claim is released until `ipni_not_before`.
    - The public ContextID is `0x01 || piece CID`. The private ContextID is `0x00 || piece CID`. Neither sets ENCRYPTED.
 
@@ -152,12 +152,12 @@ Private-index chunking is not used for the ad. A private ad is the piece CID onl
 
 5. **Legacy private ads**
    - Requeue piecerefs whose latest ad has context flags `0x03`.
-   - Publish one removal of that ContextID and one replacement (payload ContextID, piece-CID entry, `/download`, `0x0922`).
+   - Publish one removal of that ContextID and one replacement (piece context, piece-CID entry, metadata `0x0922`). The provider address stays the host root.
    - Keep reading `PDP_IPNI_FLAG_ENCRYPTED`; do not write it.
 
 6. **Verification**
    - Unit: types, Metadata helpers, `encryptedPieceContext` dual-read.
-   - Task-level: an acl-pieces piece produces one piece-CID entry, address path `/download`, metadata `0x0922`, and ContextID flags `0`. A public piece keeps `0x0920`, the payload index, and ContextID flags `0x01`. A piece in both spaces produces both, and a removal of one ContextID leaves the other.
+   - Task-level: an acl-pieces piece produces one piece-CID entry, metadata `0x0922`, ContextID flags `0`, and the provider host root. A public piece keeps `0x0920`, the payload index, ContextID flags `0x01`, and the same host root. A piece in both spaces produces both, and a removal of one ContextID leaves the other.
    - Serve reconstruct uses private index for both legacy and new forms.
    - No schema migration required (`ipni.metadata` / `context_id` already BYTEA).
 

@@ -1,12 +1,16 @@
 package keysmith
 
-import "strings"
+import (
+	"net/url"
+	"strings"
+)
 
 // Redact removes FOC grant secrets from s.
 // URL userinfo passwords, foc_grant query values, and FOC-Grant scheme tokens are replaced.
 // A string with none of those is returned unchanged.
 func Redact(s string) string {
 	s = redactUserinfoPasswords(s)
+	s = redactEncodedGrantQuery(s)
 	s = redactAssignment(s, "foc_grant")
 	s = redactAssignment(s, "FOC Grant")
 	s = redactAssignment(s, "FOC%20Grant")
@@ -88,15 +92,50 @@ func userinfoContinues(s string, i int, sawColon bool) bool {
 	return false
 }
 
-// redactAssignment replaces the value of key= when key starts a parameter.
-func redactAssignment(s, key string) string {
-	lower := strings.ToLower(s)
-	keyEq := strings.ToLower(key) + "="
+// redactEncodedGrantQuery replaces the value of a query key that decodes to foc_grant.
+// URL.Query accepts percent-encoded key bytes, so the match is on the decoded key.
+// The scan uses the original bytes. The caller passes any log or error text.
+func redactEncodedGrantQuery(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	i := 0
 	for i < len(s) {
-		j := strings.Index(lower[i:], keyEq)
+		eq := strings.IndexByte(s[i:], '=')
+		if eq < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		eq += i
+		keyStart := eq
+		for keyStart > i && !isParamBoundary(s[keyStart-1]) {
+			keyStart--
+		}
+		decoded, err := url.QueryUnescape(s[keyStart:eq])
+		if err == nil && foldASCII(decoded) == "foc_grant" {
+			b.WriteString(s[i : eq+1])
+			b.WriteString("***")
+			v := eq + 1
+			for v < len(s) && !isValueEnd(s[v]) {
+				v++
+			}
+			i = v
+			continue
+		}
+		b.WriteString(s[i : eq+1])
+		i = eq + 1
+	}
+	return b.String()
+}
+
+// redactAssignment replaces the value of key= when key starts a parameter.
+// key is matched with ASCII case folding against the original bytes.
+func redactAssignment(s, key string) string {
+	keyEq := foldASCII(key) + "="
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		j := indexFoldASCII(s[i:], keyEq)
 		if j < 0 {
 			b.WriteString(s[i:])
 			break
@@ -119,14 +158,14 @@ func redactAssignment(s, key string) string {
 }
 
 // redactGrantScheme replaces the token after an FOC-Grant scheme.
+// The scheme is matched with ASCII case folding against the original bytes.
 func redactGrantScheme(s string) string {
-	lower := strings.ToLower(s)
 	const key = "foc-grant"
 	var b strings.Builder
 	b.Grow(len(s))
 	i := 0
 	for i < len(s) {
-		j := strings.Index(lower[i:], key)
+		j := indexFoldASCII(s[i:], key)
 		if j < 0 {
 			b.WriteString(s[i:])
 			break
@@ -159,6 +198,37 @@ func redactGrantScheme(s string) string {
 		b.WriteString(s[i:endKey])
 		b.WriteString(" ***")
 		i = tokenEnd
+	}
+	return b.String()
+}
+
+// indexFoldASCII returns the byte index of lowerNeedle in s.
+// A-Z matches a-z. The needle is ASCII, so a match has the same length in s.
+// A missing needle returns -1.
+func indexFoldASCII(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 || len(s) < n {
+		return -1
+	}
+	for i := 0; i+n <= len(s); i++ {
+		if foldASCII(s[i:i+n]) == lowerNeedle {
+			return i
+		}
+	}
+	return -1
+}
+
+// foldASCII lowercases ASCII A-Z and leaves every other byte unchanged.
+// The result has the same length as s.
+func foldASCII(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
 	}
 	return b.String()
 }

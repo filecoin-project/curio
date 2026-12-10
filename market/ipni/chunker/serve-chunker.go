@@ -100,7 +100,9 @@ type ServeChunker struct {
 
 	entryCache *lru.Cache[cid.Cid, *entryCacheValue]
 
-	// small cache keeping track of which piece CIDs (v2) shouldn't be skipped. Entries expire after NoSkipCacheTTL
+	// noSkipCache records entry CIDs that were allowed. It is not keyed by piece CID:
+	// the public and private ads are different entry chains, and a skip on one must
+	// not be hidden by a serve of the other. Entries expire after NoSkipCacheTTL.
 	noSkipCache *lru.Cache[cid.Cid, time.Time]
 }
 
@@ -239,6 +241,7 @@ func (p *ServeChunker) getEntry(rctx context.Context, block cid.Cid, speculated 
 			ipni_chunks prev 
 		ON 
 			current.piece_cid = prev.piece_cid AND
+			current.is_pdp = prev.is_pdp AND
 			current.chunk_num = prev.chunk_num + 1
 		WHERE 
 			current.cid = $1
@@ -307,7 +310,7 @@ func (p *ServeChunker) getEntry(rctx context.Context, block cid.Cid, speculated 
 		}
 	}
 
-	if leave, ok := p.noSkipCache.Get(pieceCidv2); !ok || time.Now().After(leave) {
+	if leave, ok := p.noSkipCache.Get(block); !ok || time.Now().After(leave) {
 		skip, err := p.checkIsEntrySkip(ctx, block)
 		if err != nil {
 			return nil, xerrors.Errorf("checking entry skipped for block %s: %w", block, err)
@@ -318,7 +321,7 @@ func (p *ServeChunker) getEntry(rctx context.Context, block cid.Cid, speculated 
 		}
 	}
 
-	p.noSkipCache.Add(pieceCidv2, time.Now().Add(NoSkipCacheTTL))
+	p.noSkipCache.Add(block, time.Now().Add(NoSkipCacheTTL))
 
 	rows, qerr := p.db.Query(ctx, `
 		SELECT DISTINCT ON (context_id) context_id, metadata, is_rm

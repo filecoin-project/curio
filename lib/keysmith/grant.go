@@ -186,11 +186,7 @@ func VerifyPresentation(presentation, pieceCID []byte, piece PieceLabels, blockC
 			return VerifiedClaim{}, err
 		}
 		if !ok {
-			group := "(none)"
-			if piece.Group != nil {
-				group = *piece.Group
-			}
-			return VerifiedClaim{}, refuse("%s does not reach this piece (group %s)", claim.Node, group)
+			return VerifiedClaim{}, refuse("The grant does not reach this piece")
 		}
 	}
 	return claim, nil

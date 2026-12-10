@@ -56,43 +56,77 @@ func TestPieceAdsFromSpaces(t *testing.T) {
 	require.True(t, unplaced)
 }
 
-func TestNextAnnounce(t *testing.T) {
-	private, again := nextAnnounce(types.IPNIAds{Private: true}, false)
-	require.True(t, private)
-	require.False(t, again)
+func TestPlanIPNIStep(t *testing.T) {
+	live := contextAd{found: true}
+	secure := contextAd{found: true, secure: true}
+	payload := contextAd{found: true}
+	removed := contextAd{found: true, isRm: true}
 
-	private, again = nextAnnounce(types.IPNIAds{Public: true}, false)
-	require.False(t, private)
-	require.False(t, again)
+	step := planIPNIStep(types.IPNIAds{Private: true}, contextAd{}, contextAd{})
+	require.True(t, step.publish)
+	require.True(t, step.private)
+	require.False(t, step.again)
 
-	private, again = nextAnnounce(types.IPNIAds{Public: true, Private: true}, false)
-	require.True(t, private)
-	require.True(t, again)
+	step = planIPNIStep(types.IPNIAds{Public: true}, contextAd{}, contextAd{})
+	require.True(t, step.publish)
+	require.False(t, step.private)
+	require.False(t, step.again)
 
-	private, again = nextAnnounce(types.IPNIAds{Public: true, Private: true}, true)
-	require.False(t, private)
-	require.False(t, again)
+	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, contextAd{}, contextAd{})
+	require.True(t, step.publish)
+	require.True(t, step.private)
+	require.True(t, step.again)
+
+	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, payload, live)
+	require.True(t, step.noop)
+
+	// The previous private format reused the payload context with secure metadata.
+	// It is not a finished public ad, including when the piece is already in both spaces.
+	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, secure, live)
+	require.True(t, step.publish)
+	require.False(t, step.private)
+	require.False(t, step.again)
+
+	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, secure, contextAd{})
+	require.True(t, step.publish)
+	require.True(t, step.private)
+	require.True(t, step.again)
+
+	// Losing the public copy removes that context instead of confirming the private ad and stopping.
+	step = planIPNIStep(types.IPNIAds{Private: true}, payload, live)
+	require.False(t, step.publish)
+	require.False(t, step.private)
+	require.False(t, step.again)
+
+	step = planIPNIStep(types.IPNIAds{Private: true}, secure, contextAd{})
+	require.False(t, step.publish)
+	require.False(t, step.private)
+	require.True(t, step.again)
+
+	step = planIPNIStep(types.IPNIAds{Public: true}, contextAd{}, live)
+	require.False(t, step.publish)
+	require.True(t, step.private)
+	require.True(t, step.again)
+
+	step = planIPNIStep(types.IPNIAds{Public: true}, removed, removed)
+	require.True(t, step.publish)
+	require.False(t, step.private)
 }
 
-func TestPrivateAnnounceUsesDownloadPath(t *testing.T) {
+func TestAnnounceAddressIsStable(t *testing.T) {
 	t.Setenv("DEV_CURIO_EXTERNAL_URL", "https://sp.example")
 	host, err := urlhelper.GetExternalURL(&config.HTTPConfig{})
 	require.NoError(t, err)
 
-	announce := *host
-	announce.Path = privatePieceHTTPPath
-	addr, err := urlhelper.FromURLWithPort(&announce)
+	addr, err := urlhelper.FromURLWithPort(host)
 	require.NoError(t, err)
 	got, err := maurl.ToURL(addr)
 	require.NoError(t, err)
 	require.Equal(t, "https", got.Scheme)
 	require.Equal(t, "sp.example", got.Hostname())
-	require.Equal(t, "/download", got.Path)
+	require.Empty(t, got.Path)
 
-	public, err := urlhelper.FromURLWithPort(host)
+	again, err := urlhelper.FromURLWithPort(host)
 	require.NoError(t, err)
-	publicURL, err := maurl.ToURL(public)
-	require.NoError(t, err)
-	require.Equal(t, "", publicURL.Path)
-	require.NotEqual(t, public.String(), addr.String())
+	require.Equal(t, addr.String(), again.String())
 }

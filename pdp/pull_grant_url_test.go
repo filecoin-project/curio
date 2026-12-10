@@ -95,6 +95,10 @@ func TestGrantIsAbsentFromURLErrors(t *testing.T) {
 	}
 	queryURL := "https://sp.example/download?foc_grant=" + token + "&ok=1"
 	require.NotContains(t, RedactPullSourceURL(queryURL), token)
+	require.NotContains(t, RedactPullSourceURL(queryURL), "foc_grant")
+	encodedQuery := "https://sp.example/download?foc%5Fgrant=" + token + "&ok=1"
+	require.NotContains(t, RedactPullSourceURL(encodedQuery), token)
+	require.NotContains(t, RedactPullSourceURL(encodedQuery), "foc")
 
 	reqErr := &url.Error{
 		Op:  "Get",

@@ -159,7 +159,10 @@ func TestVerifyPresentation(t *testing.T) {
 	require.ErrorContains(t, check(present(two, bKey, piece, testNow+120), bob, testNow, testBlockChain), "does not reach")
 	noGroup := alice
 	noGroup.Group = nil
-	require.ErrorContains(t, check(present(two, bKey, piece, testNow+120), noGroup, testNow, testBlockChain), "(group (none))")
+	noGroupErr := check(present(two, bKey, piece, testNow+120), noGroup, testNow, testBlockChain)
+	require.ErrorContains(t, noGroupErr, "The grant does not reach this piece")
+	require.NotContains(t, noGroupErr.Error(), "group:team/alice")
+	require.NotContains(t, noGroupErr.Error(), "(none)")
 	require.ErrorContains(t, check(present(two, aKey, piece, testNow+120), alice, testNow, testBlockChain), "not signed by the final bearer")
 	require.ErrorContains(t, check(present(two, bKey, piece, testNow-3600), alice, testNow, testBlockChain), "expired")
 	require.ErrorContains(t, check(present(two, bKey, piece, testNow+3600), alice, testNow, testBlockChain), "too long")
@@ -307,7 +310,9 @@ func TestDealbotRootReadsAnotherOwnersPiece(t *testing.T) {
 	groupedRaw := encodePresentation(t, grouped, req)
 	other.Group = groupPtr("other")
 	_, err := VerifyPresentation(groupedRaw, piece, other, blockChain, testNowTime())
-	require.ErrorContains(t, err, "does not reach")
+	require.ErrorContains(t, err, "The grant does not reach this piece")
+	require.NotContains(t, err.Error(), "group:team")
+	require.NotContains(t, err.Error(), "other")
 
 	same := other
 	same.Owner = owner.Hex()

@@ -1,6 +1,7 @@
 package keysmith
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -35,4 +36,20 @@ func TestRedactGrantSecrets(t *testing.T) {
 	require.NotContains(t, Redact("FOC-Grant "+token), token)
 	require.Contains(t, Redact("FOC-Grant "+token), "FOC-Grant ***")
 	require.NotContains(t, Redact("Cookie: FOC%20Grant="+token+"; other=1"), token)
+
+	encodedKey := "Get \"https://sp.example/download?foc%5Fgrant=" + token + "&ok=1\": dial"
+	got = Redact(encodedKey)
+	require.NotContains(t, got, token)
+	require.Contains(t, got, "foc%5Fgrant=***")
+
+	// U+0130 lowercases to a longer UTF-8 sequence. Offsets must come from the original bytes.
+	shifted := strings.Repeat("İ", 40) + " ?foc_grant=" + token + " tail"
+	got = Redact(shifted)
+	require.NotContains(t, got, token)
+	require.Contains(t, got, "foc_grant=***")
+
+	scheme := strings.Repeat("İ", 40) + " FOC-Grant " + token
+	got = Redact(scheme)
+	require.NotContains(t, got, token)
+	require.Contains(t, got, "FOC-Grant ***")
 }

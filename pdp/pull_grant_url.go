@@ -58,6 +58,10 @@ func RedactPullSourceURL(raw string) string {
 	if u.User != nil {
 		u.User = url.User(u.User.Username())
 	}
+	// Query keys are decoded by URL.Query, so a percent-encoded foc_grant is a credential.
+	// Diagnostic URLs keep the path and drop the query.
+	u.RawQuery = ""
+	u.Fragment = ""
 	return keysmith.Redact(u.String())
 }
 

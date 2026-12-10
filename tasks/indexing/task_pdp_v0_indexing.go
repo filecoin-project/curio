@@ -152,11 +152,8 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 		}
 	}
 	if hasIndex {
-		// Piece already indexed so either:
-		// 1. A previous job with same commp indexed and completed IPNI
-		// 2. A parallel job with same commp indexed and will/has set needs_ipni
-		//
-		// In both cases we do not need to index or publish new advertisements to IPNI
+		// The payload index is already stored. needs_ipni already set, including a
+		// private ad requested while this task held the claim, is kept.
 		err = P.recordCompletion(ctx, taskID, task.ID, false)
 		if err != nil {
 			return false, err

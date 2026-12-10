@@ -256,10 +256,10 @@ func processIPNICleanup(ctx context.Context, db *harmonydb.DB, cfg *config.HTTPC
 					FROM (
 						SELECT DISTINCT ON (context_id) context_id, metadata, is_rm
 						FROM ipni
-						WHERE piece_cid = $1 AND piece_size = $2
+						WHERE piece_cid = $1 AND piece_size = $2 AND provider = $3
 						ORDER BY context_id, order_number DESC
 					) latest
-					ORDER BY context_id`, piece.PieceCID, piece.PieceSize)
+					ORDER BY context_id`, piece.PieceCID, piece.PieceSize, peerID)
 				if err != nil {
 					return false, xerrors.Errorf("querying previous advertisement: %w", err)
 				}
