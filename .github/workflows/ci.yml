@@ -223,6 +223,9 @@ jobs:
         shell: bash
 
   test:
+    concurrency:
+      group: curio-test-${{ matrix.test-suite.name }}
+      queue: max
     runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.test-suite.name }}/env=production/cpu=8/ram=16/family=c6a+c7a/ami=${{ needs.ci-lint.outputs.curio_ami }}/volume=128gb:gp3
     needs: [ci-lint]
     strategy:
@@ -298,6 +301,9 @@ jobs:
           retention-days: 1
 
   test-lib-proof:
+    concurrency:
+      group: curio-test-lib-proof
+      queue: max
     runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-lib-proof/env=production/cpu=16/ram=32/family=c6a+c7a/ami=${{ needs.ci-lint.outputs.curio_ami }}/volume=128gb:gp3
     needs: [ci-lint]
     steps:
