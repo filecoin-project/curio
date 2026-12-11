@@ -114,6 +114,39 @@ func deferDatasetProvingRecheck(tx *harmonydb.Tx, dataSetId int64, currentHeight
 	return nil
 }
 
+// challengeWindowRetryEpoch reports whether nextPP must wait for the current
+// challenge window to close, and the first epoch to try again. The caller has
+// the challenge epoch the listener returned, the head height, and the
+// contracts' challenge finality and challenge window. PDPVerifier accepts a
+// challenge epoch only when it is at least challengeFinality ahead.
+func challengeWindowRetryEpoch(challengeEpoch, currentHeight, challengeFinality, challengeWindow int64) (retryEpoch int64, wait bool) {
+	if challengeEpoch >= currentHeight+challengeFinality {
+		return 0, false
+	}
+	retryEpoch = challengeEpoch + challengeWindow + 1
+	if retryEpoch <= currentHeight {
+		retryEpoch = currentHeight + 1
+	}
+	return retryEpoch, true
+}
+
+// deferDatasetProvingUntil delays next proving-period scheduling for one
+// dataset until retryEpoch. The caller has a retry epoch after the current
+// head. The proving schedule is left in place, and a later successful
+// schedule clears proving_retry_epoch.
+func deferDatasetProvingUntil(ctx context.Context, db *harmonydb.DB, dataSetId int64, retryEpoch int64) error {
+	_, err := db.Exec(ctx, `
+		UPDATE pdp_data_sets
+		SET proving_retry_epoch = $2
+		WHERE id = $1
+		  AND unrecoverable_proving_failure_epoch IS NULL
+	`, dataSetId, retryEpoch)
+	if err != nil {
+		return xerrors.Errorf("failed to defer dataset proving until epoch %d: %w", retryEpoch, err)
+	}
+	return nil
+}
+
 // emitProvingSendErrorAlert records a proving failure for a data set; err must be non-nil.
 func emitProvingSendErrorAlert(al curioalerting.AlertingInterface, subsystem string, dataSetId int64, err error) {
 	msg := err.Error()
