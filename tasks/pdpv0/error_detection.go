@@ -43,9 +43,10 @@ var (
 	// grace past the lockup period.
 	ErrPaymentsLockupNotSettledRateChangeNotAllowed abi.Error
 
-	// Unexpected proving invariant errors. Curio should not produce these in
-	// normal PDPv0 initPP/nextPP/prove flow; classify them explicitly so they
-	// alert and require investigation instead of entering recovery/backoff paths.
+	// Unexpected proving invariant errors for prove (and other paths that do
+	// not already handle them). ExcessiveChallengeDelay can also appear on
+	// nextPP when a missed period's window start is already behind the current
+	// block; nextPP classifies that before falling through here.
 	ErrPDPVerifierExcessiveChallengeDelay abi.Error
 	ErrFWSSOnlyPDPVerifierAllowed         abi.Error
 	ErrFWSSInvalidChallengeCount          abi.Error
@@ -299,13 +300,27 @@ func IsRefreshProvingStateError(err error) bool {
 	return strings.Contains(errStr, contractErrorSelector(ErrFWSSInvalidChallengeEpoch))
 }
 
+// IsExcessiveChallengeDelayError returns true when initPP/nextPP used a
+// challenge epoch behind the current block (the unchecked delay underflows in
+// PDPVerifier) or farther ahead than MAX_FINALITY. An epoch equal to the
+// current block has delay 0 and is InsufficientChallengeDelay. nextPP waits
+// until that window start is legal: the next period when it is behind, or
+// windowStart-MAX_FINALITY when it is only too far ahead.
+func IsExcessiveChallengeDelayError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), contractErrorSelector(ErrPDPVerifierExcessiveChallengeDelay))
+}
+
 // IsUnexpectedProvingInvariantError returns true for contract reverts that are
 // impossible in Curio's normal PDPv0 path if Curio and the deployed contracts
 // agree on listener wiring, schedule math, and proof challenge count.
 //
-// These are intentionally kept out of recovery categories:
-//   - ExcessiveChallengeDelay: initPP/nextPP should use listener-derived
-//     challenge epochs inside PDPVerifier's allowed finality window.
+// These are intentionally kept out of recovery categories on the prove path:
+//   - ExcessiveChallengeDelay: prove should not hit this; nextPP can when a
+//     missed period's window start is already behind the current block, and
+//     handles it before this bucket.
 //   - OnlyPDPVerifierAllowed: Curio sends PDPVerifier calls; FWSS callbacks
 //     should be invoked by PDPVerifier, not Curio.
 //   - InvalidChallengeCount: Curio generates contract.NumChallenges proofs,
@@ -318,7 +333,7 @@ func IsUnexpectedProvingInvariantError(err error) bool {
 		return false
 	}
 	errStr := strings.ToLower(err.Error())
-	return strings.Contains(errStr, contractErrorSelector(ErrPDPVerifierExcessiveChallengeDelay)) ||
+	return IsExcessiveChallengeDelayError(err) ||
 		strings.Contains(errStr, contractErrorSelector(ErrFWSSOnlyPDPVerifierAllowed)) ||
 		strings.Contains(errStr, contractErrorSelector(ErrFWSSInvalidChallengeCount)) ||
 		strings.Contains(errStr, strings.ToLower(provingRevertLeafIndexOutOfBounds))

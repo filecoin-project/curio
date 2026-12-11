@@ -189,30 +189,61 @@ func (n *NextProvingPeriodTask) Do(ctx context.Context, taskID harmonytask.TaskI
 		return n.handleNextProvingPeriodPreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to refresh proving period: %w", err))
 	}
 
-	next_prove_at, err := provingSchedule.NextPDPChallengeWindowStart(contract.EthCallOpts(ctx), big.NewInt(dataSetId))
+	windowStartBig, err := provingSchedule.NextPDPChallengeWindowStart(contract.EthCallOpts(ctx), big.NewInt(dataSetId))
 	if err != nil {
 		return n.handleNextProvingPeriodPreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to get next challenge window start: %w", err))
 	}
+	if windowStartBig == nil || !windowStartBig.IsInt64() {
+		return false, xerrors.Errorf("next challenge window start %v does not fit in int64 for data set %d", windowStartBig, dataSetId)
+	}
+	windowStart := windowStartBig.Int64()
 
-	challengeFinality, err := pdpVerifier.GetChallengeFinality(contract.EthCallOpts(ctx))
+	challengeFinalityBig, err := pdpVerifier.GetChallengeFinality(contract.EthCallOpts(ctx))
 	if err != nil {
 		return n.handleNextProvingPeriodPreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to get challenge finality: %w", err))
 	}
-	if !next_prove_at.IsInt64() || !challengeFinality.IsInt64() {
-		return false, xerrors.Errorf("challenge epoch %s or challenge finality %s does not fit in int64", next_prove_at, challengeFinality)
+	if challengeFinalityBig == nil || !challengeFinalityBig.IsInt64() {
+		return false, xerrors.Errorf("challenge finality %v does not fit in int64", challengeFinalityBig)
 	}
 
-	// After a missed period the listener returns the current period's window
-	// start. Once that start is closer than challenge finality, PDPVerifier
-	// rejects every call until the window closes, so wait for it.
-	if retryEpoch, wait := challengeWindowRetryEpoch(next_prove_at.Int64(), currentHeight, challengeFinality.Int64(), int64(challengeWindow)); wait {
-		if err := deferDatasetProvingUntil(ctx, n.db, dataSetId, retryEpoch); err != nil {
+	inactivityWindowBig, err := pdpVerifier.INACTIVITYWINDOW(contract.EthCallOpts(ctx))
+	if err != nil {
+		return n.handleNextProvingPeriodPreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to get inactivity window: %w", err))
+	}
+	if inactivityWindowBig == nil || !inactivityWindowBig.IsInt64() {
+		return false, xerrors.Errorf("inactivity window %v does not fit in int64", inactivityWindowBig)
+	}
+	// PDPVerifier MAX_FINALITY is INACTIVITY_WINDOW/2. A challenge epoch farther
+	// ahead than that reverts ExcessiveChallengeDelay until the chain catches up.
+	maxFinality := inactivityWindowBig.Int64() / 2
+
+	choice := selectNextProvingPeriodChallengeEpoch(currentHeight, windowStart, challengeWindow, challengeFinalityBig.Int64(), maxFinality)
+	timing := nextProvingPeriodTiming{
+		WindowStart:     windowStart,
+		ChallengeWindow: challengeWindow,
+		MaxFinality:     maxFinality,
+		Valid:           true,
+	}
+	if !choice.Send {
+		if err := deferNextProvingPeriodUntil(ctx, n.db, dataSetId, choice.RetryAtEpoch); err != nil {
 			return false, err
 		}
-		log.Warnw("Challenge window start is inside challenge finality; waiting for the window to close",
-			"dataSetId", dataSetId, "height", currentHeight, "challengeEpoch", next_prove_at, "challengeFinality", challengeFinality, "retryEpoch", retryEpoch)
+		if windowStart > currentHeight+maxFinality {
+			log.Infow("Waiting until the challenge window start is within max finality",
+				"dataSetId", dataSetId, "height", currentHeight, "windowStart", windowStart,
+				"maxFinality", maxFinality, "retryEpoch", choice.RetryAtEpoch)
+		} else {
+			// The listener window start is already inside PDPVerifier's finality
+			// band or behind the current height, so there is no legal challenge
+			// epoch until the next period opens.
+			log.Infow("Waiting for next proving period; challenge window start is too close or past",
+				"dataSetId", dataSetId, "height", currentHeight, "windowStart", windowStart,
+				"challengeWindow", challengeWindow, "challengeFinality", challengeFinalityBig.Int64(),
+				"retryEpoch", choice.RetryAtEpoch)
+		}
 		return true, nil
 	}
+	next_prove_at := big.NewInt(choice.ChallengeEpoch)
 
 	// Instantiate the PDPVerifier contract
 	pdpContracts := contract.ContractAddresses()
@@ -255,7 +286,7 @@ func (n *NextProvingPeriodTask) Do(ctx context.Context, taskID harmonytask.TaskI
 	reason := "pdp-proving-period"
 	txHash, sendErr := n.sender.Send(ctx, fromAddress, txEth, reason)
 	if sendErr != nil {
-		if err := handleNextProvingPeriodSendFailure(ctx, n.db, provingSchedule, n.al, alertNameNextPP, dataSetId, currentHeight, sendErr); err != nil {
+		if err := handleNextProvingPeriodSendFailure(ctx, n.db, provingSchedule, timing, n.al, alertNameNextPP, dataSetId, currentHeight, sendErr); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -301,19 +332,45 @@ func (n *NextProvingPeriodTask) Do(ctx context.Context, taskID harmonytask.TaskI
 	return true, nil
 }
 
-// Note: this function needs revisiting if we are ever *shrinking* proving period or challenge window values
-func (n *NextProvingPeriodTask) refreshProvingPeriod(ctx context.Context, dataSetId int64, provingSchedule *contract.IPDPProvingSchedule) (challengeWindow uint64, err error) {
+// Note: this function needs revisiting if we are ever *shrinking* proving period or challenge window values.
+// It returns the listener challenge window size used for nextPP epoch selection.
+func (n *NextProvingPeriodTask) refreshProvingPeriod(ctx context.Context, dataSetId int64, provingSchedule *contract.IPDPProvingSchedule) (challengeWindow int64, err error) {
 	config, err := provingSchedule.GetPDPConfig(contract.EthCallOpts(ctx))
 	if err != nil {
 		return 0, xerrors.Errorf("failed to GetPDPConfig: %w", err)
 	}
+	if config.ChallengeWindow == nil || !config.ChallengeWindow.IsInt64() {
+		return 0, xerrors.Errorf("challenge window %v does not fit in int64 for data set %d", config.ChallengeWindow, dataSetId)
+	}
+	challengeWindow = config.ChallengeWindow.Int64()
 
 	_, err = n.db.Exec(ctx, `UPDATE pdp_data_sets
 								SET proving_period = $1,
 									challenge_window = $2
 								WHERE id = $3
-								  AND (proving_period IS DISTINCT FROM $1 OR challenge_window IS DISTINCT FROM $2)`, config.MaxProvingPeriod, config.ChallengeWindow.Uint64(), dataSetId)
-	return config.ChallengeWindow.Uint64(), err
+								  AND (proving_period IS DISTINCT FROM $1 OR challenge_window IS DISTINCT FROM $2)`, config.MaxProvingPeriod, uint64(challengeWindow), dataSetId)
+	if err != nil {
+		return 0, err
+	}
+	return challengeWindow, nil
+}
+
+// deferNextProvingPeriodUntil parks a dataset until retryEpoch without alerting.
+// The caller decided the current challenge window cannot be used for nextPP.
+func deferNextProvingPeriodUntil(ctx context.Context, db *harmonydb.DB, dataSetId int64, retryEpoch int64) error {
+	committed, err := db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (commit bool, err error) {
+		if err := deferDatasetProvingRecheckUntil(tx, dataSetId, retryEpoch); err != nil {
+			return false, err
+		}
+		return true, nil
+	}, harmonydb.OptionRetry())
+	if err != nil {
+		return xerrors.Errorf("failed to defer next proving period: %w", err)
+	}
+	if !committed {
+		return xerrors.Errorf("failed to commit next proving period deferral")
+	}
+	return nil
 }
 
 func (n *NextProvingPeriodTask) CanAccept(ids []harmonytask.TaskID, engine *harmonytask.TaskEngine) ([]harmonytask.TaskID, error) {
@@ -527,12 +584,12 @@ func deferProvingPeriodRecheck(ctx context.Context, db *harmonydb.DB, al curioal
 
 // handleNextProvingPeriodSendFailure handles a failed send and emits its alert after the transaction.
 // A send-error alert is emitted even on rollback; a proving-stopped alert only once the mark is
-// committed. sendErr must be non-nil.
-func handleNextProvingPeriodSendFailure(ctx context.Context, db *harmonydb.DB, provingSchedule *contract.IPDPProvingSchedule, al curioalerting.AlertingInterface, alertSubsystem string, dataSetId int64, currentHeight int64, sendErr error) error {
+// committed. timing is Valid for nextPP (catch-up defer) and empty for initPP. sendErr must be non-nil.
+func handleNextProvingPeriodSendFailure(ctx context.Context, db *harmonydb.DB, provingSchedule *contract.IPDPProvingSchedule, timing nextProvingPeriodTiming, al curioalerting.AlertingInterface, alertSubsystem string, dataSetId int64, currentHeight int64, sendErr error) error {
 	var alert provingAlert
 	comm, err := db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (commit bool, err error) {
 		var handleErr error
-		alert, handleErr = handleNextProvingPeriodSendError(ctx, tx, provingSchedule, alertSubsystem, dataSetId, currentHeight, sendErr)
+		alert, handleErr = handleNextProvingPeriodSendError(ctx, tx, provingSchedule, timing, alertSubsystem, dataSetId, currentHeight, sendErr)
 		if handleErr != nil {
 			return false, xerrors.Errorf("failed to handle proving send error: %w", handleErr)
 		}
@@ -554,8 +611,9 @@ func handleNextProvingPeriodSendFailure(ctx context.Context, db *harmonydb.DB, p
 }
 
 // handleNextProvingPeriodSendError applies the state change for a failed initPP/nextPP send inside tx and
-// reports which alert the failure needs.
-func handleNextProvingPeriodSendError(ctx context.Context, tx *harmonydb.Tx, provingSchedule *contract.IPDPProvingSchedule, alertSubsystem string, dataSetId int64, currentHeight int64, sendErr error) (alert provingAlert, err error) {
+// reports which alert the failure needs. timing.Valid means the caller still has the listener window
+// used for this nextPP attempt.
+func handleNextProvingPeriodSendError(ctx context.Context, tx *harmonydb.Tx, provingSchedule *contract.IPDPProvingSchedule, timing nextProvingPeriodTiming, alertSubsystem string, dataSetId int64, currentHeight int64, sendErr error) (alert provingAlert, err error) {
 	switch {
 	case IsPendingPieceDeletionsError(sendErr):
 		// PDPVerifier will not roll over while scheduled removals remain. This
@@ -569,12 +627,36 @@ func handleNextProvingPeriodSendError(ctx context.Context, tx *harmonydb.Tx, pro
 			"dataSetId", dataSetId, "subsystem", alertSubsystem, "height", currentHeight, "error", sendErr)
 		return provingAlertNone, nil
 	case IsInsufficientChallengeDelayError(sendErr):
-		// The challenge epoch was too close to the current block. Retry the
-		// task so it recomputes challenge state and calldata instead of
-		// resending the same transaction.
+		// The epoch was closer than PDPVerifier's challenge finality. initPP
+		// reads InitChallengeWindowStart on every attempt, and nextPP re-reads
+		// the listener window, so retry the task and recompute. Resending this
+		// same epoch cannot succeed: the delay only shrinks.
 		log.Warnw("Retrying proving period scheduling after insufficient challenge delay",
 			"dataSetId", dataSetId, "subsystem", alertSubsystem, "height", currentHeight, "error", sendErr)
 		return provingAlertSendError, sendErr
+	case IsExcessiveChallengeDelayError(sendErr):
+		// The epoch is already behind this height, or farther ahead than
+		// MAX_FINALITY. nextPP waits until the window start is legal, which is
+		// the next period when the window is already closed and
+		// windowStart-MAX_FINALITY when it is only too far ahead. initPP has
+		// no listener window and parks for a day instead.
+		if retryAt, ok := challengeDelayRetryEpoch(timing, currentHeight); ok {
+			if err := deferDatasetProvingRecheckUntil(tx, dataSetId, retryAt); err != nil {
+				return provingAlertNone, err
+			}
+			log.Infow("Deferring proving period scheduling after an excessive challenge delay",
+				"dataSetId", dataSetId, "subsystem", alertSubsystem, "height", currentHeight,
+				"windowStart", timing.WindowStart, "challengeWindow", timing.ChallengeWindow,
+				"maxFinality", timing.MaxFinality, "retryEpoch", retryAt, "error", sendErr)
+			return provingAlertNone, nil
+		}
+		if err := deferDatasetProvingRecheck(tx, dataSetId, currentHeight); err != nil {
+			return provingAlertNone, err
+		}
+		log.Warnw("Deferring proving period scheduling after a challenge-delay revert",
+			"dataSetId", dataSetId, "subsystem", alertSubsystem, "height", currentHeight,
+			"retryEpoch", currentHeight+provingRecheckDelayEpochs, "error", sendErr)
+		return provingAlertSendError, nil
 	case IsUnrecoverableError(sendErr):
 		// FWSS payment/dataset state says proving cannot recover. Mark local
 		// state terminal instead of retrying.
