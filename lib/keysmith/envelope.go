@@ -273,5 +273,21 @@ func labelsFromMetadata(meta map[any]any) (Labels, error) {
 		}
 	}
 	out.HasGroup = out.Group != ""
+	if out.HasGroup {
+		if err := admitGroupLabel(out.Group); err != nil {
+			return Labels{}, err
+		}
+	}
 	return out, nil
+}
+
+// admitGroupLabel applies the grant group grammar to a foc/group label.
+// The caller has a non-empty group from an envelope. Pieces already stored with
+// a label that fails this grammar are not rewritten: the label is inside the
+// piece CID. Reading one fails closed, and download refuses it.
+func admitGroupLabel(group string) error {
+	if _, err := groupPath(group); err != nil {
+		return fmt.Errorf("%w: foc/group is not a valid group path", ErrInvalidEnvelope)
+	}
+	return nil
 }
