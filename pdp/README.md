@@ -15,6 +15,7 @@ All endpoints are rooted at `/pdp`.
 | PUT | `/pdp/piece/upload/{uploadUUID}` | Upload piece data (classic) |
 | GET | `/pdp/piece/` | Find a piece by pieceCid query param |
 | GET | `/pdp/piece/{pieceCid}/status` | Get piece indexing/IPNI status |
+| POST | `/pdp/piece/{pieceCid}/inclusion-proofs` | Get Merkle inclusion proofs for leaves of a public piece |
 | POST | `/pdp/piece/uploads` | Create a streaming upload session |
 | PUT | `/pdp/piece/uploads/{uploadUUID}` | Stream piece data chunks |
 | POST | `/pdp/piece/uploads/{uploadUUID}` | Finalize a streaming upload |
@@ -200,6 +201,60 @@ Pull downloads have a two-hour timeout per attempt and a six-hour item budget, c
 - `400 Bad Request`: Invalid or missing `pieceCid`.
 - `401 Unauthorized`: Missing or invalid JWT token.
 - `404 Not Found`: Piece not found or does not belong to this service.
+
+---
+
+#### 2.5. Get Piece Inclusion Proofs
+
+- **Endpoint:** `POST /pdp/piece/{pieceCid}/inclusion-proofs`
+- **Description:** Return Merkle inclusion proofs for leaves of a piece, against the piece commitment in its CID. The piece does not have to be in a data set.
+- **Authentication:** None. Only publicly readable pieces are served.
+- **URL Parameters:**
+    - `pieceCid`: The Piece CID in v2 format.
+- **Request Body:**
+
+```json
+{
+  "leafIndices": [<leaf-index>, ...]
+}
+```
+
+- **Fields:**
+    - `leafIndices`: 1 to 64 distinct indices of 32-byte leaves in the piece's padded (Fr32) tree. A piece of padded size `P` has `P / 32` leaves.
+
+#### Response
+
+- **Status Code:** `200 OK`
+- **Response Body:**
+
+```json
+{
+  "witnesses": [
+    {
+      "leafIndex": <leaf-index>,
+      "leaf": "0x<64-hex-digits>",
+      "siblings": ["0x<64-hex-digits>", ...]
+    }
+  ]
+}
+```
+
+- **Fields:**
+    - `witnesses`: One entry per requested index, in request order.
+    - `siblings`: The sibling at each level from the leaf up, excluding the root. A tree of `2^h` leaves has `h` siblings.
+
+#### Errors
+
+The errors below are JSON with a `code` and a `message`.
+
+- `400 Bad Request` (`invalid_request`): Invalid request body, `pieceCid` is not a v2 Piece CID, or `leafIndices` is empty, has more than 64 entries, repeats an index, or has an index outside the piece.
+- `404 Not Found` (`not_found`): Piece not found or not publicly readable.
+- `413 Payload Too Large` (`invalid_request`): The request body is larger than 4 KiB.
+- `429 Too Many Requests` (`too_many_requests`): Too many inclusion-proof requests are in progress.
+- `451 Unavailable For Legal Reasons` (`blocked`): The piece is on the denylist.
+- `503 Service Unavailable` (`witness_not_ready`): Inclusion proofs for a piece larger than 32 MiB (padded) are not ready yet. Retry later.
+- `503 Service Unavailable` (`denylist_not_ready`): The denylist is not loaded yet. Retry later.
+- `503 Service Unavailable` (`read_failed`): The proofs could not be generated.
 
 ---
 
@@ -803,7 +858,7 @@ Returns JSON with an overall status and per-piece status:
 
 ## Authentication
 
-All endpoints require authentication using a JWT (JSON Web Token). The token should be provided in the `Authorization` header as follows:
+Endpoints require authentication using a JWT (JSON Web Token) unless their section says otherwise. The token should be provided in the `Authorization` header as follows:
 
 ```
 Authorization: Bearer <JWT-token>
