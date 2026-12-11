@@ -206,23 +206,41 @@ func (n *NextProvingPeriodTask) Do(ctx context.Context, taskID harmonytask.TaskI
 		return false, xerrors.Errorf("challenge finality %v does not fit in int64", challengeFinalityBig)
 	}
 
-	choice := selectNextProvingPeriodChallengeEpoch(currentHeight, windowStart, challengeWindow, challengeFinalityBig.Int64())
+	inactivityWindowBig, err := pdpVerifier.INACTIVITYWINDOW(contract.EthCallOpts(ctx))
+	if err != nil {
+		return n.handleNextProvingPeriodPreflightError(ctx, dataSetId, currentHeight, xerrors.Errorf("failed to get inactivity window: %w", err))
+	}
+	if inactivityWindowBig == nil || !inactivityWindowBig.IsInt64() {
+		return false, xerrors.Errorf("inactivity window %v does not fit in int64", inactivityWindowBig)
+	}
+	// PDPVerifier MAX_FINALITY is INACTIVITY_WINDOW/2. A challenge epoch farther
+	// ahead than that reverts ExcessiveChallengeDelay until the chain catches up.
+	maxFinality := inactivityWindowBig.Int64() / 2
+
+	choice := selectNextProvingPeriodChallengeEpoch(currentHeight, windowStart, challengeWindow, challengeFinalityBig.Int64(), maxFinality)
 	timing := nextProvingPeriodTiming{
 		WindowStart:     windowStart,
 		ChallengeWindow: challengeWindow,
+		MaxFinality:     maxFinality,
 		Valid:           true,
 	}
 	if !choice.Send {
-		// The listener window start is already inside PDPVerifier's finality
-		// band or behind the current height, so there is no legal challenge
-		// epoch until the next period opens. Park until then without alerting.
 		if err := deferNextProvingPeriodUntil(ctx, n.db, dataSetId, choice.RetryAtEpoch); err != nil {
 			return false, err
 		}
-		log.Infow("Waiting for next proving period; challenge window start is too close or past",
-			"dataSetId", dataSetId, "height", currentHeight, "windowStart", windowStart,
-			"challengeWindow", challengeWindow, "challengeFinality", challengeFinalityBig.Int64(),
-			"retryEpoch", choice.RetryAtEpoch)
+		if windowStart > currentHeight+maxFinality {
+			log.Infow("Waiting until the challenge window start is within max finality",
+				"dataSetId", dataSetId, "height", currentHeight, "windowStart", windowStart,
+				"maxFinality", maxFinality, "retryEpoch", choice.RetryAtEpoch)
+		} else {
+			// The listener window start is already inside PDPVerifier's finality
+			// band or behind the current height, so there is no legal challenge
+			// epoch until the next period opens.
+			log.Infow("Waiting for next proving period; challenge window start is too close or past",
+				"dataSetId", dataSetId, "height", currentHeight, "windowStart", windowStart,
+				"challengeWindow", challengeWindow, "challengeFinality", challengeFinalityBig.Int64(),
+				"retryEpoch", choice.RetryAtEpoch)
+		}
 		return true, nil
 	}
 	next_prove_at := big.NewInt(choice.ChallengeEpoch)
@@ -608,19 +626,28 @@ func handleNextProvingPeriodSendError(ctx context.Context, tx *harmonydb.Tx, pro
 		log.Warnw("Proving period scheduling blocked by pending piece deletions; draining first",
 			"dataSetId", dataSetId, "subsystem", alertSubsystem, "height", currentHeight, "error", sendErr)
 		return provingAlertNone, nil
-	case IsInsufficientChallengeDelayError(sendErr), IsExcessiveChallengeDelayError(sendErr):
-		// The challenge epoch is no longer usable at this height. When nextPP
-		// still has the listener window, wait until that window ends so the
-		// next period opens with a legal epoch. initPP has no catch-up window
-		// and parks for a day instead.
-		if retryAt, ok := challengeDelayRetryEpoch(timing); ok {
+	case IsInsufficientChallengeDelayError(sendErr):
+		// The epoch was closer than PDPVerifier's challenge finality. initPP
+		// reads InitChallengeWindowStart on every attempt, and nextPP re-reads
+		// the listener window, so retry the task and recompute. Resending this
+		// same epoch cannot succeed: the delay only shrinks.
+		log.Warnw("Retrying proving period scheduling after insufficient challenge delay",
+			"dataSetId", dataSetId, "subsystem", alertSubsystem, "height", currentHeight, "error", sendErr)
+		return provingAlertSendError, sendErr
+	case IsExcessiveChallengeDelayError(sendErr):
+		// The epoch is already behind this height, or farther ahead than
+		// MAX_FINALITY. nextPP waits until the window start is legal, which is
+		// the next period when the window is already closed and
+		// windowStart-MAX_FINALITY when it is only too far ahead. initPP has
+		// no listener window and parks for a day instead.
+		if retryAt, ok := challengeDelayRetryEpoch(timing, currentHeight); ok {
 			if err := deferDatasetProvingRecheckUntil(tx, dataSetId, retryAt); err != nil {
 				return provingAlertNone, err
 			}
-			log.Infow("Deferring proving period scheduling until the next period after a challenge-delay revert",
+			log.Infow("Deferring proving period scheduling after an excessive challenge delay",
 				"dataSetId", dataSetId, "subsystem", alertSubsystem, "height", currentHeight,
 				"windowStart", timing.WindowStart, "challengeWindow", timing.ChallengeWindow,
-				"retryEpoch", retryAt, "error", sendErr)
+				"maxFinality", timing.MaxFinality, "retryEpoch", retryAt, "error", sendErr)
 			return provingAlertNone, nil
 		}
 		if err := deferDatasetProvingRecheck(tx, dataSetId, currentHeight); err != nil {

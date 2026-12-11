@@ -302,8 +302,9 @@ func IsRefreshProvingStateError(err error) bool {
 
 // IsExcessiveChallengeDelayError returns true when initPP/nextPP used a
 // challenge epoch already at or behind the current block (delay underflows in
-// PDPVerifier) or farther ahead than MAX_FINALITY. nextPP treats this as a
-// catch-up timing wait when it still has the listener window.
+// PDPVerifier) or farther ahead than MAX_FINALITY. nextPP waits until that
+// window start is legal: the next period when it is already behind, or
+// windowStart-MAX_FINALITY when it is only too far ahead.
 func IsExcessiveChallengeDelayError(err error) bool {
 	if err == nil {
 		return false
