@@ -1,6 +1,7 @@
 package filecoinpayment
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
@@ -143,6 +144,101 @@ func TestDeferredSettleGas(t *testing.T) {
 	if !deferredSettleGasKnown(8, big.NewInt(100), big.NewInt(1), big.NewInt(500)) {
 		t.Fatal("seen rail pruned")
 	}
+}
+
+func TestSettleStepUpTo(t *testing.T) {
+	const (
+		settled  = int64(1000)
+		baseGas  = uint64(40_000_000)
+		epochGas = uint64(42_000_000)
+	)
+	outOfGas := errors.New("call ran out of gas")
+
+	// estimator prices a range at baseGas plus epochGas an epoch, and runs out
+	// of gas past outOfGasAt epochs, as an estimate over the block limit does.
+	estimator := func(outOfGasAt int64, calls *int) func(*big.Int) (uint64, error) {
+		return func(upTo *big.Int) (uint64, error) {
+			*calls++
+			epochs := upTo.Int64() - settled
+			if epochs > outOfGasAt {
+				return 0, outOfGas
+			}
+			return baseGas + epochGas*uint64(epochs), nil
+		}
+	}
+	// largest is the longest range the estimator prices within the limit.
+	largest := int64((MAX_SETTLE_STEP_GAS - baseGas) / epochGas)
+
+	t.Run("a target within the limit is kept", func(t *testing.T) {
+		calls := 0
+		got, err := settleStepUpTo(big.NewInt(settled), big.NewInt(settled+largest), estimator(1<<40, &calls))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != settled+largest || calls != 1 {
+			t.Fatalf("got %d after %d estimates, want %d after 1", got, calls, settled+largest)
+		}
+	})
+
+	t.Run("a target over the limit is shortened to fit", func(t *testing.T) {
+		calls := 0
+		estimate := estimator(1<<40, &calls)
+		got, err := settleStepUpTo(big.NewInt(settled), big.NewInt(settled+185), estimate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gas, _ := estimate(big.NewInt(got))
+		if got <= settled || gas > MAX_SETTLE_STEP_GAS {
+			t.Fatalf("settling to %d costs %d gas, over the limit %d", got, gas, MAX_SETTLE_STEP_GAS)
+		}
+		if got < settled+largest*9/10 {
+			t.Fatalf("settling to %d leaves most of the limit unused; %d fits", got, settled+largest)
+		}
+	})
+
+	t.Run("a backlog that runs out of gas is shortened to fit", func(t *testing.T) {
+		calls := 0
+		estimate := estimator(230, &calls)
+		got, err := settleStepUpTo(big.NewInt(settled), big.NewInt(settled+25_000), estimate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gas, _ := estimate(big.NewInt(got))
+		if got <= settled || gas > MAX_SETTLE_STEP_GAS {
+			t.Fatalf("settling to %d costs %d gas, over the limit %d", got, gas, MAX_SETTLE_STEP_GAS)
+		}
+	})
+
+	t.Run("one epoch over the limit is still settled", func(t *testing.T) {
+		got, err := settleStepUpTo(big.NewInt(settled), big.NewInt(settled+40), func(*big.Int) (uint64, error) {
+			return MAX_SETTLE_STEP_GAS + 1, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != settled+1 {
+			t.Fatalf("got %d, want %d", got, settled+1)
+		}
+	})
+
+	t.Run("one epoch that runs out of gas is an error", func(t *testing.T) {
+		_, err := settleStepUpTo(big.NewInt(settled), big.NewInt(settled+40), func(*big.Int) (uint64, error) {
+			return 0, outOfGas
+		})
+		if !errors.Is(err, outOfGas) {
+			t.Fatalf("got %v, want the out of gas error", err)
+		}
+	})
+
+	t.Run("any other estimate error is returned", func(t *testing.T) {
+		reverted := errors.New("execution reverted")
+		_, err := settleStepUpTo(big.NewInt(settled), big.NewInt(settled+40), func(*big.Int) (uint64, error) {
+			return 0, reverted
+		})
+		if !errors.Is(err, reverted) {
+			t.Fatalf("got %v, want the revert", err)
+		}
+	})
 }
 
 func TestActiveRailOwesNothing(t *testing.T) {
