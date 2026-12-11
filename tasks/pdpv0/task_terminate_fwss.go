@@ -222,6 +222,7 @@ func (t *TerminateFWSSTask) schedule(ctx context.Context, addTaskFunc harmonytas
 				)
 				UPDATE pdp_delete_data_set p
 				SET terminate_service_task_id = $1,
+				    last_task_id = $1,
 				    client_terminate_service_task_id = CASE
 				        WHEN p.client_requested_termination THEN $1
 				        ELSE p.client_terminate_service_task_id

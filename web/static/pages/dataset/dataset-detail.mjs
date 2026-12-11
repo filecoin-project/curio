@@ -3,19 +3,8 @@ import RPCCall from '/lib/jsonrpc.mjs'
 import { formatDate } from '/lib/dateutil.mjs'
 import { loadingSpinner, loadingBlock, loadingCssText } from '/lib/loading.mjs'
 import '/ux/yesno.mjs'
-
-function formatBytes(bytes) {
-  const n = Number(bytes || 0)
-  if (n === 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  let v = n
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`
-}
+import { renderDeletionBlock } from '/lib/pdp-deletion.mjs'
+import { formatBytes, shortDate, shortHash } from '/lib/pdp-format.mjs'
 
 function formatLifespan(seconds) {
   if (seconds == null) return '—'
@@ -28,13 +17,19 @@ function formatLifespan(seconds) {
   return `${m}m`
 }
 
-function shortHash(h) {
-  if (!h || h.length < 14) return h || '—'
-  return `${h.slice(0, 8)}…${h.slice(-6)}`
-}
-
 function maybeLoading(loading, value) {
   return loading ? loadingSpinner() : value
+}
+
+function paymentsRemainingLabel(p) {
+  if (p?.fundingUnbounded) return 'No end'
+  if (p?.paymentsRemaining != null) return p.paymentsRemaining
+  return '—'
+}
+
+function fundedUntilLabel(p) {
+  if (p?.fundingUnbounded) return 'No end'
+  return p?.fundedUntilEpoch || '—'
 }
 
 function statusTone(status) {
@@ -102,34 +97,16 @@ function epochsLabel(n) {
   return html`<span class="mono">${n}</span> <span class="muted">epochs</span>`
 }
 
-function formatAtRiskDeleteDate(atRisk) {
-  if (!atRisk) return 'the scheduled deletion date'
-  if (atRisk.projectedDeleteAt) {
-    const d = new Date(atRisk.projectedDeleteAt)
-    const date = d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
-    if (atRisk.projectedDeleteEpoch != null) {
-      return `${date} (epoch ${atRisk.projectedDeleteEpoch})`
-    }
-    return date
-  }
-  if (atRisk.deleteDatePending) return 'pending confirmation'
-  return 'the scheduled deletion date'
-}
-
 function atRiskBannerTitle(atRisk) {
   switch (atRisk?.status) {
     case 'grace': return 'Payment grace'
     case 'terminated': return atRisk?.reason === 'proving_failure' ? 'Proving stopped' : 'Service terminated'
-    case 'terminating': return 'Service termination'
-    case 'pending_delete': return 'Pending deletion'
     default: return 'Payment status'
   }
 }
 
 function atRiskBannerMessage(atRisk) {
   const owner = atRisk?.payer ? `owner (payer ${atRisk.payer})` : 'dataset owner (if known)'
-  const deleteDate = formatAtRiskDeleteDate(atRisk)
-  const contactOwner = atRisk?.reason === 'operator_requested' ? '' : ` Contact the ${owner}.`
   if (atRisk?.status === 'grace') {
     return `Contact the ${owner} to bring payments current.`
   }
@@ -138,12 +115,6 @@ function atRiskBannerMessage(atRisk) {
       return 'The service for this dataset ended or the dataset was removed on chain. Curio keeps the data until its deletion is requested.'
     }
     return 'Service for this dataset was terminated on chain. Curio keeps the data until its deletion is requested.'
-  }
-  if (atRisk?.status === 'pending_delete') {
-    return `This dataset is pending deletion on ${deleteDate}.${contactOwner}`
-  }
-  if (atRisk?.status === 'terminating') {
-    return `Service termination is confirmed. Scheduled for deletion on ${deleteDate}.${contactOwner} Payment will not stop that.`
   }
   return `Contact the ${owner}.`
 }
@@ -158,8 +129,8 @@ function deletionInProgress(atRisk) {
   return atRisk?.status === 'terminating' || atRisk?.status === 'pending_delete'
 }
 
-function shortDate(value) {
-  return new Date(value).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+function datasetTitle(id) {
+  return id ? `Dataset ${id}` : 'Dataset'
 }
 
 function deleteConsequence(atRisk, payments) {
@@ -187,9 +158,14 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
     paymentsError: { type: String },
     interactionsStatus: { type: String },
     interactionsError: { type: String },
+    income: { type: Object },
+    incomeStatus: { type: String },
     confirmOpen: { type: Boolean },
     deleteBusy: { type: Boolean },
     deleteError: { type: String },
+    deletion: { type: Object },
+    deletionFailed: { type: Boolean },
+    deleteAccepted: { type: Boolean },
   }
 
   constructor() {
@@ -202,9 +178,15 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
     this.paymentsError = null
     this.interactionsStatus = 'idle'
     this.interactionsError = null
+    this.income = null
+    this.incomeStatus = 'idle'
     this.confirmOpen = false
     this.deleteBusy = false
     this.deleteError = null
+    this.deletion = null
+    this.deletionFailed = false
+    this.deleteAccepted = false
+    this.loadSeq = 0
     this.load()
   }
 
@@ -236,6 +218,7 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         return
       }
     }
+    this.deleteAccepted = true
     this.deleteBusy = false
     this.confirmOpen = false
     await this.load()
@@ -250,6 +233,22 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
     }
     const numId = Number(id)
 
+    // An answer from an earlier load must not replace a newer one.
+    const seq = ++this.loadSeq
+    this.deletion = null
+    this.deletionFailed = false
+    const deletionP = RPCCall('PDPDataSetDeletion', [numId])
+      .then((deletion) => {
+        if (seq !== this.loadSeq) return
+        this.deletion = deletion
+        this.deleteAccepted = false
+      })
+      .catch((e) => {
+        if (seq !== this.loadSeq) return
+        console.warn('Dataset deletion progress load failed:', e)
+        this.deletionFailed = true
+      })
+
     try {
       this.data = await RPCCall('PDPDataSetDetail', [numId])
       this.loadError = null
@@ -259,9 +258,19 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
       return
     }
 
-    // Late-populate chain payments + interactions in parallel.
+    // Late-populate chain payments, income + interactions in parallel.
     this.paymentsStatus = 'loading'
     this.interactionsStatus = 'loading'
+    this.incomeStatus = 'loading'
+
+    // Without income records there is nothing to show, whatever the cause.
+    const incomeP = RPCCall('PDPDataSetIncome', [numId])
+      .then((income) => { this.income = income })
+      .catch((e) => {
+        console.warn('Dataset income load failed:', e)
+        this.income = null
+      })
+      .finally(() => { this.incomeStatus = 'ready' })
 
     const paymentsP = RPCCall('PDPDataSetPayments', [numId])
       .then((payments) => {
@@ -288,30 +297,12 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         this.interactionsStatus = 'error'
       })
 
-    await Promise.allSettled([paymentsP, interactionsP])
+    await Promise.allSettled([paymentsP, interactionsP, incomeP, deletionP])
   }
 
   static styles = css``
 
-  render() {
-    if (this.loadError) {
-      return html`<p style="color: var(--color-danger-fg, #f85149)">${this.loadError}</p>`
-    }
-    if (!this.data) {
-      return html`
-        <style>${loadingCssText}</style>
-        ${loadingBlock('Loading dataset…')}
-      `
-    }
-
-    const d = this.data
-    const p = this.payments
-    const proven = p?.provenThisPeriod
-    const paymentsLoading = this.paymentsStatus === 'loading'
-    const interactionsLoading = this.interactionsStatus === 'loading'
-    const head = d.headEpoch ?? p?.headEpoch
-    const provingNote = statusSummary(d, proven)
-
+  renderHead() {
     return html`
       <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet" crossorigin="anonymous" />
       <link rel="stylesheet" href="/ux/main.css" />
@@ -442,9 +433,82 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         .confirm-dialog h3 { font-size: 16px; font-weight: 600; margin: 0 0 12px; }
         .confirm-dialog p { margin: 0 0 8px; }
         .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+        .deletion-block h2 { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 16px; flex-wrap: wrap; }
+        .deletion-request { font-size: 13px; font-weight: 400; }
+        .deletion-step {
+          display: grid;
+          grid-template-columns: 20px minmax(180px, 250px) minmax(0, 1fr);
+          gap: 4px 12px;
+          padding: 8px 0;
+          border-top: 1px solid var(--color-border-muted);
+          line-height: 1.45;
+        }
+        .deletion-step:first-child { border-top: 0; padding-top: 0; }
+        .deletion-step:last-child { padding-bottom: 0; }
+        .deletion-icon { text-align: center; font-weight: 600; }
+        .deletion-info { color: var(--color-info-fg); }
+        .deletion-warn { color: var(--color-warning-fg); }
+        .deletion-name { font-weight: 500; }
+        .deletion-bar {
+          height: 6px;
+          max-width: 320px;
+          margin-top: 6px;
+          border-radius: 3px;
+          background: var(--color-bg-elevated);
+          overflow: hidden;
+        }
+        .deletion-bar > span { display: block; height: 100%; background: var(--color-info-fg); }
+        .deletion-error { margin-top: 4px; font-family: ui-monospace, monospace; font-size: 12px; word-break: break-word; }
+        @media (max-width: 720px) {
+          .deletion-step { grid-template-columns: 20px minmax(0, 1fr); }
+          .deletion-detail { grid-column: 2; }
+        }
       </style>
+    `
+  }
 
-      ${d.paymentAtRisk?.atRisk ? html`
+  render() {
+    if (this.loadError) {
+      if (this.deletion?.state !== 'in_progress') {
+        return html`<p style="color: var(--color-danger-fg, #f85149)">${this.loadError}</p>`
+      }
+      return html`
+        ${this.renderHead()}
+        <div class="top-line">
+          <a class="back" href="/pages/datasets/">← DataSets</a>
+          <h1 class="title">${datasetTitle(new URLSearchParams(window.location.search).get('id'))}</h1>
+        </div>
+        ${renderDeletionBlock(this.deletion, null)}
+        <p class="err">${this.loadError}</p>
+      `
+    }
+    if (!this.data) {
+      return html`
+        <style>${loadingCssText}</style>
+        ${loadingBlock('Loading dataset…')}
+      `
+    }
+
+    const d = this.data
+    const p = this.payments
+    const proven = p?.provenThisPeriod
+    const paymentsLoading = this.paymentsStatus === 'loading'
+    const interactionsLoading = this.interactionsStatus === 'loading'
+    const income = this.income
+    const incomeLoading = this.incomeStatus === 'loading'
+    const recorded = !!income?.recordedSince
+    const head = d.headEpoch ?? p?.headEpoch
+    const provingNote = statusSummary(d, proven)
+    const deleting = this.deletion
+      ? this.deletion.state === 'in_progress'
+      : (this.deleteAccepted || deletionInProgress(d.paymentAtRisk))
+    const atRiskStatus = d.paymentAtRisk?.status
+    const showBanner = d.paymentAtRisk?.atRisk && !deleting && (atRiskStatus === 'grace' || atRiskStatus === 'terminated')
+
+    return html`
+      ${this.renderHead()}
+
+      ${showBanner ? html`
         <div class="payment-at-risk-banner">
           <strong>${atRiskBannerTitle(d.paymentAtRisk)}</strong>
           ${atRiskBannerMessage(d.paymentAtRisk)}
@@ -453,9 +517,20 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
 
       <div class="top-line">
         <a class="back" href="/pages/datasets/">← DataSets</a>
-        <h1 class="title">DataSet</h1>
+        <h1 class="title">${datasetTitle(d.id)}</h1>
         ${d.exploreUrl ? html`<a class="back" href="${d.exploreUrl}" target="_blank" rel="noopener noreferrer">Explore pieces ↗</a>` : ''}
       </div>
+
+      ${!deleting ? '' : this.deletion?.state === 'in_progress'
+        ? renderDeletionBlock(this.deletion, d)
+        : html`
+          <div class="info-block deletion-block mb-3">
+            <h2>Deletion</h2>
+            ${this.deletionFailed
+              ? html`<p class="section-note err">Couldn't load the deletion progress.</p>`
+              : loadingBlock('Loading deletion progress…')}
+          </div>
+        `}
 
       <div class="detail-grid">
         <div class="info-block">
@@ -477,12 +552,12 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
           ${paymentsLoading ? html`<p class="section-note">${loadingSpinner({ label: 'Loading from chain', size: 'sm' })}</p>` : ''}
           ${this.paymentsError && !paymentsLoading ? html`<p class="section-note err">${this.paymentsError}</p>` : ''}
           <div class="metric-label">Payments remaining</div>
-          <div class="metric">${maybeLoading(paymentsLoading, p?.paymentsRemaining != null ? p.paymentsRemaining : '—')}</div>
+          <div class="metric">${maybeLoading(paymentsLoading, paymentsRemainingLabel(p))}</div>
           <dl class="kv">
             <dt>Payer wallet</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.payer || '—')}</dd>
             <dt>Payee</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.payee || '—')}</dd>
             <dt>Available funds</dt><dd class="mono">${maybeLoading(paymentsLoading, `${p?.availableFunds || '—'} USDFC`)}</dd>
-            <dt>Funded until</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.fundedUntilEpoch || '—')}</dd>
+            <dt>Funded until</dt><dd class="mono">${maybeLoading(paymentsLoading, fundedUntilLabel(p))}</dd>
             <dt>Lockup period</dt><dd class="mono">${maybeLoading(paymentsLoading, `${p?.lockupPeriod || '—'} epochs`)}</dd>
             <dt>Payment rate</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.paymentRate || '—')}</dd>
             <dt>PDP rail</dt><dd class="mono">${maybeLoading(paymentsLoading, p?.pdpRailId || '—')}</dd>
@@ -527,6 +602,18 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
         <h2>Income</h2>
         <div class="income-metrics">
           <div>
+            <div class="metric-label">Recorded income</div>
+            <div class="metric">${maybeLoading(incomeLoading, recorded
+              ? html`${income.recordedIncome}<span class="metric-unit">USDFC</span>`
+              : '—')}</div>
+            ${incomeLoading ? '' : html`
+              <p class="section-note muted">${recorded ? `After fees · since ${shortDate(income.recordedSince)}` : 'Not recorded yet'}</p>
+            `}
+            ${recorded && income.missingPeriods > 0 ? html`
+              <p class="section-note muted">May be incomplete: ${income.missingPeriods} gap${income.missingPeriods === 1 ? '' : 's'} in the record</p>
+            ` : ''}
+          </div>
+          <div>
             <div class="metric-label">Income per month</div>
             <div class="metric">${maybeLoading(paymentsLoading, p?.monthlyIncome
               ? html`${p.monthlyIncome}<span class="metric-unit">USDFC</span>`
@@ -540,14 +627,12 @@ customElements.define('pdp-dataset-detail', class PdpDatasetDetail extends LitEl
           </div>
         </div>
         ${p?.removedOnChain ? html`<p class="section-note muted">No longer on chain</p>` : ''}
-        <div class="income-actions">
-          ${deletionInProgress(d.paymentAtRisk)
-            ? html`<p class="section-note muted">Deletion in progress</p>`
-            : html`
-              <button type="button" class="btn btn-danger btn-sm" ?disabled=${paymentsLoading}
-                @click=${() => this.openDeleteConfirm()}>Delete dataset</button>
-            `}
-        </div>
+        ${deleting ? '' : html`
+          <div class="income-actions">
+            <button type="button" class="btn btn-danger btn-sm" ?disabled=${paymentsLoading}
+              @click=${() => this.openDeleteConfirm()}>Delete dataset</button>
+          </div>
+        `}
       </div>
 
       ${this.confirmOpen ? html`

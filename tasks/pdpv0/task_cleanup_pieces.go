@@ -200,7 +200,8 @@ func (t *CleanupPiecesTask) schedule(ctx context.Context, addTaskFunc harmonytas
 					LIMIT 1
 				)
 				UPDATE pdp_delete_data_set p
-				SET cleanup_pieces_task_id = $1
+				SET cleanup_pieces_task_id = $1,
+				    last_task_id = $1
 				FROM pending
 				WHERE p.id = pending.id
 				  AND p.cleanup_pieces_task_id IS NULL
