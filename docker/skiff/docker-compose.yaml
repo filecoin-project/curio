@@ -66,6 +66,8 @@ services:
     # Same window the updater uses when it recreates this container.
     stop_grace_period: 5m
     logging: *default-logging
+    labels:
+      - com.centurylinklabs.watchtower.scope=curio-pdp
     environment:
       # Default 5 parallel snapshot chunks; R2 often RSTs them and Forest restarts from 0%.
       - FOREST_DOWNLOAD_CONNECTIONS=${FOREST_DOWNLOAD_CONNECTIONS:-1}
@@ -130,6 +132,7 @@ services:
     logging: *default-logging
     labels:
       <<: *skiff-ports
+      com.centurylinklabs.watchtower.scope: curio-pdp
     ports:
       - "127.0.0.1:4701:4701" # Admin GUI (localhost only — not for public internet)
       - "80:80"               # Public PDP HTTP (default when DelegateTLS=true)
@@ -144,11 +147,16 @@ services:
       - skiff-net
 
   # Pulls the tags skiff and skiff-forest are already running and recreates those containers.
+  # Container names select updates. Scope curio-pdp also limits the startup
+  # duplicate-instance check, so this updater leaves a Watchtower that manages
+  # other apps on the same host running.
   updater:
     container_name: curio-updater
-    image: containrrr/watchtower:latest
+    image: nickfedor/watchtower:1.25.0
     restart: unless-stopped
     logging: *default-logging
+    labels:
+      - com.centurylinklabs.watchtower.scope=curio-pdp
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-    command: ["--interval", "3600", "--stop-timeout", "5m", "skiff", "skiff-forest"]
+    command: ["--interval", "3600", "--stop-timeout", "5m", "--scope", "curio-pdp", "skiff", "skiff-forest"]
