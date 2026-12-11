@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS pdp_msp_keys;
+DROP TABLE IF EXISTS pdp_msps;
