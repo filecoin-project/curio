@@ -233,7 +233,7 @@ Pulling this Compose file and running `up -d` turns automatic updates on for Cur
 |-----|-----------------|
 | `filecoin/curio-pdp:latest` | Each stable GitHub release. Default `SKIFF_IMAGE`. |
 | `filecoin/curio-pdp:<version>` | Only if that exact tag is published again. |
-| `filecoin/curio-pdp:calibnet` | Each stable GitHub release, calibration build. Default on the calibnet overlay. |
+| `filecoin/curio-pdp:calibnet` | Each stable GitHub release, calibration build. With the bundled `.env`, set `SKIFF_IMAGE=filecoin/curio-pdp:calibnet` explicitly when using the calibnet overlay. |
 | `filecoin/curio-pdp:<version>-calibnet` | Only if that exact tag is published again. |
 
 A pinned version updates only when that tag's digest changes. For calibration, set `SKIFF_IMAGE=filecoin/curio-pdp:calibnet` (the overlay's default when that variable is unset). The updater follows the image on each running container, so a new `SKIFF_IMAGE` or `FOREST_IMAGE` takes effect after Compose recreates that container.
@@ -352,7 +352,7 @@ From a clone:
 
 ```bash
 make docker/curio-pdp   # filecoin/curio-pdp:dev
-make skiff/up           # build :dev, then compose up
+make skiff/up           # build :dev, stop updater, compose up skiff
 make skiff/calibnet/up
 ```
 
@@ -361,7 +361,7 @@ make curio-pdp          # native binary (synonym: make skiff)
 make calibnet-curio-pdp
 ```
 
-The bundled `.env` and Compose defaults use the published mainnet image. The `make skiff/up` and `make skiff/calibnet/up` targets build and select their local `:dev` and `:calibnet-dev` images explicitly, then stop the updater.
+The bundled `.env` and Compose defaults use the published mainnet image. The `make skiff/up` and `make skiff/calibnet/up` targets build and select their local `:dev` and `:calibnet-dev` images explicitly. They stop the updater, then run `up -d skiff`, which starts Forest and Yugabyte and leaves the updater stopped.
 
 ### Native binary (optional)
 

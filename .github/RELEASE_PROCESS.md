@@ -329,7 +329,7 @@ Operators pull these images via `docker/skiff/docker-compose.yaml` (`SKIFF_IMAGE
 
 Manual `workflow_dispatch` follows the same rule: with `prerelease` left checked, the run pushes only the version tags. Unchecking it also pushes `:latest` and `:calibnet` from the dispatched commit.
 
-Local development continues to use `make docker/curio-pdp` → `filecoin/curio-pdp:dev`. `make skiff/up` and `make skiff/calibnet/up` stop the updater after start.
+Local development continues to use `make docker/curio-pdp` → `filecoin/curio-pdp:dev`. `make skiff/up` and `make skiff/calibnet/up` stop the updater, then start `skiff` and its dependencies without starting the updater.
 
 ## Common Release Mistakes
 
