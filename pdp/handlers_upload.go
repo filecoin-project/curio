@@ -26,6 +26,7 @@ import (
 	"github.com/filecoin-project/go-state-types/abi"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
+	"github.com/filecoin-project/curio/lib/keysmith"
 	"github.com/filecoin-project/curio/lib/parkpiece"
 	"github.com/filecoin-project/curio/lib/piecestore"
 	"github.com/filecoin-project/curio/lib/proof"
@@ -914,6 +915,10 @@ func (p *PDPService) handlePieceUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := p.finalizeDirectUpload(ctx, uploadUUID.String(), serviceID, pieceCidV1.String(), claim, checkSize); err != nil {
+		if errors.Is(err, keysmith.ErrInvalidEnvelope) {
+			httpServerError(w, http.StatusBadRequest, "Piece is missing a valid encryption envelope", err)
+			return
+		}
 		httpServerError(w, http.StatusInternalServerError, "Failed to finalize piece upload", err)
 		return
 	}
