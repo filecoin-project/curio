@@ -166,7 +166,7 @@ func processIPNICleanup(ctx context.Context, db *harmonydb.DB, cfg *config.HTTPC
 										      SELECT 1 FROM pdp_data_set_piece_adds a
 										      WHERE a.pdp_pieceref = pr.id
 										        AND a.pieces_added = FALSE
-										        AND (a.add_message_ok IS NULL OR a.add_message_ok = TRUE)
+										        AND (a.add_message_ok IS NULL OR a.add_message_ok IN (TRUE, FALSE))
 										  )`, hours)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to select pending piece deletes: %w", err)
@@ -221,7 +221,7 @@ func processIPNICleanup(ctx context.Context, db *harmonydb.DB, cfg *config.HTTPC
 					      SELECT 1 FROM pdp_data_set_piece_adds a
 					      WHERE a.pdp_pieceref = $1
 					        AND a.pieces_added = FALSE
-					        AND (a.add_message_ok IS NULL OR a.add_message_ok = TRUE)
+					        AND (a.add_message_ok IS NULL OR a.add_message_ok IN (TRUE, FALSE))
 					  )
 				)`, piece.ID).Scan(&deletable)
 				if err != nil {
@@ -401,7 +401,7 @@ func processIndexCleanup(ctx context.Context, db *harmonydb.DB, idx IndexCleaner
 			pr.data_set_refcount = 0 AND NOT EXISTS (
 				SELECT 1 FROM pdp_data_set_piece_adds a
 				WHERE a.pdp_pieceref = pr.id AND a.pieces_added = FALSE
-				  AND (a.add_message_ok IS NULL OR a.add_message_ok = TRUE)
+				  AND (a.add_message_ok IS NULL OR a.add_message_ok IN (TRUE, FALSE))
 			),
 			EXISTS(SELECT 1 FROM pdp_piecerefs other WHERE other.piece_cid = pr.piece_cid AND other.id != pr.id)
 			FROM pdp_piecerefs pr WHERE pr.id = $1`, piece.ID).Scan(&deletable, &shared)
@@ -460,7 +460,7 @@ func deletePieceRef(tx *harmonydb.Tx, piece pieceCleanup) (bool, error) {
 		  AND NOT EXISTS (
 			SELECT 1 FROM pdp_data_set_piece_adds a
 			WHERE a.pdp_pieceref = $1 AND a.pieces_added = FALSE
-			  AND (a.add_message_ok IS NULL OR a.add_message_ok = TRUE)
+			  AND (a.add_message_ok IS NULL OR a.add_message_ok IN (TRUE, FALSE))
 		  )`, piece.ID)
 	if err != nil {
 		return false, xerrors.Errorf("failed to delete PDP piece ref id=%d: %w", piece.ID, err)

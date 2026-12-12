@@ -383,3 +383,28 @@ func TestPieceGCPendingAddProtectsReferencesBetweenPhases(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, pieces)
 }
+
+func TestPieceGCRevertedAddKeepsReferences(t *testing.T) {
+	db, piece := newPieceGCFixture(t)
+	insertPieceGCAdvertisement(t, db, piece, false)
+	pieces, err := processIPNICleanup(t.Context(), db, &config.HTTPConfig{}, config.NewDynamic(2))
+	require.NoError(t, err)
+	require.Len(t, pieces, 1)
+	assertPieceGCState(t, db, piece, true, 1)
+
+	const FAILED_HASH = "0x00000000000000000000000000000000000000000000000000000000000000ff"
+	// Simulate a reverted tx recorded in message_waits_eth.
+	_, err = db.Exec(t.Context(), `INSERT INTO message_waits_eth (signed_tx_hash, tx_status, tx_success) VALUES ($1, 'confirmed', FALSE)`, FAILED_HASH)
+	require.NoError(t, err)
+	// pdp_data_set_piece_adds row with explicit add_message_ok = FALSE (set by triggers).
+	_, err = db.Exec(t.Context(), `INSERT INTO pdp_data_set_piece_adds (
+		piece, add_message_hash, add_message_index, sub_piece, sub_piece_offset, sub_piece_size, pdp_pieceref, add_message_ok
+	) VALUES ($1, $2, 0, $1, 0, $3, $4, FALSE)`, piece.v1.String(), FAILED_HASH, notifyTestPaddedSize, piece.pdpRef)
+	require.NoError(t, err)
+
+	cleaner := &pieceGCIndexCleaner{}
+	require.NoError(t, processIndexCleanup(t.Context(), db, cleaner, pieces))
+	// GC should not attempt to remove indexes while a reverted add exists.
+	require.Empty(t, cleaner.calls)
+	assertPieceGCState(t, db, piece, true, 1)
+}
