@@ -116,18 +116,24 @@ docker/skiff: docker/curio-pdp
 docker/skiff-calibnet: docker/curio-pdp-calibnet
 .PHONY: docker/skiff-calibnet
 
+# :dev is a local tag. Stop the updater first. up -d skiff starts its
+# dependencies and does not start the updater.
 skiff/up: docker/curio-pdp
+	$(skiff_compose) stop updater
 	SKIFF_MAKE_TARGET=skiff SKIFF_IMAGE=$(curio_pdp_image):dev \
-		$(skiff_compose) up -d
+		$(skiff_compose) up -d skiff
 .PHONY: skiff/up
 
 skiff/down:
 	$(skiff_compose) down
 .PHONY: skiff/down
 
+# :calibnet-dev is a local tag. Stop the updater first. up -d skiff starts its
+# dependencies and does not start the updater.
 skiff/calibnet/up: docker/curio-pdp-calibnet
+	$(skiff_compose_calibnet) stop updater
 	SKIFF_MAKE_TARGET=calibnet-skiff SKIFF_IMAGE=$(curio_pdp_image):calibnet-dev \
-		$(skiff_compose_calibnet) up -d
+		$(skiff_compose_calibnet) up -d skiff
 .PHONY: skiff/calibnet/up
 
 skiff/calibnet/down:
