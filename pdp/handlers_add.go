@@ -2,6 +2,7 @@ package pdp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -433,16 +434,40 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	// Step 9: Send the transaction
+	// Step 9: Record the add intent before broadcast, and pre-insert piece_adds bound to the intent.
+	// An intent whose pieces were deleted, or whose send failed, is removed so the piece can be added again.
+	sum := sha256.Sum256(append([]byte(nil), extraDataBytes...))
+	intentID, existingSignedHash, ownsIntent, ierr := p.claimAddIntent(workCtx, serviceLabel, dataSetIdUint64, sum[:], payload.Pieces, subPieceInfoMap, mustIndex)
+	if ierr != nil {
+		httpServerError(w, http.StatusInternalServerError, "Internal server error", ierr)
+		return
+	}
+
+	// If we found an existing signed hash, return idempotent success.
+	if existingSignedHash.Valid && existingSignedHash.String != "" {
+		loc := path.Join("/pdp/data-sets", dataSetIdStr, "pieces/added", strings.ToLower(existingSignedHash.String))
+		w.Header().Set("Location", loc)
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+
+	// If another request owns the in-progress intent, return 409 (idempotent in-flight).
+	if !ownsIntent {
+		http.Error(w, "addPieces already pending for this data set and extraData", http.StatusConflict)
+		return
+	}
+
+	// Step 10: Send the transaction after durable intent is recorded
 	reason := "pdp-addpieces"
 	txHash, err := p.sender.Send(workCtx, fromAddress, txEth, reason)
 	if err != nil {
 		log.Errorf("Failed to send transaction: %+v", err)
+		p.releaseAddIntentAfterSendError(dataSetIdUint64, intentID)
 		httpServerError(w, http.StatusInternalServerError, "Failed to send transaction: "+err.Error(), err)
 		return
 	}
 
-	// Step 10: Insert database tracking records
+	// Step 11: Insert database tracking records and bind placeholder rows to the signed hash.
 	txHashLower := strings.ToLower(txHash.Hex())
 	log.Infow("PDP AddPieces: Inserting transaction tracking",
 		"txHash", txHashLower,
@@ -473,21 +498,25 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 			return false, fmt.Errorf("expected 1 row to be inserted, got %d", n)
 		}
 
-		// Insert into pdp_data_set_pieces
-		err = p.insertPieceAdds(txdb, &dataSetIdUint64, txHashLower, payload.Pieces, subPieceInfoMap)
+		// Bind placeholder rows to the final signed tx hash.
+		placeholder := addIntentPlaceholder(intentID)
+		_, err = txdb.Exec(`
+			UPDATE pdp_data_set_piece_adds
+			SET add_message_hash = $1
+			WHERE data_set = $2 AND add_message_hash = $3
+		`, txHashLower, dataSetIdUint64, placeholder)
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("binding intent placeholder to signed hash: %w", err)
 		}
 
-		if mustIndex {
-			log.Debugw("Data set metadata exists, marking all subpieces as needing indexing", "dataSetId", dataSetId)
-			subPieceRefIDs := make([]int64, 0, len(subPieceInfoMap))
-			for _, info := range subPieceInfoMap {
-				subPieceRefIDs = append(subPieceRefIDs, info.PDPPieceRefID)
-			}
-			if err := EnableIndexingForPiecesInTx(txdb, serviceLabel, subPieceRefIDs); err != nil {
-				return false, err
-			}
+		// Record the signed hash on the intent.
+		_, err = txdb.Exec(`
+			UPDATE pdp_piece_add_intents
+			SET signed_hash = $1
+			WHERE id = $2
+		`, txHashLower, intentID)
+		if err != nil {
+			return false, fmt.Errorf("updating add intent with signed hash: %w", err)
 		}
 
 		// Return true to commit the transaction

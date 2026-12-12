@@ -25,6 +25,7 @@ import (
 	"github.com/filecoin-project/curio/lib/ethchain"
 	"github.com/filecoin-project/curio/lib/urlhelper"
 	"github.com/filecoin-project/curio/market/ipni/ipniculib"
+	"github.com/filecoin-project/curio/pdp"
 	"github.com/filecoin-project/curio/pdp/contract"
 	"github.com/filecoin-project/curio/tasks/tasknames"
 )
@@ -125,7 +126,12 @@ func processPendingCleanup(ctx context.Context, db *harmonydb.DB, ethClient ethc
 		}
 
 		if !live {
-			_, err = db.Exec(ctx, `DELETE FROM pdp_data_set_pieces WHERE data_set = $1 AND piece_id = $2 AND removed = TRUE`, piece.DataSetID, piece.PieceID)
+			_, err = db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+				if err := pdp.ClearAddIntentForRemovedPiece(tx, piece.DataSetID, piece.PieceID); err != nil {
+					return false, err
+				}
+				return true, nil
+			}, harmonydb.OptionRetry())
 			if err != nil {
 				return xerrors.Errorf("failed to delete piece %d: %w", piece.PieceID, err)
 			}
