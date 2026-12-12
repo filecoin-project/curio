@@ -217,7 +217,7 @@ You can also set `[Subsystems].DataPath` in the `base` config layer, or pass `--
 
 ## Updating components
 
-`docker compose up -d` starts an `updater` service pinned to [Watchtower](https://github.com/nickfedor/watchtower) `nickfedor/watchtower:1.25.0`.  Once an hour the updater pulls the image tags `skiff` and `skiff-forest` are already running and, when a tag has changed, recreates that container with the same configuration, port bindings, and storage mounts. The check uses `--stop-timeout 5m`, so Docker waits five minutes for a container to stop before killing it. The updater, `skiff`, and `skiff-forest` share the scope `curio-pdp`. Container names still select which containers are updated. The scope also limits the startup check for a second Watchtower, so this updater leaves an instance that manages other apps on the same host running.
+`docker compose up -d` starts an `updater` service pinned to [Watchtower](https://github.com/nicholas-fedor/watchtower) `nickfedor/watchtower:1.25.0`.  Once an hour the updater pulls the image tags `skiff` and `skiff-forest` are already running and, when a tag has changed, recreates that container with the same configuration, port bindings, and storage mounts. The check uses `--stop-timeout 5m`, so Docker waits five minutes for a container to stop before killing it. The updater, `skiff`, and `skiff-forest` share the scope `curio-pdp`. Container names still select which containers are updated. The scope also limits the startup check for a second Watchtower, so this updater leaves an instance that manages other apps on the same host running.
 
 | Component | Policy |
 |-----------|--------|
