@@ -26,7 +26,7 @@ const (
 	// defaultEthCallTimeout is the timeout for sets of Ethereum client calls per transaction
 	// (i.e. receipt and transaction data)
 	defaultEthCallTimeout = 30 * time.Second
-	MinEthConfidence      = 1
+	MinEthConfidence      = 3
 )
 
 // ethTxFailedHook runs after a wait is stored as a failed receipt. Nil skips it.
