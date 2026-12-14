@@ -19,6 +19,9 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
         location: { type: String },
         capacityGiB: { type: String },
         contactEmail: { type: String },
+        useExternalPayee: { type: Boolean },
+        payeeAddress: { type: String },
+        registering: { type: Boolean },
 
         // PDP update state
         pdpServiceURL: { type: String },
@@ -93,6 +96,9 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
         this.location = '';
         this.capacityGiB = '';
         this.contactEmail = '';
+        this.useExternalPayee = false;
+        this.payeeAddress = '';
+        this.registering = false;
 
         // PDP update state
         this.pdpServiceURL = '';
@@ -146,9 +152,13 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
         this.location = '';
         this.capacityGiB = '';
         this.contactEmail = '';
+        this.useExternalPayee = false;
+        this.payeeAddress = '';
         this.showRegisterModal = true;
     }
-    closeRegister() { this.showRegisterModal = false; }
+    closeRegister() {
+        if (!this.registering) this.showRegisterModal = false;
+    }
 
     parsePositiveInteger(value) {
         const trimmed = String(value ?? '').trim();
@@ -159,6 +169,7 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
 
     async submitRegister(e) {
         e.preventDefault();
+        if (this.registering) return;
         const name = this.name.trim();
         const description = this.description.trim();
         const location = this.location.trim();
@@ -179,14 +190,22 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
             return;
         }
 
+        this.registering = true;
         try {
-            await RPCCall('FSRegister', [name, description, location, capacityGiB, contactEmail]);
+            const params = [name, description, location, capacityGiB, contactEmail];
+            if (this.useExternalPayee) {
+                await RPCCall('FSRegisterWithPayee', [...params, this.payeeAddress.trim()]);
+            } else {
+                await RPCCall('FSRegister', params);
+            }
             this.showRegisterModal = false;
             await this.loadStatus();
-            alert('Provider registered successfully. Please wait for the 5 epochs to see the updated status.');
+            alert('Registration submitted. Wait a few epochs for on-chain confirmation.');
         } catch (err) {
             console.error('FSRegister failed:', err);
             alert('Register failed: ' + (err?.message || err));
+        } finally {
+            this.registering = false;
         }
     }
 
@@ -464,11 +483,11 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
                 `}`}
 
                 ${this.showRegisterModal ? html`
-                    <div class="modal-backdrop" @click=${(e)=>{ if(e.target===e.currentTarget) this.closeRegister(); }}>
+                    <div class="modal-backdrop scrollable" @click=${(e)=>{ if(e.target===e.currentTarget) this.closeRegister(); }}>
                         <div class="modal-card">
                             <div class="modal-header d-flex justify-content-between align-items-center">
                                 <h5 class="m-0">Register Provider</h5>
-                                <button class="close-btn" @click=${this.closeRegister} aria-label="Close">&times;</button>
+                                <button class="close-btn" @click=${this.closeRegister} aria-label="Close" ?disabled=${this.registering}>&times;</button>
                             </div>
                             <form @submit=${this.submitRegister}>
                                 <div class="modal-body">
@@ -483,10 +502,29 @@ customElements.define('fs-registry-info', class FSRegistryInfo extends LitElemen
                                                   @input=${e=>this.description=e.target.value} required></textarea>
                                     </div>
                                     ${this.renderPDPContractFields()}
+                                    <div class="form-check">
+                                        <input id="external-payee" class="form-check-input" type="checkbox"
+                                               .checked=${this.useExternalPayee} ?disabled=${this.registering}
+                                               @change=${e => this.useExternalPayee = e.target.checked} />
+                                        <label class="form-check-label" for="external-payee">Use an external payee wallet</label>
+                                    </div>
+                                    ${this.useExternalPayee ? html`
+                                        <div class="mt-2">
+                                            <label class="form-label" for="payee-address">Payee wallet address</label>
+                                            <input id="payee-address" class="form-control" .value=${this.payeeAddress}
+                                                   @input=${e => this.payeeAddress = e.target.value}
+                                                   pattern="\\s*0x[0-9a-fA-F]{40}\\s*" placeholder="0x…" required
+                                                   autocomplete="off" spellcheck="false" aria-describedby="payee-hint"
+                                                   ?disabled=${this.registering} />
+                                            <div class="form-text" id="payee-hint">Enter the public 0x address of your external wallet, such as a Ledger. Its private key stays in your wallet. The payee receives payments and can change the worker.</div>
+                                        </div>
+                                    ` : html`<div class="form-text">The PDP worker wallet will receive payments.</div>`}
                                 </div>
                                 <div class="modal-footer">
-                                    <button type="button" class="btn btn-secondary" @click=${this.closeRegister}>Cancel</button>
-                                    <button type="submit" class="btn btn-success">Register</button>
+                                    <button type="button" class="btn btn-secondary" @click=${this.closeRegister} ?disabled=${this.registering}>Cancel</button>
+                                    <button type="submit" class="btn btn-success" ?disabled=${this.registering}>
+                                        ${this.registering ? 'Registering…' : 'Register'}
+                                    </button>
                                 </div>
                             </form>
                         </div>

@@ -529,6 +529,39 @@ func validateContactEmail(contactEmail string) (string, error) {
 }
 
 func (a *WebRPC) FSRegister(ctx context.Context, name, description, location string, capacityGiB int64, contactEmail string) error {
+	return a.fsRegister(ctx, name, description, location, capacityGiB, contactEmail, common.Address{})
+}
+
+// FSRegisterWithPayee registers the local PDP worker with a separate payee address.
+func (a *WebRPC) FSRegisterWithPayee(ctx context.Context, name, description, location string, capacityGiB int64, contactEmail, payeeAddress string) error {
+	payee, err := parseExternalPayeeAddress(payeeAddress)
+	if err != nil {
+		return err
+	}
+	return a.fsRegister(ctx, name, description, location, capacityGiB, contactEmail, payee)
+}
+
+// parseExternalPayeeAddress validates the public address provided during registration.
+func parseExternalPayeeAddress(input string) (common.Address, error) {
+	input = strings.TrimSpace(input)
+	if !strings.HasPrefix(input, "0x") || !common.IsHexAddress(input) {
+		return common.Address{}, fmt.Errorf("enter a valid 0x payee wallet address")
+	}
+
+	payee := common.HexToAddress(input)
+	if payee == (common.Address{}) {
+		return common.Address{}, fmt.Errorf("payee wallet address cannot be zero")
+	}
+	hex := input[2:]
+	if hex != strings.ToLower(hex) && hex != strings.ToUpper(hex) && input != payee.Hex() {
+		return common.Address{}, fmt.Errorf("payee wallet address checksum is invalid")
+	}
+	return payee, nil
+}
+
+// fsRegister validates the offering and submits registration. A zero payee
+// selects the local worker and is reserved for the single-wallet RPC.
+func (a *WebRPC) fsRegister(ctx context.Context, name, description, location string, capacityGiB int64, contactEmail string, payee common.Address) error {
 	if name == "" {
 		return fmt.Errorf("name cannot be empty")
 	}
@@ -560,6 +593,9 @@ func (a *WebRPC) FSRegister(ctx context.Context, name, description, location str
 	pdpAddress, err := a.getPDPAddress(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get PDP address: %w", err)
+	}
+	if payee == pdpAddress && payee != (common.Address{}) {
+		return fmt.Errorf("external payee wallet address must differ from the PDP worker address")
 	}
 
 	eclient, err := a.Deps.EthClient.Val()
@@ -623,7 +659,7 @@ func (a *WebRPC) FSRegister(ctx context.Context, name, description, location str
 		ContactEmail:             contactEmail,
 	}
 
-	err = contract.FSRegister(ctx, a.Deps.DB, eclient, name, description, offering, nil)
+	err = contract.FSRegisterWithPayee(ctx, a.Deps.DB, eclient, payee, name, description, offering, nil)
 	if err != nil {
 		return xerrors.Errorf("failed to register storage provider with service contract: %w", err)
 	}

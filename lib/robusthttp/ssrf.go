@@ -90,7 +90,8 @@ func ValidateClientFetchURL(raw string, headers http.Header, policy *SSRFPolicy)
 
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, xerrors.Errorf("parse url: %w", err)
+		// The raw string is omitted so a secret in it is not returned.
+		return nil, errors.New("invalid URL")
 	}
 	if u.User != nil {
 		return nil, errors.New("url userinfo is not allowed")
@@ -162,7 +163,15 @@ func NewSSRFProtectedHTTPClient(policy *SSRFPolicy, originalHeaders http.Header)
 			if len(via) >= policy.MaxRedirects {
 				return errors.New("too many redirects")
 			}
-			_, err := ValidateClientFetchURL(req.URL.String(), originalHeaders, policy)
+			// Reject userinfo before validation so a grant password is not copied into the error.
+			if req.URL != nil && req.URL.User != nil {
+				return errors.New("url userinfo is not allowed")
+			}
+			raw := ""
+			if req.URL != nil {
+				raw = req.URL.String()
+			}
+			_, err := ValidateClientFetchURL(raw, originalHeaders, policy)
 			return err
 		},
 	}, getConn

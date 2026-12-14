@@ -265,8 +265,11 @@ func TestHandleDownloadCAREnvelopeGrantStatuses(t *testing.T) {
 	token := base64.RawURLEncoding.EncodeToString([]byte("not-a-real-grant"))
 	badGrant, err := http.Get(srv.URL + "/download/" + wrappedV2.String() + "?foc_grant=" + token)
 	require.NoError(t, err)
+	badBody, err := io.ReadAll(badGrant.Body)
+	require.NoError(t, err)
 	require.NoError(t, badGrant.Body.Close())
 	require.Equal(t, http.StatusForbidden, badGrant.StatusCode)
+	require.NotContains(t, string(badBody), token)
 
 	multiRes, err := http.Get(srv.URL + "/download/" + multiV2.String() + "?foc_grant=" + token)
 	require.NoError(t, err)

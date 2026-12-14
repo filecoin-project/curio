@@ -57,6 +57,7 @@ type Addresses struct {
 	SimpleRK        common.Address // AllowedPublicRecordKeepers.Simple; optional
 	ServiceRegistry common.Address
 	USDFC           common.Address
+	Payments        common.Address // Filecoin Pay
 }
 
 // configured, when non-nil, overrides address resolution for the whole process;
@@ -69,6 +70,15 @@ var configured atomic.Pointer[Addresses]
 // network defaults and the CURIO_DEVNET_* env vars, so consumers can source
 // addresses from their own config rather than a build tag.
 func SetAddresses(a Addresses) { configured.Store(&a) }
+
+// ConfiguredPaymentsAddress returns the Filecoin Pay address given to
+// SetAddresses; ok is false when SetAddresses was never called.
+func ConfiguredPaymentsAddress() (addr common.Address, ok bool) {
+	if c := configured.Load(); c != nil {
+		return c.Payments, true
+	}
+	return common.Address{}, false
+}
 
 func (a RecordKeeperAddresses) List() []common.Address {
 	return []common.Address{a.FWSService, a.Simple}

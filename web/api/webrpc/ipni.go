@@ -396,6 +396,7 @@ func (a *WebRPC) IPNIEntry(ctx context.Context, block cid.Cid) (*EntryInfo, erro
 			ipni_chunks prev 
 		ON 
 			current.piece_cid = prev.piece_cid AND
+			current.is_pdp = prev.is_pdp AND
 			current.chunk_num = prev.chunk_num + 1
 		WHERE 
 			current.cid = $1

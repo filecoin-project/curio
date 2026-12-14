@@ -291,3 +291,40 @@ func TestShouldHexEncodeCapability(t *testing.T) {
 		})
 	}
 }
+
+func TestPackRegisterProvider_Payee(t *testing.T) {
+	srAbi, err := ServiceProviderRegistryMetaData.GetAbi()
+	if err != nil {
+		t.Fatalf("registry ABI: %v", err)
+	}
+	wallet := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	payee := common.HexToAddress("0x4a6f6B9fF1fc974096f9063a45Fd12bD5B928AD1")
+	method := srAbi.Methods["registerProvider"]
+
+	tests := []struct {
+		name  string
+		payee common.Address
+		want  common.Address
+	}{
+		{name: "zero payee registers the wallet", payee: common.Address{}, want: wallet},
+		{name: "separate payee", payee: payee, want: payee},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			calldata, err := packRegisterProvider(srAbi, wallet, tc.payee, "name", "description", []string{CapServiceURL}, [][]byte{[]byte("https://example.com")})
+			if err != nil {
+				t.Fatalf("pack: %v", err)
+			}
+			if !bytes.Equal(calldata[:4], method.ID) {
+				t.Fatalf("selector %x, want %x", calldata[:4], method.ID)
+			}
+			args, err := method.Inputs.Unpack(calldata[4:])
+			if err != nil {
+				t.Fatalf("unpack: %v", err)
+			}
+			if got := args[0].(common.Address); got != tc.want {
+				t.Errorf("payee %s, want %s", got.Hex(), tc.want.Hex())
+			}
+		})
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ipfs/go-cid"
+	"github.com/yugabyte/pgx/v5"
 	"golang.org/x/xerrors"
 
 	commcid "github.com/filecoin-project/go-fil-commcid"
@@ -21,6 +22,7 @@ import (
 	"github.com/filecoin-project/curio/lib/paths"
 	"github.com/filecoin-project/curio/lib/piecestore"
 	"github.com/filecoin-project/curio/lib/storiface"
+	"github.com/filecoin-project/curio/market/ipni/types"
 	"github.com/filecoin-project/curio/pdp/pieceacl"
 )
 
@@ -40,11 +42,15 @@ const (
 )
 
 type parkedPiece struct {
-	ID       int64  `db:"id"`
-	PieceCID string `db:"piece_cid"`
-	RawSize  int64  `db:"piece_raw_size"`
-	RefCount int64  `db:"ref_count"`
+	ID         int64  `db:"id"`
+	PieceCID   string `db:"piece_cid"`
+	RawSize    int64  `db:"piece_raw_size"`
+	PaddedSize int64  `db:"piece_padded_size"`
+	RefCount   int64  `db:"ref_count"`
 }
+
+// pdpV0IPNIProvider is indexing.PDP_v0_SP_ID. Ads from any other peer are not this piece's announcements.
+const pdpV0IPNIProvider = -2
 
 // Place copies pieceRef into open-pieces, or acl-pieces when a linked data set has acl = 1.
 // A ref no data set or restricted pull has claimed still goes to open-pieces. A nil cluster skips placement.
@@ -84,7 +90,7 @@ func place(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, local 
 		return xerrors.Errorf("hash space placement needs local storage and piece IO")
 	}
 	var parked []parkedPiece
-	if err := db.Select(ctx, &parked, `SELECT pp.id, pr.piece_cid, pp.piece_raw_size, pp.ref_count
+	if err := db.Select(ctx, &parked, `SELECT pp.id, pr.piece_cid, pp.piece_raw_size, pp.piece_padded_size, pp.ref_count
 		FROM pdp_piecerefs pr
 		JOIN parked_piece_refs ppr ON ppr.ref_id = pr.piece_ref
 		JOIN parked_pieces pp ON pp.id = ppr.piece_id
@@ -109,6 +115,29 @@ func place(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, local 
 	secured := pieceacl.AnySecured(links)
 	publicLinks := pieceacl.AnyPublic(links)
 	wantACL, wantOpen := placementDecision(forceACL, forceOpen, secured, publicLinks)
+
+	// Announcement bookkeeping probes only spaces this call writes or deletes,
+	// and only after the piece has been indexed. A public upload does not ask
+	// the ACL disk whether the file is there.
+	indexed, err := pieceIndexed(ctx, db, pp.PieceCID)
+	if err != nil {
+		return err
+	}
+	probeOpen := indexed && (wantOpen || (wantACL && !wantOpen))
+	probeACL := indexed && wantACL
+	var beforeOpen, beforeACL bool
+	if probeOpen {
+		beforeOpen, err = hs.Public.HasFile(ctx, pc)
+		if err != nil {
+			return xerrors.Errorf("checking open-pieces before placement of %s: %w", pc, err)
+		}
+	}
+	if probeACL {
+		beforeACL, err = hs.ACL.HasFile(ctx, pc)
+		if err != nil {
+			return xerrors.Errorf("checking acl-pieces before placement of %s: %w", pc, err)
+		}
+	}
 
 	ensure := func(space *hashfolder.ClusterSpace) error {
 		placed, err := space.HasFile(ctx, pc)
@@ -235,6 +264,12 @@ func place(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, local 
 		}
 	}
 
+	if indexed {
+		if err := syncIPNIAfterPlacement(ctx, db, hs, pc, pp.PieceCID, pp.PaddedSize, probeOpen, probeACL, beforeOpen, beforeACL); err != nil {
+			return err
+		}
+	}
+
 	// Market, sealing and aggregation read the parked piece through their
 	// own parked_piece_refs. While they hold one, the piece-park copy stays
 	// and the regular piece-park cleanup removes it once every ref, PDP's
@@ -284,6 +319,153 @@ func place(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, local 
 		}
 	}
 	return nil
+}
+
+// syncIPNIAfterPlacement queues another IPNI pass when an indexed piece's hash
+// spaces changed, or when a retry finds the files already in place and the
+// previous flag update did not commit. probeOpen and probeACL are the spaces
+// this call wrote or deleted; the other space is not read. beforeOpen and
+// beforeACL are membership of those probed spaces before the write. The caller
+// has finished writing and deleting hash-space files for pieceCID (v1) and pc (v2),
+// and the piece is already indexed. Gaining open-pieces also marks indexing so
+// the public payload ad has an index. needs_ipni is set even when an indexing
+// or IPNI task holds the row; ipni_epoch makes that task leave the flag set.
+func syncIPNIAfterPlacement(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pc cid.Cid, pieceCID string, paddedSize int64, probeOpen, probeACL, beforeOpen, beforeACL bool) error {
+	afterOpen := beforeOpen
+	afterACL := beforeACL
+	if probeOpen {
+		var err error
+		afterOpen, err = hs.Public.HasFile(ctx, pc)
+		if err != nil {
+			return xerrors.Errorf("checking open-pieces after placement of %s: %w", pc, err)
+		}
+	}
+	if probeACL {
+		var err error
+		afterACL, err = hs.ACL.HasFile(ctx, pc)
+		if err != nil {
+			return xerrors.Errorf("checking acl-pieces after placement of %s: %w", pc, err)
+		}
+	}
+	needIPNI := (probeOpen && beforeOpen != afterOpen) || (probeACL && beforeACL != afterACL)
+	needIndex := probeOpen && afterOpen && !beforeOpen
+	if !needIPNI {
+		mismatch, indexToo, err := placementAdMismatch(ctx, db, pc, pieceCID, paddedSize, probeOpen, probeACL, afterOpen, afterACL)
+		if err != nil {
+			return err
+		}
+		needIPNI = mismatch
+		needIndex = needIndex || indexToo
+	}
+	if !needIPNI && !needIndex {
+		return nil
+	}
+	_, err := db.Exec(ctx, `UPDATE pdp_piecerefs
+		SET needs_ipni = TRUE,
+		    ipni_not_before = NULL,
+		    ipni_epoch = ipni_epoch + 1,
+		    needs_indexing = needs_indexing OR $2
+		WHERE piece_cid = $1
+		  AND indexed_at IS NOT NULL`, pieceCID, needIndex)
+	if err != nil {
+		return xerrors.Errorf("requeueing IPNI after hash space change of %s: %w", pc, err)
+	}
+	return nil
+}
+
+// pieceIndexed reports whether any PDP ref for the v1 piece CID has been indexed.
+// The caller has the piece CID stored on pdp_piecerefs.
+func pieceIndexed(ctx context.Context, db *harmonydb.DB, pieceCID string) (bool, error) {
+	var indexed bool
+	err := db.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pdp_piecerefs
+		WHERE piece_cid = $1 AND indexed_at IS NOT NULL)`, pieceCID).Scan(&indexed)
+	if err != nil {
+		return false, xerrors.Errorf("checking whether %s is indexed: %w", pieceCID, err)
+	}
+	return indexed, nil
+}
+
+// placementAdMismatch reports whether the probed spaces disagree with this provider's live ads.
+// A missing public payload ad also requests indexing. The caller passes the piece CID v2, the v1
+// piece CID, its padded size, and membership of the spaces this placement probed.
+func placementAdMismatch(ctx context.Context, db *harmonydb.DB, pc cid.Cid, pieceCID string, paddedSize int64, probeOpen, probeACL, afterOpen, afterACL bool) (needIPNI, needIndex bool, err error) {
+	var provider string
+	err = db.QueryRow(ctx, `SELECT peer_id FROM ipni_peerid WHERE sp_id = $1`, pdpV0IPNIProvider).Scan(&provider)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			if probeOpen && afterOpen {
+				return true, true, nil
+			}
+			if probeACL && afterACL {
+				return true, false, nil
+			}
+			return false, false, nil
+		}
+		return false, false, xerrors.Errorf("reading PDP IPNI provider: %w", err)
+	}
+	if probeOpen {
+		contextID, cerr := types.PayloadContextID(pc)
+		if cerr != nil {
+			return false, false, cerr
+		}
+		ad, rerr := readProviderContext(ctx, db, pieceCID, paddedSize, provider, contextID)
+		if rerr != nil {
+			return false, false, rerr
+		}
+		if afterOpen && !ad.payloadPublished() {
+			needIPNI = true
+			needIndex = true
+		}
+		if !afterOpen && ad.live() {
+			needIPNI = true
+		}
+	}
+	if probeACL {
+		contextID, cerr := types.PieceContextID(pc)
+		if cerr != nil {
+			return false, false, cerr
+		}
+		ad, rerr := readProviderContext(ctx, db, pieceCID, paddedSize, provider, contextID)
+		if rerr != nil {
+			return false, false, rerr
+		}
+		if afterACL != ad.live() {
+			needIPNI = true
+		}
+	}
+	return needIPNI, needIndex, nil
+}
+
+// providerContext is the latest IPNI ad for one context from one provider.
+type providerContext struct {
+	found  bool
+	isRm   bool
+	secure bool
+}
+
+// live reports whether indexers still have this context.
+func (a providerContext) live() bool { return a.found && !a.isRm }
+
+// payloadPublished reports whether this context is a live public payload ad.
+// Metadata 0x0922 on the payload context is the previous private format.
+func (a providerContext) payloadPublished() bool { return a.live() && !a.secure }
+
+// readProviderContext reads the newest ad for contextID from provider.
+// The caller passes the v1 piece CID, padded size, and one ContextID.
+func readProviderContext(ctx context.Context, db *harmonydb.DB, pieceCID string, paddedSize int64, provider string, contextID []byte) (providerContext, error) {
+	var isRm bool
+	var md []byte
+	err := db.QueryRow(ctx, `SELECT is_rm, metadata FROM ipni
+		WHERE piece_cid = $1 AND piece_size = $2 AND context_id = $3 AND provider = $4
+		ORDER BY order_number DESC LIMIT 1`, pieceCID, paddedSize, contextID, provider).Scan(&isRm, &md)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return providerContext{}, nil
+		}
+		return providerContext{}, xerrors.Errorf("reading IPNI context for %s: %w", pieceCID, err)
+	}
+	return providerContext{found: true, isRm: isRm, secure: types.MetadataIsSecure(md)}, nil
 }
 
 // placementDecision chooses hash spaces for one piece.

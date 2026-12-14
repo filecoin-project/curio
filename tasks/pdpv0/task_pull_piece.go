@@ -637,6 +637,11 @@ func (t *PDPPullPieceTask) assignGroup(tx *harmonydb.Tx, taskID harmonytask.Task
 }
 
 func (t *PDPPullPieceTask) Do(ctx context.Context, taskID harmonytask.TaskID, stillOwned func() bool) (done bool, err error) {
+	// Task history stores err.Error(). A grant on a source URL must not be in that text.
+	defer func() {
+		err = pdp.RedactError(err)
+	}()
+
 	var sources []pullSource
 	// Load by assigned group, then expand back to all active rows for that
 	// group. This picks up rows that arrived after the scheduler assigned task_id.
@@ -891,8 +896,10 @@ func (t *PDPPullPieceTask) Do(ctx context.Context, taskID harmonytask.TaskID, st
 		sourceErr := t.tryPullSource(ctx, source.SourceURL, group, expectedCid, parkedPieceID, ssrfPolicy)
 		if sourceErr != nil {
 			loggedURL := pdp.RedactPullSourceURL(source.SourceURL)
-			log.Warnw("pull source URL failed", "error", sourceErr.err, "pieceCid", group.PieceCid, "sourceURL", loggedURL)
-			sourceErrors = multierror.Append(sourceErrors, xerrors.Errorf("%s: %w", loggedURL, sourceErr.err))
+			safeErr := pdp.RedactError(sourceErr.err)
+			log.Warnw("pull source URL failed", "error", safeErr, "pieceCid", group.PieceCid, "sourceURL", loggedURL)
+			sourceErrors = multierror.Append(sourceErrors, xerrors.Errorf("%s: %s", loggedURL, safeErr.Error()))
+			sourceErr.err = safeErr
 			sourceFailures = append(sourceFailures, *sourceErr)
 			continue
 		}
@@ -986,7 +993,7 @@ func (t *PDPPullPieceTask) Do(ctx context.Context, taskID harmonytask.TaskID, st
 // tryPullSource downloads one source URL into the pull-owned parked piece.
 func (t *PDPPullPieceTask) tryPullSource(ctx context.Context, sourceURL string, group pullPieceKey, expectedCid cid.Cid, parkedPieceID int64, ssrfPolicy robusthttp.SSRFPolicy) *pullSourceError {
 	fail := func(stage pullSourceErrorStage, err error) *pullSourceError {
-		return &pullSourceError{sourceURL: sourceURL, err: err, stage: stage}
+		return &pullSourceError{sourceURL: sourceURL, err: pdp.RedactError(err), stage: stage}
 	}
 
 	// Validation-stage errors are treated as permanent because they are request
@@ -1039,7 +1046,7 @@ func (t *PDPPullPieceTask) tryPullSource(ctx context.Context, sourceURL string, 
 	if resp.StatusCode != http.StatusOK {
 		return &pullSourceError{
 			sourceURL:  sourceURL,
-			err:        xerrors.Errorf("HTTP status %d from source", resp.StatusCode),
+			err:        pdp.RedactError(xerrors.Errorf("HTTP status %d from source", resp.StatusCode)),
 			statusCode: resp.StatusCode,
 			stage:      pullSourceStatus,
 		}
@@ -1092,13 +1099,17 @@ func (t *PDPPullPieceTask) recordPullSourceFailures(ctx context.Context, group p
 	// Split only after all URLs have been tried. One good source wins the group;
 	// this function is only for the all-sources-failed path.
 	for _, failure := range failures {
+		reason := ""
+		if failure.err != nil {
+			reason = pdp.RedactError(failure.err).Error()
+		}
 		if isTransientPullSourceError(failure) {
 			transientURLs = append(transientURLs, failure.sourceURL)
-			transientReasons = append(transientReasons, failure.err.Error())
+			transientReasons = append(transientReasons, reason)
 			continue
 		}
 		permanentURLs = append(permanentURLs, failure.sourceURL)
-		permanentReasons = append(permanentReasons, failure.err.Error())
+		permanentReasons = append(permanentReasons, reason)
 	}
 
 	comm, err := t.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {

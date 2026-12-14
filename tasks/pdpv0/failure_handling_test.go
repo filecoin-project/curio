@@ -147,7 +147,7 @@ func TestIntegration_HandleNextProvingPeriodSendFailure_UnrecoverableAlertsOpera
 	alerts := &recordingAlerting{}
 	sendErr := selectorRevert(contractErrorSelector(ErrFWSSDataSetPaymentBeyondEndEpoch))
 
-	require.NoError(t, handleNextProvingPeriodSendFailure(ctx, db, nil, alerts, alertNameNextPP, dataSetID, 4500, sendErr))
+	require.NoError(t, handleNextProvingPeriodSendFailure(ctx, db, nil, nextProvingPeriodTiming{}, alerts, alertNameNextPP, dataSetID, 4500, sendErr))
 
 	require.Len(t, alerts.events, 1)
 	require.Equal(t, alertNameNextPP, alerts.events[0].Subsystem)
@@ -256,7 +256,7 @@ func TestIntegration_HandleNextProvingPeriodSendError_SkipCurrentPeriodReconcile
 	var alert provingAlert
 	committed, err := db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
 		var err error
-		alert, err = handleNextProvingPeriodSendError(ctx, tx, nil, alertNameNextPP, dataSetID, currentHeight, sendErr)
+		alert, err = handleNextProvingPeriodSendError(ctx, tx, nil, nextProvingPeriodTiming{}, alertNameNextPP, dataSetID, currentHeight, sendErr)
 		require.NoError(t, err)
 		return true, nil
 	}, harmonydb.OptionRetry())
@@ -279,7 +279,7 @@ func TestIntegration_HandleSplitProvingSendErrors_RetryAndAlertPathsDoNotMutateD
 	require.NoError(t, err)
 
 	nextPPSendError := func(tx *harmonydb.Tx, alerts *recordingAlerting, dataSetID int64, sendErr error) error {
-		alert, err := handleNextProvingPeriodSendError(ctx, tx, nil, alertNameNextPP, dataSetID, 4500, sendErr)
+		alert, err := handleNextProvingPeriodSendError(ctx, tx, nil, nextProvingPeriodTiming{}, alertNameNextPP, dataSetID, 4500, sendErr)
 		if alert == provingAlertSendError {
 			emitProvingSendErrorAlert(alerts, alertNameNextPP, dataSetID, sendErr)
 		}
@@ -299,12 +299,6 @@ func TestIntegration_HandleSplitProvingSendErrors_RetryAndAlertPathsDoNotMutateD
 				require.Equal(t, proveSendErrorRetryTask, handleProveSendError(alerts, dataSetID, 4500, sendErr))
 				return sendErr
 			},
-		},
-		{
-			name:       "insufficient challenge delay alerts",
-			err:        selectorRevert(contractErrorSelector(ErrPDPVerifierInsufficientChallengeDelay)),
-			wantAlerts: 1,
-			handle:     nextPPSendError,
 		},
 		{
 			name:   "refresh proving state retry",
@@ -384,7 +378,7 @@ func TestIntegration_HandleNextProvingPeriodSendFailure_UnknownRevertDefersReche
 		},
 		{
 			name: "unexpected proving invariant",
-			err:  selectorRevert(contractErrorSelector(ErrPDPVerifierExcessiveChallengeDelay)),
+			err:  selectorRevert(contractErrorSelector(ErrFWSSOnlyPDPVerifierAllowed)),
 		},
 	}
 
@@ -399,7 +393,7 @@ func TestIntegration_HandleNextProvingPeriodSendFailure_UnknownRevertDefersReche
 			dataSetID := insertFailureHandlingDataSet(t, ctx, db, initialState)
 			currentHeight := int64(4700)
 
-			err := handleNextProvingPeriodSendFailure(ctx, db, nil, curioalerting.NewAlertingSystem(db), alertNameNextPP, dataSetID, currentHeight, tc.err)
+			err := handleNextProvingPeriodSendFailure(ctx, db, nil, nextProvingPeriodTiming{}, curioalerting.NewAlertingSystem(db), alertNameNextPP, dataSetID, currentHeight, tc.err)
 			require.NoError(t, err)
 
 			var eventContext []byte
@@ -415,6 +409,62 @@ func TestIntegration_HandleNextProvingPeriodSendFailure_UnknownRevertDefersReche
 			held := initialState
 			held.ProvingRetryEpoch = sql.NullInt64{Int64: currentHeight + provingRecheckDelayEpochs, Valid: true}
 			require.Equal(t, held, loadFailureHandlingDataSet(t, ctx, db, dataSetID))
+			require.Equal(t, 0, countFailureHandlingDeleteRows(t, ctx, db, dataSetID))
+		})
+	}
+}
+
+func TestIntegration_HandleNextProvingPeriodSendFailure_ChallengeDelayDefersToWindowEnd(t *testing.T) {
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "excessive challenge delay",
+			err:  selectorRevert(contractErrorSelector(ErrPDPVerifierExcessiveChallengeDelay)),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			initialState := failureHandlingDataSetState{
+				InitReady:          true,
+				ProveAtEpoch:       sql.NullInt64{Int64: 2300, Valid: true},
+				ChallengeHash:      sql.NullString{String: "0x00000000000000000000000000000000000000000000000000000000000000dd", Valid: true},
+				PrevChallengeEpoch: sql.NullInt64{Int64: 1300, Valid: true},
+			}
+			dataSetID := insertFailureHandlingDataSet(t, ctx, db, initialState)
+			currentHeight := int64(6_597_247)
+			// Data set 851 shape: window start 32 epochs behind height, 60-epoch window.
+			timing := nextProvingPeriodTiming{
+				WindowStart:     currentHeight - 32,
+				ChallengeWindow: 60,
+				MaxFinality:     43_200,
+				Valid:           true,
+			}
+			retryAt := timing.WindowStart + timing.ChallengeWindow + 1
+
+			err := handleNextProvingPeriodSendFailure(ctx, db, nil, timing, curioalerting.NewAlertingSystem(db), alertNameNextPP, dataSetID, currentHeight, tc.err)
+			require.NoError(t, err)
+
+			var alertCount int
+			err = db.QueryRow(ctx, `
+				SELECT count(*)
+				FROM alert_history
+				WHERE kind = 'event' AND system = $1 AND subsystem = $2
+				  AND context->>'dataset' = $3
+			`, alertType, alertNameNextPP, strconv.FormatInt(dataSetID, 10)).Scan(&alertCount)
+			require.NoError(t, err)
+			require.Equal(t, 0, alertCount)
+
+			held := initialState
+			held.ProvingRetryEpoch = sql.NullInt64{Int64: retryAt, Valid: true}
+			require.Equal(t, held, loadFailureHandlingDataSet(t, ctx, db, dataSetID))
+			require.Equal(t, int64(6_597_276), retryAt)
 			require.Equal(t, 0, countFailureHandlingDeleteRows(t, ctx, db, dataSetID))
 		})
 	}
@@ -494,7 +544,7 @@ func TestIntegration_HandleNextProvingPeriodSendError_UnsettledLockupDefersProvi
 	var alert provingAlert
 	committed, err := db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
 		var handleErr error
-		alert, handleErr = handleNextProvingPeriodSendError(ctx, tx, nil, alertNameNextPP, dataSetID, currentHeight, sendErr)
+		alert, handleErr = handleNextProvingPeriodSendError(ctx, tx, nil, nextProvingPeriodTiming{}, alertNameNextPP, dataSetID, currentHeight, sendErr)
 		require.NoError(t, handleErr)
 		return true, nil
 	}, harmonydb.OptionRetry())
@@ -508,7 +558,7 @@ func TestIntegration_HandleNextProvingPeriodSendError_UnsettledLockupDefersProvi
 	require.Equal(t, 0, countFailureHandlingDeleteRows(t, ctx, db, dataSetID))
 }
 
-func TestIntegration_HandleNextProvingPeriodSendFailure_RecordsAlert(t *testing.T) {
+func TestIntegration_HandleNextProvingPeriodSendFailure_InitExcessiveChallengeDelayParksForDay(t *testing.T) {
 	ctx := context.Background()
 	db, err := harmonydb.NewFromConfigWithITestID(t)
 	require.NoError(t, err)
@@ -520,21 +570,75 @@ func TestIntegration_HandleNextProvingPeriodSendFailure_RecordsAlert(t *testing.
 		PrevChallengeEpoch: sql.NullInt64{Int64: 1300, Valid: true},
 	}
 	dataSetID := insertFailureHandlingDataSet(t, ctx, db, initialState)
-	sendErr := selectorRevert(contractErrorSelector(ErrPDPVerifierInsufficientChallengeDelay))
+	currentHeight := int64(4500)
+	sendErr := selectorRevert(contractErrorSelector(ErrPDPVerifierExcessiveChallengeDelay))
 
-	// The alerting cases roll the transaction back; the alert must still be recorded.
-	err = handleNextProvingPeriodSendFailure(ctx, db, nil, curioalerting.NewAlertingSystem(db), alertNameNextPP, dataSetID, 4500, sendErr)
-	require.Error(t, err)
+	// initPP has no catch-up window, so an excessive-delay revert parks for a day and alerts.
+	err = handleNextProvingPeriodSendFailure(ctx, db, nil, nextProvingPeriodTiming{}, curioalerting.NewAlertingSystem(db), alertNameInitPP, dataSetID, currentHeight, sendErr)
+	require.NoError(t, err)
 
 	var eventContext []byte
 	err = db.QueryRow(ctx, `
 		SELECT context
 		FROM alert_history
 		WHERE kind = 'event' AND system = $1 AND subsystem = $2
-	`, alertType, alertNameNextPP).Scan(&eventContext)
+	`, alertType, alertNameInitPP).Scan(&eventContext)
 	require.NoError(t, err)
 	require.JSONEq(t, fmt.Sprintf(`{"dataset": "%d"}`, dataSetID), string(eventContext))
-	require.Equal(t, initialState, loadFailureHandlingDataSet(t, ctx, db, dataSetID))
+
+	held := initialState
+	held.ProvingRetryEpoch = sql.NullInt64{Int64: currentHeight + provingRecheckDelayEpochs, Valid: true}
+	require.Equal(t, held, loadFailureHandlingDataSet(t, ctx, db, dataSetID))
+}
+
+func TestIntegration_HandleNextProvingPeriodSendFailure_InsufficientChallengeDelayRetries(t *testing.T) {
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		timing nextProvingPeriodTiming
+	}{
+		{name: "initPP", timing: nextProvingPeriodTiming{}},
+		{
+			name: "nextPP",
+			timing: nextProvingPeriodTiming{
+				WindowStart:     6_000_000,
+				ChallengeWindow: 60,
+				Valid:           true,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			initialState := failureHandlingDataSetState{
+				InitReady:          true,
+				ProveAtEpoch:       sql.NullInt64{Int64: 2300, Valid: true},
+				ChallengeHash:      sql.NullString{String: "0x00000000000000000000000000000000000000000000000000000000000000dd", Valid: true},
+				PrevChallengeEpoch: sql.NullInt64{Int64: 1300, Valid: true},
+			}
+			dataSetID := insertFailureHandlingDataSet(t, ctx, db, initialState)
+			currentHeight := int64(4500)
+			sendErr := selectorRevert(contractErrorSelector(ErrPDPVerifierInsufficientChallengeDelay))
+
+			err := handleNextProvingPeriodSendFailure(ctx, db, nil, tc.timing, curioalerting.NewAlertingSystem(db), alertNameInitPP, dataSetID, currentHeight, sendErr)
+			require.ErrorIs(t, err, sendErr)
+
+			var eventContext []byte
+			err = db.QueryRow(ctx, `
+				SELECT context
+				FROM alert_history
+				WHERE kind = 'event' AND system = $1 AND subsystem = $2
+				  AND context->>'dataset' = $3
+			`, alertType, alertNameInitPP, strconv.FormatInt(dataSetID, 10)).Scan(&eventContext)
+			require.NoError(t, err)
+			require.JSONEq(t, fmt.Sprintf(`{"dataset": "%d"}`, dataSetID), string(eventContext))
+
+			require.Equal(t, initialState, loadFailureHandlingDataSet(t, ctx, db, dataSetID))
+		})
+	}
 }
 
 func insertFailureHandlingDataSet(t *testing.T, ctx context.Context, db *harmonydb.DB, state failureHandlingDataSetState) int64 {
@@ -621,6 +725,64 @@ func TestProvingPeriodRecheckCooling(t *testing.T) {
 	require.False(t, provingPeriodRecheckCooling(sql.NullInt64{Int64: 100, Valid: true}, 100))
 	require.False(t, provingPeriodRecheckCooling(sql.NullInt64{Int64: 99, Valid: true}, 100))
 	require.True(t, provingPeriodRecheckCooling(sql.NullInt64{Int64: 101, Valid: true}, 100))
+}
+
+func TestChallengeWindowRetryEpoch(t *testing.T) {
+	const finality, window, period = 10, 5, 20
+
+	tests := []struct {
+		name           string
+		challengeEpoch int64
+		height         int64
+		wantRetry      int64
+		wantWait       bool
+	}{
+		// The period is open: the listener returns the next period's window.
+		{name: "open period", challengeEpoch: 4313735, height: 4313720, wantWait: false},
+		{name: "exactly finality ahead", challengeEpoch: 4313735, height: 4313725, wantWait: false},
+		// A period was missed: the listener returns the current window until it closes.
+		{name: "inside finality", challengeEpoch: 4313735, height: 4313726, wantRetry: 4313741, wantWait: true},
+		{name: "window open", challengeEpoch: 4313735, height: 4313737, wantRetry: 4313741, wantWait: true},
+		{name: "window's last epoch", challengeEpoch: 4313735, height: 4313740, wantRetry: 4313741, wantWait: true},
+		{name: "window closed, stale read", challengeEpoch: 4313735, height: 4313741, wantRetry: 4313742, wantWait: true},
+		{name: "next period after the close", challengeEpoch: 4313735 + period, height: 4313741, wantWait: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			retry, wait := challengeWindowRetryEpoch(tc.challengeEpoch, tc.height, finality, window)
+			require.Equal(t, tc.wantWait, wait)
+			require.Equal(t, tc.wantRetry, retry)
+		})
+	}
+}
+
+func TestIntegration_DeferDatasetProvingUntil_WatcherClaimsAtRetryEpoch(t *testing.T) {
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+
+	initialState := failureHandlingDataSetState{
+		InitReady:          true,
+		ProveAtEpoch:       sql.NullInt64{Int64: 4313735, Valid: true},
+		ChallengeHash:      sql.NullString{String: "0x00000000000000000000000000000000000000000000000000000000000000dd", Valid: true},
+		PrevChallengeEpoch: sql.NullInt64{Int64: 4313720, Valid: true},
+	}
+	dataSetID := insertFailureHandlingDataSet(t, ctx, db, initialState)
+
+	require.NoError(t, deferDatasetProvingUntil(ctx, db, dataSetID, 4313741))
+
+	held := initialState
+	held.ProvingRetryEpoch = sql.NullInt64{Int64: 4313741, Valid: true}
+	require.Equal(t, held, loadFailureHandlingDataSet(t, ctx, db, dataSetID))
+
+	require.False(t, claimFailureHandlingProvingTask(t, ctx, db, insertFailureHandlingHarmonyTask(t, ctx, db), dataSetID, 4313740))
+	require.True(t, claimFailureHandlingProvingTask(t, ctx, db, insertFailureHandlingHarmonyTask(t, ctx, db), dataSetID, 4313741))
+
+	unrecoverableID := insertFailureHandlingDataSet(t, ctx, db, failureHandlingDataSetState{InitReady: true})
+	require.True(t, markFailureHandlingDataSetUnrecoverable(t, ctx, db, unrecoverableID, 4313740))
+	require.NoError(t, deferDatasetProvingUntil(ctx, db, unrecoverableID, 4313741))
+	require.False(t, loadFailureHandlingDataSet(t, ctx, db, unrecoverableID).ProvingRetryEpoch.Valid)
 }
 
 func TestIntegration_ClaimDatasetProvingPeriodTask_RespectsRecheckCooldown(t *testing.T) {

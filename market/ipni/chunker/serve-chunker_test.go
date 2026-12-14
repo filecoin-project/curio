@@ -39,3 +39,32 @@ func TestEncryptedPieceContext(t *testing.T) {
 	require.False(t, encryptedPieceContext([]byte{0x03, 0xff}, piece))
 	require.False(t, encryptedPieceContext(nil, piece))
 }
+
+func TestUsePrivatePieceIndex(t *testing.T) {
+	piece, err := cid.Parse("bafkzcibfxx3meais3xzh6qn56y6hiasmrufhegoweu3o5ccofs74nfdfr4yn76pqz4pq")
+	require.NoError(t, err)
+	publicCtx, err := types.PayloadContextID(piece)
+	require.NoError(t, err)
+	privateCtx, err := types.PieceContextID(piece)
+	require.NoError(t, err)
+	publicMD, err := types.BuildPieceMetadata(false)
+	require.NoError(t, err)
+	privateMD, err := types.BuildPieceMetadata(true)
+	require.NoError(t, err)
+
+	require.False(t, usePrivatePieceIndex(piece, nil))
+	require.True(t, usePrivatePieceIndex(piece, []pieceAdState{{
+		contextID: privateCtx, metadata: privateMD,
+	}}))
+	require.False(t, usePrivatePieceIndex(piece, []pieceAdState{
+		{contextID: publicCtx, metadata: publicMD},
+		{contextID: privateCtx, metadata: privateMD},
+	}))
+	require.False(t, usePrivatePieceIndex(piece, []pieceAdState{{
+		contextID: publicCtx, metadata: publicMD,
+	}}))
+	require.True(t, usePrivatePieceIndex(piece, []pieceAdState{
+		{contextID: publicCtx, metadata: publicMD, removed: true},
+		{contextID: privateCtx, metadata: privateMD},
+	}))
+}

@@ -27,6 +27,7 @@ import (
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 	"github.com/filecoin-project/curio/lib/ethchain"
 	"github.com/filecoin-project/curio/lib/hashfolder"
+	"github.com/filecoin-project/curio/lib/keysmith"
 	"github.com/filecoin-project/curio/lib/paths"
 	"github.com/filecoin-project/curio/lib/piecestore"
 	ipni_provider "github.com/filecoin-project/curio/market/ipni/ipni-provider"
@@ -38,14 +39,15 @@ import (
 )
 
 func httpServerError(w http.ResponseWriter, statusCode int, msg string, err error) {
+	msg = keysmith.Redact(msg)
 	if chainErr, ok := errors.AsType[*api.ChainError](err); ok {
-		http.Error(w, chainErr.Error(), statusCode)
+		http.Error(w, keysmith.Redact(chainErr.Error()), statusCode)
 		return
 	}
 	eid := uuid.New()
 	detail := msg
 	if err != nil {
-		detail = fmt.Sprintf("%s: %+v", msg, err)
+		detail = keysmith.Redact(fmt.Sprintf("%s: %+v", msg, err))
 	}
 	// Client faults (4xx) are expected; keep an eid for support without ERROR noise.
 	if statusCode >= http.StatusInternalServerError {

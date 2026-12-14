@@ -13,6 +13,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
+	"github.com/yugabyte/pgx/v5"
 
 	"github.com/filecoin-project/go-commp-utils/zerocomm"
 	commcid "github.com/filecoin-project/go-fil-commcid"
@@ -93,12 +94,30 @@ func newPieceGCFixture(t *testing.T) (*harmonydb.DB, pieceGCFixture) {
 
 func insertPieceGCAdvertisement(t *testing.T, db *harmonydb.DB, piece pieceGCFixture, removal bool) {
 	t.Helper()
-	mds := metadata.IpfsGatewayHttp{}
-	md, err := mds.MarshalBinary()
+	md, err := metadata.IpfsGatewayHttp{}.MarshalBinary()
 	require.NoError(t, err)
-	pi := ipnitypes.PdpIpniContext{PieceCID: piece.v2, Flags: ipnitypes.PDP_IPNI_FLAG_PAYLOAD}
+	insertPieceGCContext(t, db, piece, ipnitypes.PDP_IPNI_FLAG_PAYLOAD, md, removal)
+}
+
+func insertPieceGCPrivateAdvertisement(t *testing.T, db *harmonydb.DB, piece pieceGCFixture) {
+	t.Helper()
+	md, err := ipnitypes.BuildPieceMetadata(true)
+	require.NoError(t, err)
+	insertPieceGCContext(t, db, piece, 0, md, false)
+}
+
+func insertPieceGCContext(t *testing.T, db *harmonydb.DB, piece pieceGCFixture, flags ipnitypes.PdpIpniFlags, md []byte, removal bool) {
+	t.Helper()
+	pi := ipnitypes.PdpIpniContext{PieceCID: piece.v2, Flags: flags}
 	contextID, err := pi.Marshal()
 	require.NoError(t, err)
+	var prev *string
+	err = db.QueryRow(t.Context(), `SELECT head FROM ipni_head WHERE provider = $1`, piece.provider).Scan(&prev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		prev = nil
+	} else {
+		require.NoError(t, err)
+	}
 	ad := schema.Advertisement{
 		Provider:  piece.provider,
 		Addresses: []string{"/ip4/127.0.0.1/tcp/12310/http"},
@@ -107,15 +126,20 @@ func insertPieceGCAdvertisement(t *testing.T, db *harmonydb.DB, piece pieceGCFix
 		Entries:   schema.NoEntries,
 		IsRm:      removal,
 	}
+	if prev != nil {
+		prevCID, err := cid.Parse(*prev)
+		require.NoError(t, err)
+		ad.PreviousID = cidlink.Link{Cid: prevCID}
+	}
 	require.NoError(t, ad.Sign(piece.key))
 	node, err := ad.ToNode()
 	require.NoError(t, err)
 	link, err := ipniculib.NodeToLink(node, schema.Linkproto)
 	require.NoError(t, err)
 	var inserted bool
-	err = db.QueryRow(t.Context(), `SELECT insert_ad_and_update_head_checked($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)`,
+	err = db.QueryRow(t.Context(), `SELECT insert_ad_and_update_head_checked($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 		link.(cidlink.Link).Cid.String(), contextID, md, piece.v2.String(), piece.v1.String(), notifyTestPaddedSize,
-		removal, piece.provider, ad.Addresses[0], ad.Signature, ad.Entries.String()).Scan(&inserted)
+		removal, piece.provider, ad.Addresses[0], ad.Signature, ad.Entries.String(), prev).Scan(&inserted)
 	require.NoError(t, err)
 	require.True(t, inserted)
 }
@@ -144,6 +168,38 @@ func insertSharedPieceGCReference(t *testing.T, db *harmonydb.DB, piece pieceGCF
 		SELECT 'public', $2, ref_id, TIMEZONE('UTC', NOW()), FALSE FROM ref RETURNING id`, piece.parkedPiece, piece.v1.String()).Scan(&id)
 	require.NoError(t, err)
 	return id
+}
+
+func TestPieceGCRemovesPublicAndPrivateContextsSeparately(t *testing.T) {
+	db, piece := newPieceGCFixture(t)
+	insertPieceGCAdvertisement(t, db, piece, false)
+	insertPieceGCPrivateAdvertisement(t, db, piece)
+
+	pieces, err := processIPNICleanup(t.Context(), db, &config.HTTPConfig{}, config.NewDynamic(2))
+	require.NoError(t, err)
+	require.Len(t, pieces, 1)
+	assertPieceGCState(t, db, piece, true, 2)
+
+	var publicRm, privateRm bool
+	err = db.QueryRow(t.Context(), `SELECT is_rm FROM (
+			SELECT DISTINCT ON (context_id) context_id, is_rm
+			FROM ipni WHERE piece_cid = $1
+			ORDER BY context_id, order_number DESC
+		) latest WHERE get_byte(context_id, 0) = $2`, piece.v1.String(), int(ipnitypes.PDP_IPNI_FLAG_PAYLOAD)).Scan(&publicRm)
+	require.NoError(t, err)
+	err = db.QueryRow(t.Context(), `SELECT is_rm FROM (
+			SELECT DISTINCT ON (context_id) context_id, is_rm
+			FROM ipni WHERE piece_cid = $1
+			ORDER BY context_id, order_number DESC
+		) latest WHERE get_byte(context_id, 0) = 0`, piece.v1.String()).Scan(&privateRm)
+	require.NoError(t, err)
+	require.True(t, publicRm)
+	require.True(t, privateRm)
+
+	pieces, err = processIPNICleanup(t.Context(), db, &config.HTTPConfig{}, config.NewDynamic(2))
+	require.NoError(t, err)
+	require.Len(t, pieces, 1)
+	assertPieceGCState(t, db, piece, true, 2)
 }
 
 func TestPieceGCLeavesCompletedPieceForParkCleanup(t *testing.T) {

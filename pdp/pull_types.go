@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"sync"
 	"time"
@@ -49,9 +48,9 @@ const (
 // bytes, and the host is checked against the SSRF policy at fetch time, which
 // resolves DNS rather than matching on the URL string.
 func ValidatePullSourceURL(sourceURL string) error {
-	parsed, err := url.Parse(sourceURL)
+	parsed, err := parseSourceURL(sourceURL)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		return err
 	}
 
 	if err := validateFOCUserinfo(parsed); err != nil {

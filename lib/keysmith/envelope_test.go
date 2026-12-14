@@ -69,6 +69,15 @@ func TestReadEnvelopeLabels(t *testing.T) {
 
 	_, err = LabelsFromPrefix([]byte{0x01})
 	require.ErrorIs(t, err, ErrInvalidEnvelope)
+
+	// "Team" is a nonempty string and fails the group grammar, so no grant can name it.
+	// The stored label is not rewritten: that would change the piece CID.
+	team := validMeta()
+	team["foc/group"] = "Team"
+	_, err = LabelsFromPrefix(envelopeBytes(t, team))
+	require.ErrorIs(t, err, ErrInvalidEnvelope)
+	require.ErrorContains(t, err, "foc/group")
+	require.NotContains(t, err.Error(), "Team")
 }
 
 type failReader struct{ err error }

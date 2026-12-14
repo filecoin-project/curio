@@ -95,16 +95,18 @@ func MetadataIsSecure(b []byte) bool {
 	return md.Get(TransportPieceSecure) != nil
 }
 
-// DecideIPNISecure reports ACL membership and whether the ad is a private piece announcement.
-// privateIndex is true only when the piece is in acl-pieces and not in open-pieces. That ad
-// is the piece CID on /download with metadata 0x0922. A piece in open-pieces stays a public
-// payload ad (0x0920), including when an ACL copy also exists. The caller has already
+// IPNIAds is the set of PDP v0 advertisements a placed piece should have.
+// Public and Private use different ContextIDs, so a removal of one leaves the other.
+type IPNIAds struct {
+	Public  bool
+	Private bool
+}
+
+// DecideIPNIAds chooses advertisements from hash-space membership.
+// A piece in both open-pieces and acl-pieces gets both. The caller has already
 // established that placement has run; an unplaced piece is not decided here.
-func DecideIPNISecure(inOpen, inACL bool) (secureMeta, privateIndex bool) {
-	if inOpen {
-		return inACL, false
-	}
-	return inACL, inACL
+func DecideIPNIAds(inOpen, inACL bool) IPNIAds {
+	return IPNIAds{Public: inOpen, Private: inACL}
 }
 
 // PieceAdIsPrivate reports whether the latest IPNI ad for piece should use the
