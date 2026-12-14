@@ -46,6 +46,19 @@ func signRequestDigest(t *testing.T, key *ecdsa.PrivateKey, blockChain *big.Int,
 	return sig
 }
 
+// signScopeDigest signs a ReadScopeRequest for grant's final link.
+func signScopeDigest(t *testing.T, key *ecdsa.PrivateKey, grant grantChain, expires int64) []byte {
+	t.Helper()
+	msg, err := readScopeRequestMessage(grant, expires)
+	require.NoError(t, err)
+	sum, err := hashTyped("ReadScopeRequest", msg)
+	require.NoError(t, err)
+	sig, err := crypto.Sign(sum, key)
+	require.NoError(t, err)
+	sig[64] += 27
+	return sig
+}
+
 func encodePresentation(t *testing.T, grant grantChain, req readRequest) []byte {
 	t.Helper()
 	links := make([]any, len(grant.links))
@@ -124,7 +137,12 @@ func TestVerifyPresentation(t *testing.T) {
 		return grant
 	}
 	present := func(grant grantChain, signer *ecdsa.PrivateKey, cid []byte, at int64) []byte {
-		req := readRequest{pieceCID: cid, expires: at, signature: signRequestDigest(t, signer, grant.blockChain, cid, at)}
+		req := readRequest{pieceCID: cid, expires: at}
+		if cid == nil {
+			req.signature = signScopeDigest(t, signer, grant, at)
+		} else {
+			req.signature = signRequestDigest(t, signer, grant.blockChain, cid, at)
+		}
 		return encodePresentation(t, grant, req)
 	}
 	check := func(raw []byte, labels PieceLabels, at int64, network uint64) error {
@@ -175,6 +193,11 @@ func TestVerifyPresentation(t *testing.T) {
 	require.ErrorContains(t, check(present(two, bKey, nil, testNow+3600), alice, testNow, testBlockChain), "too long")
 	pinned := readRequest{expires: testNow + 120, signature: signRequestDigest(t, bKey, blockChain, piece, testNow+120)}
 	require.ErrorContains(t, check(encodePresentation(t, two, pinned), alice, testNow, testBlockChain), "not signed by the final bearer")
+	// A request without a piece holds only for the grant it was signed for, even with the same final bearer.
+	wider := delegate(root("groupKey", a, 1, expires), aKey, "group:team", b, 0)
+	scoped := readRequest{expires: testNow + 120, signature: signScopeDigest(t, bKey, two, testNow+120)}
+	require.NoError(t, check(encodePresentation(t, two, scoped), alice, testNow, testBlockChain))
+	require.ErrorContains(t, check(encodePresentation(t, wider, scoped), bob, testNow, testBlockChain), "not signed by the final bearer")
 	empty := readRequest{pieceCID: []byte{}, expires: testNow + 120, signature: signRequestDigest(t, bKey, blockChain, nil, testNow+120)}
 	require.ErrorContains(t, check(encodePresentation(t, two, empty), alice, testNow, testBlockChain), "non-empty bytes")
 
