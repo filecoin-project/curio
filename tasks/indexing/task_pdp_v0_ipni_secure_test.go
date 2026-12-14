@@ -62,55 +62,63 @@ func TestPlanIPNIStep(t *testing.T) {
 	payload := contextAd{found: true}
 	removed := contextAd{found: true, isRm: true}
 
-	step := planIPNIStep(types.IPNIAds{Private: true}, contextAd{}, contextAd{})
+	// Private piece CID comes before the private root, so another run is still owed.
+	step := planIPNIStep(types.IPNIAds{Private: true}, ipniView{})
 	require.True(t, step.publish)
-	require.True(t, step.private)
-	require.False(t, step.again)
-
-	step = planIPNIStep(types.IPNIAds{Public: true}, contextAd{}, contextAd{})
-	require.True(t, step.publish)
-	require.False(t, step.private)
-	require.False(t, step.again)
-
-	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, contextAd{}, contextAd{})
-	require.True(t, step.publish)
+	require.Equal(t, adPrivatePiece, step.kind)
 	require.True(t, step.private)
 	require.True(t, step.again)
 
-	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, payload, live)
+	// Public piece CID comes before the 0x0920 payload index.
+	step = planIPNIStep(types.IPNIAds{Public: true}, ipniView{})
+	require.True(t, step.publish)
+	require.Equal(t, adPublicPiece, step.kind)
+	require.False(t, step.private)
+	require.True(t, step.again)
+
+	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, ipniView{})
+	require.True(t, step.publish)
+	require.Equal(t, adPrivatePiece, step.kind)
+	require.True(t, step.again)
+
+	done := ipniView{payload: payload, privatePiece: live, privateRoot: live, publicPiece: live}
+	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, done)
 	require.True(t, step.noop)
 
 	// The previous private format reused the payload context with secure metadata.
-	// It is not a finished public ad, including when the piece is already in both spaces.
-	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, secure, live)
+	// It is not a finished public ad. The private root and public piece CID are already live.
+	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, ipniView{
+		payload: secure, privatePiece: live, privateRoot: live, publicPiece: live,
+	})
 	require.True(t, step.publish)
+	require.Equal(t, adPayload, step.kind)
 	require.False(t, step.private)
 	require.False(t, step.again)
 
-	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, secure, contextAd{})
+	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, ipniView{payload: secure})
 	require.True(t, step.publish)
-	require.True(t, step.private)
+	require.Equal(t, adPrivatePiece, step.kind)
 	require.True(t, step.again)
 
-	// Losing the public copy removes that context instead of confirming the private ad and stopping.
-	step = planIPNIStep(types.IPNIAds{Private: true}, payload, live)
+	// Losing the public copy removes that context. The private piece and root are already live.
+	step = planIPNIStep(types.IPNIAds{Private: true}, ipniView{payload: payload, privatePiece: live, privateRoot: live})
 	require.False(t, step.publish)
-	require.False(t, step.private)
+	require.Equal(t, adPayload, step.kind)
 	require.False(t, step.again)
 
-	step = planIPNIStep(types.IPNIAds{Private: true}, secure, contextAd{})
+	step = planIPNIStep(types.IPNIAds{Private: true}, ipniView{payload: secure})
 	require.False(t, step.publish)
-	require.False(t, step.private)
+	require.Equal(t, adPayload, step.kind)
 	require.True(t, step.again)
 
-	step = planIPNIStep(types.IPNIAds{Public: true}, contextAd{}, live)
+	step = planIPNIStep(types.IPNIAds{Public: true}, ipniView{privatePiece: live, privateRoot: live})
 	require.False(t, step.publish)
-	require.True(t, step.private)
+	require.Equal(t, adPrivatePiece, step.kind)
 	require.True(t, step.again)
 
-	step = planIPNIStep(types.IPNIAds{Public: true}, removed, removed)
+	step = planIPNIStep(types.IPNIAds{Public: true}, ipniView{payload: removed, publicPiece: removed})
 	require.True(t, step.publish)
-	require.False(t, step.private)
+	require.Equal(t, adPublicPiece, step.kind)
 }
 
 func TestAnnounceAddressIsStable(t *testing.T) {

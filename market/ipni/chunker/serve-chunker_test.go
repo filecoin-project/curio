@@ -67,4 +67,19 @@ func TestUsePrivatePieceIndex(t *testing.T) {
 		{contextID: publicCtx, metadata: publicMD, removed: true},
 		{contextID: privateCtx, metadata: privateMD},
 	}))
+
+	// The public piece-CID context carries the payload flag, so it selects the public index.
+	pubPiece, err := types.PublicPieceContextID(piece)
+	require.NoError(t, err)
+	require.False(t, usePrivatePieceIndex(piece, []pieceAdState{
+		{contextID: pubPiece, metadata: publicMD},
+		{contextID: privateCtx, metadata: privateMD},
+	}))
+
+	// A private root uses the same secure metadata and does not select the public index.
+	privRoot, err := types.PrivateRootContextID(piece)
+	require.NoError(t, err)
+	require.True(t, usePrivatePieceIndex(piece, []pieceAdState{
+		{contextID: privRoot, metadata: privateMD},
+	}))
 }

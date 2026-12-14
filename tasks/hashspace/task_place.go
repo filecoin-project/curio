@@ -433,6 +433,30 @@ func placementAdMismatch(ctx context.Context, db *harmonydb.DB, pc cid.Cid, piec
 		if afterACL != ad.live() {
 			needIPNI = true
 		}
+		rootCtx, cerr := types.PrivateRootContextID(pc)
+		if cerr != nil {
+			return false, false, cerr
+		}
+		rootAd, rerr := readProviderContext(ctx, db, pieceCID, paddedSize, provider, rootCtx)
+		if rerr != nil {
+			return false, false, rerr
+		}
+		if afterACL != rootAd.live() {
+			needIPNI = true
+		}
+	}
+	if probeOpen {
+		pieceCtx, cerr := types.PublicPieceContextID(pc)
+		if cerr != nil {
+			return false, false, cerr
+		}
+		pieceAd, rerr := readProviderContext(ctx, db, pieceCID, paddedSize, provider, pieceCtx)
+		if rerr != nil {
+			return false, false, rerr
+		}
+		if afterOpen != pieceAd.live() {
+			needIPNI = true
+		}
 	}
 	return needIPNI, needIndex, nil
 }

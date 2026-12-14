@@ -54,6 +54,15 @@ func TestPayloadAndPieceContextIDsDiffer(t *testing.T) {
 	require.Equal(t, byte(0), private[0])
 	require.False(t, ContextEncrypted(payload, piece))
 	require.False(t, ContextEncrypted(private, piece))
+
+	privRoot, err := PrivateRootContextID(piece)
+	require.NoError(t, err)
+	pubPiece, err := PublicPieceContextID(piece)
+	require.NoError(t, err)
+	require.Equal(t, byte(PDP_IPNI_FLAG_ROOT), privRoot[0])
+	require.Equal(t, byte(PDP_IPNI_FLAG_PAYLOAD|PDP_IPNI_FLAG_PIECE), pubPiece[0])
+	require.NotEqual(t, payload, pubPiece)
+	require.NotEqual(t, private, privRoot)
 }
 
 func TestPieceAdIsPrivate(t *testing.T) {
