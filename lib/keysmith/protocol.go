@@ -50,6 +50,14 @@ type readRequestWire struct {
 	Expires  *big.Int `json:"expires" eip712:"uint64"`
 }
 
+// readScopeRequestWire is one EIP-712 ReadScopeRequest: a request for any piece its grant reaches.
+// Grant is the ReadGrant hash of the chain's final link, so the signature holds for that grant only.
+type readScopeRequestWire struct {
+	ChainID *big.Int `json:"chainId" eip712:"uint256"`
+	Grant   []byte   `json:"grant" eip712:"bytes32"`
+	Expires *big.Int `json:"expires" eip712:"uint64"`
+}
+
 // jsonTag reads a json name. "-" and an empty tag are skipped.
 // omitempty marks a key that may be absent.
 func jsonTag(f reflect.StructField) (name string, optional, skip bool) {
