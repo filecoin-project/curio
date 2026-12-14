@@ -279,7 +279,7 @@ func (t *AddPiecesRetryTask) retryOne(ctx context.Context, intentID int64, servi
 		return nil
 	}
 
-	// Prepare unsigned tx (gas estimated later with overestimate).
+	// Prepare unsigned tx. SenderETH estimates gas and assigns the nonce.
 	tx := types.NewTransaction(
 		0,
 		contract.ContractAddresses().PDPVerifier,
@@ -289,9 +289,7 @@ func (t *AddPiecesRetryTask) retryOne(ctx context.Context, intentID int64, servi
 		calldata,
 	)
 
-	// Send with gas overestimate for robustness.
-	const addPiecesGasOverestimate = 1.25
-	hash, err := t.sender.SendWithGasOverestimate(ctx, from, tx, reasonPDPAddPieces, addPiecesGasOverestimate)
+	hash, err := t.sender.Send(ctx, from, tx, reasonPDPAddPieces)
 	if err != nil {
 		return err
 	}
