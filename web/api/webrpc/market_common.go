@@ -157,7 +157,7 @@ func (a *WebRPC) PieceInfo(ctx context.Context, pieceCid string) (*PieceInfo, er
 			return nil, xerrors.Errorf("failed to get parked piece metadata: %w", err)
 		}
 		if err == nil {
-			if ret.PieceCidv2 == "" && rawSize >= 127 {
+			if ret.PieceCidv2 == "" && rawSize > 0 {
 				piece, err = commcid.PieceCidV2FromV1(pcid, rawSize)
 				if err != nil {
 					return nil, xerrors.Errorf("failed to get piece CID v2: %w", err)

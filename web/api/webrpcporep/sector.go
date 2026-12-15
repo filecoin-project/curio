@@ -567,7 +567,7 @@ func (a *PoRep) SectorInfo(ctx context.Context, sp string, intid int64) (*Sector
 		}
 		pieces[i].PieceCidV2 = pcid.String()
 
-		if pieces[i].DataRawSize.Valid && pieces[i].DataRawSize.Int64 >= 127 {
+		if pieces[i].DataRawSize.Valid && pieces[i].DataRawSize.Int64 > 0 {
 			pcid2, err := commcid.PieceCidV2FromV1(pcid, uint64(pieces[i].DataRawSize.Int64))
 			if err != nil {
 				log.Warnw("failed to generate piece cid v2, using piece cid v1",

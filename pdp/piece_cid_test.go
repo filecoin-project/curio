@@ -1,11 +1,15 @@
 package pdp
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/require"
+
+	commcid "github.com/filecoin-project/go-fil-commcid"
+	commp "github.com/filecoin-project/go-fil-commp-hashhash"
 )
 
 // Test CIDs - these are real valid CIDs from the codebase
@@ -255,5 +259,29 @@ func TestParsePieceCidV2_ErrorMessages(t *testing.T) {
 			require.True(t, strings.Contains(err.Error(), tt.errContains),
 				"error %q should contain %q", err.Error(), tt.errContains)
 		})
+	}
+}
+
+// Pieces shorter than 127 bytes are zero-padded to a 128 byte piece (FRC-0069) and accepted by PDP.
+func TestSmallPieceRoundTrip(t *testing.T) {
+	for _, size := range []int{1, 64, 126, 127} {
+		calc := &commp.Calc{}
+		_, err := calc.Write(bytes.Repeat([]byte{0xab}, size))
+		require.NoError(t, err)
+		digest, paddedSize, err := calc.Digest()
+		require.NoError(t, err)
+		require.Equal(t, uint64(128), paddedSize)
+
+		v1, err := commcid.DataCommitmentV1ToCID(digest)
+		require.NoError(t, err)
+		v2, err := PieceCidV2FromV1(v1, uint64(size))
+		require.NoError(t, err)
+
+		info, err := ParsePieceCidV2(v2.CidV2.String())
+		require.NoError(t, err)
+		require.Equal(t, uint64(size), info.RawSize)
+		require.Equal(t, v1, info.CidV1)
+		require.GreaterOrEqual(t, info.RawSize, uint64(PieceSizeMinLimit))
+		require.Equal(t, int64(128), PadPieceSize(int64(size)))
 	}
 }

@@ -805,10 +805,10 @@ func (a *WebRPC) FSUpdatePDP(ctx context.Context, pdpOffering *FSPDPOffering, ca
 	currentOffering.CapacityGiB = pdpOffering.CapacityGiB
 	currentOffering.ContactEmail = contactEmail
 
-	if currentOffering.MinPieceSizeInBytes < 127 {
-		return fmt.Errorf("minimum piece size must be at least 127 bytes")
-	} else if currentOffering.MaxPieceSizeInBytes < 127 {
-		return fmt.Errorf("maximum piece size must be at least 127 bytes")
+	if currentOffering.MinPieceSizeInBytes < 1 {
+		return fmt.Errorf("minimum piece size must be at least 1 byte")
+	} else if currentOffering.MaxPieceSizeInBytes < 1 {
+		return fmt.Errorf("maximum piece size must be at least 1 byte")
 	} else if currentOffering.MaxPieceSizeInBytes < currentOffering.MinPieceSizeInBytes {
 		return fmt.Errorf("maximum piece size must be greater than minimum piece size")
 	} else if currentOffering.MaxPieceSizeInBytes > 64*1024*1024*1024 {
