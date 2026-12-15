@@ -39,7 +39,7 @@ func TestPlanIPNIStep(t *testing.T) {
 	for _, ad := range proposed {
 		live = append(live, contextAd{found: true, contextID: ad.ContextID, metadata: ad.Metadata})
 	}
-	step = planIPNIStep(ads, live)
+	step = planIPNIStep(proposed, live)
 	require.True(t, step.noop)
 
 	// Wrong metadata on the payload context is not satisfied; publish that planned ad.
@@ -56,7 +56,7 @@ func TestPlanIPNIStep(t *testing.T) {
 		}
 		staleLive = append(staleLive, contextAd{found: true, contextID: ad.ContextID, metadata: ad.Metadata})
 	}
-	step = planIPNIStep(ads, staleLive)
+	step = planIPNIStep(proposed, staleLive)
 	require.True(t, step.publish)
 	require.Equal(t, payload.ContextID, step.contextID)
 	require.False(t, step.again)

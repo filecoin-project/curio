@@ -13,6 +13,7 @@ func TestCarRoot(t *testing.T) {
 	root, err := cid.Parse("bafkzcibfxx3meais3xzh6qn56y6hiasmrufhegoweu3o5ccofs74nfdfr4yn76pqz4pq")
 	require.NoError(t, err)
 
+	// CarRoot reads only the header, so the fixture has no blocks.
 	var body bytes.Buffer
 	require.NoError(t, car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{root}, Version: 1}, &body))
 	got, err := CarRoot(bytes.NewReader(body.Bytes()))

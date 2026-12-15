@@ -129,8 +129,8 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		return true, nil
 	}
 
-	// 0x0922 selects /download/{pieceCid}. Every ad for this provider carries the
-	// host root, so a later public ad cannot replace the retrieval address.
+	// 0x0922 selects /download/{cid} for the CID that was looked up (piece CID or root).
+	// Every ad for this provider carries the host root, so a later public ad cannot replace the retrieval address.
 	var lnk ipld.Link
 	md := step.metadata
 	if step.publish {

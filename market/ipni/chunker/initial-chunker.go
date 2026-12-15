@@ -129,14 +129,15 @@ func (c *InitialChunker) Finish(ctx context.Context, db *harmonydb.DB, pieceCid 
 
 // FinishSlot writes the chain like Finish, numbering the first chunk slot.
 // The caller passes a slot that is not one past another is_pdp chunk for this piece,
-// so serve does not treat the two chains as one. A repeated publish of the same
-// entries keeps the existing row.
+// so serve does not treat the two chains as one. The missing chunk_num values
+// between slots are that boundary, not dropped chunks. A repeated publish of the
+// same entries keeps the existing row.
 func (c *InitialChunker) FinishSlot(ctx context.Context, db *harmonydb.DB, pieceCid cid.Cid, isPDP bool, slot int) (ipld.Link, error) {
 	return c.finish(ctx, db, pieceCid, isPDP, slot)
 }
 
 // finish drains accepted multihashes and stores the chain starting at slot.
-// The caller has already accepted every entry. Slot 0 is the original payload and piece-CID chain.
+// The caller has already accepted every entry. Slot 0 is the payload chain.
 func (c *InitialChunker) finish(ctx context.Context, db *harmonydb.DB, pieceCid cid.Cid, isPDP bool, slot int) (ipld.Link, error) {
 	defer func() {
 		took := time.Since(c.start)

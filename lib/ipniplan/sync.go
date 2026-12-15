@@ -57,7 +57,7 @@ func SyncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 	if err != nil {
 		return err
 	}
-	needIndex := inOpen && !adsHavePayload(recorded) && adsHavePayload(proposed)
+	needIndex := indexNeeded(inOpen, recorded, proposed)
 	if _, err := ReplaceAds(ctx, db, pieceCID, paddedSize, proposed, needIndex); err != nil {
 		return err
 	}
@@ -131,10 +131,30 @@ func pieceIndexed(ctx context.Context, db *harmonydb.DB, pieceCID string) (bool,
 	return indexed, nil
 }
 
+// indexNeeded reports whether proposed advertises an index recorded did not.
+// A new payload ad needs the public index. New private ads need the private CAR
+// index before publication, or /download of the root 404s.
+func indexNeeded(inOpen bool, recorded, proposed []Ad) bool {
+	if inOpen && !adsHavePayload(recorded) && adsHavePayload(proposed) {
+		return true
+	}
+	return !adsHavePrivate(recorded) && adsHavePrivate(proposed)
+}
+
 // adsHavePayload reports whether ads include a public payload-index ad.
 func adsHavePayload(ads []Ad) bool {
 	for _, ad := range ads {
 		if ad.EntriesKind == ENTRIES_PAYLOAD {
+			return true
+		}
+	}
+	return false
+}
+
+// adsHavePrivate reports whether ads include an acl-pieces advertisement.
+func adsHavePrivate(ads []Ad) bool {
+	for _, ad := range ads {
+		if ad.Slot == SLOT_PRIVATE_PIECE || ad.Slot == SLOT_PRIVATE_ROOT {
 			return true
 		}
 	}

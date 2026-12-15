@@ -48,6 +48,28 @@ func TestPlanMembership(t *testing.T) {
 	require.True(t, adsEqual([]Ad{priv[1], priv[0]}, priv))
 }
 
+func TestIndexNeeded(t *testing.T) {
+	piece, err := cid.Parse("bafkzcibfxx3meais3xzh6qn56y6hiasmrufhegoweu3o5ccofs74nfdfr4yn76pqz4pq")
+	require.NoError(t, err)
+	root, err := cid.Parse("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi")
+	require.NoError(t, err)
+
+	pub, err := Plan(piece, true, false, cid.Undef)
+	require.NoError(t, err)
+	priv, err := Plan(piece, false, true, root)
+	require.NoError(t, err)
+	both, err := Plan(piece, true, true, root)
+	require.NoError(t, err)
+
+	require.True(t, indexNeeded(true, nil, pub))
+	require.False(t, indexNeeded(true, pub, pub))
+	require.True(t, indexNeeded(false, nil, priv))
+	require.False(t, indexNeeded(false, priv, priv))
+	// An ACL copy of an already recorded public piece still needs the private index.
+	require.True(t, indexNeeded(true, pub, both))
+	require.False(t, indexNeeded(true, both, both))
+}
+
 func TestContextIDsDiffer(t *testing.T) {
 	piece, err := cid.Parse("bafkzcibfxx3meais3xzh6qn56y6hiasmrufhegoweu3o5ccofs74nfdfr4yn76pqz4pq")
 	require.NoError(t, err)

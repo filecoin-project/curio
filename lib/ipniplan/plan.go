@@ -17,8 +17,12 @@ const (
 	ENTRIES_EXPLICIT int16 = 2
 )
 
-// Chunk slots for explicit one-hash ads. They stay far from the payload chain on slot 0
-// so serve does not join the chains.
+// Chunk slots are ipni_chunks.chunk_num for explicit one-hash ads.
+// Serve and the IPNI UI follow a chain by chunk_num ± 1 within one is_pdp value.
+// The public payload chain starts at 0 (is_pdp false) and is contiguous.
+// Each explicit ad is one is_pdp chunk: private piece at 10, private root at 20,
+// public piece at 30. Numbers missing between those slots are the gap that keeps
+// the chains apart. An absent chunk_num is not a dropped or corrupt chunk.
 const (
 	SLOT_PRIVATE_PIECE = 10
 	SLOT_PRIVATE_ROOT  = 20

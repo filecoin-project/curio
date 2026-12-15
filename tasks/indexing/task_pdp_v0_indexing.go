@@ -100,48 +100,19 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 		}
 		unplacedRestricted = pieceacl.EverySecured(links)
 	}
-	if skipSubpieceIndex(inOpen, inACL, unplacedRestricted) {
-		has, err := P.indexStore.CheckHasPrivatePiece(ctx, pcid2)
+	// A piece in both open-pieces and acl-pieces still needs the private CAR index.
+	// Publishing the private root ad before that index exists 404s /download/{root}.
+	var wrotePrivate bool
+	if inACL || unplacedRestricted {
+		wrotePrivate, err = P.ensurePrivateIndex(ctx, pcid2, task.ID)
 		if err != nil {
-			return false, xerrors.Errorf("checking private piece index: %w", err)
-		}
-		if has {
-			if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, false); err != nil {
-				return false, err
-			}
-			return true, nil
-		}
-
-		reader, _, _, err := P.cpr.ReadPieceOrACL(ctx, pcid2, false)
-		if err != nil {
-			return false, xerrors.Errorf("getting piece reader: %w", err)
-		}
-		defer func() {
-			_ = reader.Close()
-		}()
-
-		startTime := time.Now()
-		chanSize := P.insertConcurrency * P.insertBatchSize
-		recs := make(chan indexstore.Record, chanSize)
-		eg, addFail := startIndexWriters(func() error {
-			return P.indexStore.AddPrivateIndex(ctx, pcid2, recs)
-		}, nil)
-
-		_, blocks, interrupted, err := IndexCAR(reader, 4<<20, recs, addFail)
-		if err != nil {
-			close(recs)
-			_ = eg.Wait()
-			return false, xerrors.Errorf("indexing private CAR: %w", err)
-		}
-		close(recs)
-		if err := eg.Wait(); err != nil {
-			return false, xerrors.Errorf("adding private indexes (interrupted %t): %w", interrupted, err)
-		}
-		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, true); err != nil {
 			return false, err
 		}
-
-		log.Infow("Private piece indexed", "piece_cid", pcid2, "id", task.ID, "blocks", blocks, "seconds", time.Since(startTime).Seconds())
+	}
+	if skipSubpieceIndex(inOpen, inACL, unplacedRestricted) {
+		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate); err != nil {
+			return false, err
+		}
 		return true, nil
 	}
 
@@ -156,9 +127,9 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 		}
 	}
 	if hasIndex {
-		// The payload index is already stored. needs_ipni already set, including a
-		// private ad requested while this task held the claim, is kept.
-		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, false); err != nil {
+		// The payload index is already stored. needs_ipni already set is kept.
+		// wrotePrivate sets it when this run just built the private index.
+		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -223,6 +194,46 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 	blocksPerSecond := float64(blocks) / time.Since(startTime).Seconds()
 	log.Infow("Piece indexed", "piece_cid", task.PieceCID, "id", task.ID, "blocks", blocks, "blocks_per_second", blocksPerSecond)
 
+	return true, nil
+}
+
+// ensurePrivateIndex writes the private CAR index when piece has none.
+// The caller has decided the piece is restricted. wrote is false when the index was already stored.
+func (P *PDPIndexingV0Task) ensurePrivateIndex(ctx context.Context, pcid2 cid.Cid, refID int64) (wrote bool, err error) {
+	has, err := P.indexStore.CheckHasPrivatePiece(ctx, pcid2)
+	if err != nil {
+		return false, xerrors.Errorf("checking private piece index: %w", err)
+	}
+	if has {
+		return false, nil
+	}
+
+	reader, _, _, err := P.cpr.ReadPieceOrACL(ctx, pcid2, false)
+	if err != nil {
+		return false, xerrors.Errorf("getting piece reader: %w", err)
+	}
+	defer func() {
+		_ = reader.Close()
+	}()
+
+	startTime := time.Now()
+	chanSize := P.insertConcurrency * P.insertBatchSize
+	recs := make(chan indexstore.Record, chanSize)
+	eg, addFail := startIndexWriters(func() error {
+		return P.indexStore.AddPrivateIndex(ctx, pcid2, recs)
+	}, nil)
+
+	_, blocks, interrupted, err := IndexCAR(reader, 4<<20, recs, addFail)
+	if err != nil {
+		close(recs)
+		_ = eg.Wait()
+		return false, xerrors.Errorf("indexing private CAR: %w", err)
+	}
+	close(recs)
+	if err := eg.Wait(); err != nil {
+		return false, xerrors.Errorf("adding private indexes (interrupted %t): %w", interrupted, err)
+	}
+	log.Infow("Private piece indexed", "piece_cid", pcid2, "id", refID, "blocks", blocks, "seconds", time.Since(startTime).Seconds())
 	return true, nil
 }
 

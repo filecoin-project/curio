@@ -175,23 +175,29 @@ func (a *WebRPC) GetAd(ctx context.Context, ad string) (*IpniAd, error) {
 		CIDCount   int64 `db:"cid_count"`
 	}
 
-	err = a.Deps.DB.Select(ctx, &adEntryInfo, `WITH entry AS (
-													  SELECT is_pdp
+	// Count the chain that starts at this ad's entries CID. chunk_num walks down
+	// by 1 within one is_pdp value. Missing numbers are the gap between explicit
+	// ads (slots 10, 20, 30), not dropped chunks, so those ads are not one chain.
+	err = a.Deps.DB.Select(ctx, &adEntryInfo, `WITH RECURSIVE chain AS (
+													  SELECT chunk_num, num_blocks, is_pdp
 													  FROM ipni_chunks
-													  WHERE cid = $2
-													  LIMIT 1
+													  WHERE piece_cid = $1 AND cid = $2
+													  UNION ALL
+													  SELECT ic.chunk_num, ic.num_blocks, ic.is_pdp
+													  FROM ipni_chunks ic
+													  JOIN chain c
+													    ON ic.piece_cid = $1
+													   AND ic.is_pdp = c.is_pdp
+													   AND ic.chunk_num = c.chunk_num - 1
 													)
-													SELECT
-													  COUNT(*)                             AS entry_count,
-													  COALESCE(SUM(ic.num_blocks), 0)      AS cid_count
-													FROM ipni_chunks ic
-													JOIN entry e ON ic.is_pdp = e.is_pdp
-													WHERE ic.piece_cid = $1;`, details.PieceCidV2, details.Entries)
+													SELECT COUNT(*)                        AS entry_count,
+													       COALESCE(SUM(num_blocks), 0)    AS cid_count
+													FROM chain`, details.PieceCidV2, details.Entries)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to fetch the ad entry count from DB: %w", err)
 	}
 
-	if adEntryInfo[0].EntryCount > 0 {
+	if len(adEntryInfo) > 0 && adEntryInfo[0].EntryCount > 0 {
 		details.EntryCount = adEntryInfo[0].EntryCount
 		details.CIDCount = adEntryInfo[0].CIDCount
 	}

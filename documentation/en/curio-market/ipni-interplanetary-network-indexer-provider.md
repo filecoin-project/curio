@@ -102,7 +102,7 @@ The **chunker** generates entries for advertisements by leveraging the [**index 
    * Each chunk is associated with metadata stored in the database, including:
      * `cid`: Unique identifier for the chunk.
      * `piece_cid`: Identifier linking the chunk to its corresponding data piece.
-     * `chunk_num`: Chunk sequence number.
+     * `chunk_num`: Position of this chunk in its own chain. One piece can have several chains, and they are not one sequence. The public payload chain starts at 0 and is contiguous. Explicit one-hash ads (private piece, private root, public piece) each occupy a single higher slot, 10, 20, and 30, with `is_pdp` set. Serve and the UI walk a chain with `chunk_num ± 1` inside one `is_pdp` value. Numbers missing between those slots are the gap that keeps the chains apart. An absent `chunk_num` is not a dropped or corrupt chunk.
      * `first_cid`: First multihash in the chunk for quick lookup.
      * `start_offset`: Byte offset (if applicable).
      * `num_blocks`: Number of entries in the chunk.
