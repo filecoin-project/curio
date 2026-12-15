@@ -7,7 +7,7 @@ USAGE:
    sptool [global options] command [command options]
 
 VERSION:
-   1.29.4
+   1.29.5
 
 COMMANDS:
    actor    Manage Filecoin Miner Actor Metadata
