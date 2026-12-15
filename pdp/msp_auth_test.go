@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yugabyte/pgx/v5/pgconn"
 
 	"github.com/filecoin-project/curio/deps/config"
 	"github.com/filecoin-project/curio/harmony/harmonydb"
@@ -99,7 +100,7 @@ func mspTestAddKey(t *testing.T, db *harmonydb.DB, mspID int64, kid string) ed25
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	_, err = db.Exec(context.Background(), `
-		INSERT INTO pdp_msp_keys (msp_id, kid, alg, public_key) VALUES ($1, $2, $3, $4)`,
+		INSERT INTO pdp_msp_keys (msp_id, key_id, alg, public_key) VALUES ($1, $2, $3, $4)`,
 		mspID, kid, MSP_ALG_EDDSA, []byte(pub))
 	require.NoError(t, err)
 	return priv
@@ -108,7 +109,7 @@ func mspTestAddKey(t *testing.T, db *harmonydb.DB, mspID int64, kid string) ed25
 func mspTestRevoke(t *testing.T, db *harmonydb.DB, mspID int64, kid string) {
 	t.Helper()
 	n, err := db.Exec(context.Background(), `
-		UPDATE pdp_msp_keys SET revoked_at = NOW() WHERE msp_id = $1 AND kid = $2`, mspID, kid)
+		UPDATE pdp_msp_keys SET revoked_at = NOW() WHERE msp_id = $1 AND key_id = $2`, mspID, kid)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 }
@@ -124,6 +125,34 @@ func TestMSPVerify(t *testing.T) {
 	db, err := harmonydb.NewFromConfigWithITestID(t)
 	require.NoError(t, err)
 	v := mspTestVerifier(db, mspTestAudience)
+
+	t.Run("database enforces the Ed25519 public key size", func(t *testing.T) {
+		mspID := mspTestAddMSP(t, db, "https://key-size.msp.example", true, false)
+		for _, size := range []int{ed25519.PublicKeySize - 1, ed25519.PublicKeySize + 1} {
+			_, err := db.Exec(t.Context(), `
+				INSERT INTO pdp_msp_keys (msp_id, key_id, alg, public_key) VALUES ($1, $2, $3, $4)`,
+				mspID, "key-1", MSP_ALG_EDDSA, make([]byte, size))
+			var pgErr *pgconn.PgError
+			require.ErrorAs(t, err, &pgErr, "public key size %d", size)
+			require.Equal(t, "23514", pgErr.Code, "public key size %d", size)
+		}
+		mspTestAddKey(t, db, mspID, "key-1")
+	})
+
+	t.Run("different issuers can use the same key ID", func(t *testing.T) {
+		const first, second = "https://first.msp.example", "https://second.msp.example"
+		firstID := mspTestAddMSP(t, db, first, true, false)
+		secondID := mspTestAddMSP(t, db, second, true, false)
+		firstKey := mspTestAddKey(t, db, firstID, "shared-id")
+		secondKey := mspTestAddKey(t, db, secondID, "shared-id")
+
+		grant, err := mspTestBaseline(first, "shared-id", firstKey).verify(t, v)
+		require.NoError(t, err)
+		require.Equal(t, firstID, grant.MSPID)
+		grant, err = mspTestBaseline(second, "shared-id", secondKey).verify(t, v)
+		require.NoError(t, err)
+		require.Equal(t, secondID, grant.MSPID)
+	})
 
 	t.Run("accepts every registered key of an MSP", func(t *testing.T) {
 		const issuer = "https://accept.msp.example"

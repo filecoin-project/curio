@@ -13,7 +13,7 @@ import (
 type PDPMSPKey struct {
 	ID        int64      `db:"id" json:"id"`
 	MSPID     int64      `db:"msp_id" json:"-"`
-	KID       string     `db:"kid" json:"kid"`
+	KID       string     `db:"key_id" json:"kid"`
 	Alg       string     `db:"alg" json:"alg"`
 	CreatedAt time.Time  `db:"created_at" json:"created_at"`
 	RevokedAt *time.Time `db:"revoked_at" json:"revoked_at"`
@@ -51,7 +51,7 @@ func (a *WebRPC) PDPMSPList(ctx context.Context) (PDPMSPListResult, error) {
 	}
 	var keys []PDPMSPKey
 	err = a.Deps.DB.Select(ctx, &keys, `
-		SELECT id, msp_id, kid, alg, created_at, revoked_at
+		SELECT id, msp_id, key_id, alg, created_at, revoked_at
 		FROM pdp_msp_keys ORDER BY created_at, id`)
 	if err != nil {
 		log.Errorf("PDPMSPList: reading MSP keys: %v", err)
@@ -127,7 +127,7 @@ func (a *WebRPC) PDPMSPAddKey(ctx context.Context, mspID int64, jwk string) erro
 	}
 
 	n, err := a.Deps.DB.Exec(ctx, `
-		INSERT INTO pdp_msp_keys (msp_id, kid, alg, public_key)
+		INSERT INTO pdp_msp_keys (msp_id, key_id, alg, public_key)
 		SELECT id, $2, $3, $4 FROM pdp_msps WHERE id = $1
 		ON CONFLICT DO NOTHING`, mspID, kid, alg, []byte(pub))
 	if err != nil {
@@ -141,7 +141,7 @@ func (a *WebRPC) PDPMSPAddKey(ctx context.Context, mspID int64, jwk string) erro
 	var mspExists, kidExists bool
 	err = a.Deps.DB.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM pdp_msps WHERE id = $1),
-		       EXISTS (SELECT 1 FROM pdp_msp_keys WHERE msp_id = $1 AND kid = $2)`, mspID, kid).Scan(&mspExists, &kidExists)
+		       EXISTS (SELECT 1 FROM pdp_msp_keys WHERE msp_id = $1 AND key_id = $2)`, mspID, kid).Scan(&mspExists, &kidExists)
 	if err != nil {
 		log.Errorf("PDPMSPAddKey: checking MSP %d: %v", mspID, err)
 		return fmt.Errorf("failed to add the key")
