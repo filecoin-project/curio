@@ -26,7 +26,7 @@ const (
 	// defaultEthCallTimeout is the timeout for sets of Ethereum client calls per transaction
 	// (i.e. receipt and transaction data)
 	defaultEthCallTimeout = 30 * time.Second
-	MinEthConfidence      = 3
+	MinEthConfidence      = 1
 )
 
 // ethTxFailedHook runs after a wait is stored as a failed receipt. Nil skips it.
@@ -55,6 +55,7 @@ type EthClient interface {
 	TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error)
 	TransactionByHash(ctx context.Context, txHash common.Hash) (tx *types.Transaction, isPending bool, err error)
 	HeaderByNumber(ctx context.Context, number *big.Int) (*types.Header, error)
+	SendTransaction(ctx context.Context, tx *types.Transaction) error
 }
 
 // TaskEngine is an interface for the parts of harmonytask.TaskEngine we need
@@ -63,6 +64,7 @@ type TaskEngine interface {
 }
 
 type MessageWatcherEth struct {
+	db    *harmonydb.DB
 	txMgr EthTransactionManager
 	ht    TaskEngine
 	api   EthClient
@@ -74,10 +76,16 @@ type MessageWatcherEth struct {
 
 	// ethCallTimeout is the timeout for Ethereum client calls
 	ethCallTimeout time.Duration
+
+	// Test overrides for the 30-epoch reorg republish path. Nil uses production.
+	afterEthReincludeFn func(context.Context, ethReorgCandidate, *types.Receipt) error
+	afterEthRepublishFn func(context.Context, ethReorgCandidate) error
+	afterEthNonceLostFn func(context.Context, ethReorgCandidate) error
 }
 
 func NewMessageWatcherEth(db *harmonydb.DB, ht *harmonytask.TaskEngine, pcs *chainsched.CurioChainSched, api ethchain.EthClient) (*MessageWatcherEth, error) {
 	mw := &MessageWatcherEth{
+		db:             db,
 		txMgr:          NewHarmonyEthTxManager(db),
 		ht:             ht,
 		api:            api,
@@ -310,6 +318,10 @@ func (mw *MessageWatcherEth) update() {
 		"waitingConfirmations", waitingConfirmations,
 		"errors", errorCount,
 		"total", len(pendingTxs))
+
+	// After confirming pending waits, re-check recent sends for shallow reorgs and
+	// put the same signed bytes back when the receipt disappeared.
+	mw.republishDroppedEthTxs(ctx, bestBlockNumber.Int64())
 }
 
 func (mw *MessageWatcherEth) Stop(ctx context.Context) error {
