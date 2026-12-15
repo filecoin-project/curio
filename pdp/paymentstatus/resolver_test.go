@@ -2,12 +2,20 @@ package paymentstatus
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/big"
 	"testing"
 
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi/bind"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/require"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
+	"github.com/filecoin-project/curio/lib/ethchain"
+	"github.com/filecoin-project/curio/lib/filecoinpayment"
+	"github.com/filecoin-project/curio/pdp/contract/FWSS"
 )
 
 func TestIntegration_LoadOverlayBundles_PipelineMembership(t *testing.T) {
@@ -145,4 +153,98 @@ func TestIntegration_AwaitingDecision(t *testing.T) {
 		{id: serviceTerminated, status: StatusTerminated, pdpEndEpoch: 5000},
 		{id: provingStopped, status: StatusTerminated, reason: ReasonProvingFailure},
 	}, got)
+}
+
+type contractCallClient struct {
+	ethchain.EthClient
+	t       *testing.T
+	answers map[string]contractCallAnswer
+}
+
+type contractCallAnswer struct {
+	out []byte
+	err error
+}
+
+func (c *contractCallClient) CallContract(_ context.Context, msg ethereum.CallMsg, _ *big.Int) ([]byte, error) {
+	c.t.Helper()
+	answer, ok := c.answers[string(msg.Data)]
+	require.True(c.t, ok, "unexpected contract call: %x", msg.Data)
+	return answer.out, answer.err
+}
+
+func (c *contractCallClient) answer(metadata *bind.MetaData, method string, arg *big.Int, value any, err error) {
+	c.t.Helper()
+	parsed, perr := metadata.GetAbi()
+	require.NoError(c.t, perr)
+	data, perr := parsed.Pack(method, arg)
+	require.NoError(c.t, perr)
+	var out []byte
+	if err == nil {
+		out, perr = parsed.Methods[method].Outputs.Pack(value)
+		require.NoError(c.t, perr)
+	}
+	c.answers[string(data)] = contractCallAnswer{out: out, err: err}
+}
+
+func TestResolveFromChainWithClients_RailFinalized(t *testing.T) {
+	dataSetID, railID, zero := int64(7), big.NewInt(3), big.NewInt(0)
+	tests := []struct {
+		name          string
+		getRailErr    error
+		wantFinalized bool
+		wantErr       string
+	}{
+		{name: "rail still readable"},
+		{
+			name:          "final settlement zeroed the rail",
+			getRailErr:    errors.New("execution reverted: 0x" + filecoinpayment.ErrSelectorRailInactiveOrSettled),
+			wantFinalized: true,
+		},
+		{name: "rail lookup failed", getRailErr: errors.New("connection refused"), wantErr: "connection refused"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &contractCallClient{t: t, answers: map[string]contractCallAnswer{}}
+			client.answer(FWSS.FilecoinWarmStorageServiceStateViewMetaData, "getDataSet", big.NewInt(dataSetID), FWSS.FilecoinWarmStorageServiceDataSetInfoView{
+				PdpRailId:       railID,
+				CacheMissRailId: zero,
+				CdnRailId:       zero,
+				Payer:           common.HexToAddress("0x10"),
+				CommissionBps:   zero,
+				ClientDataSetId: zero,
+				PdpEndEpoch:     big.NewInt(1000),
+				ProviderId:      zero,
+				DataSetId:       big.NewInt(dataSetID),
+			}, nil)
+			client.answer(filecoinpayment.PaymentsMetaData, "getRail", railID, filecoinpayment.PaymentsRailView{
+				PaymentRate:       big.NewInt(1),
+				LockupPeriod:      big.NewInt(100),
+				LockupFixed:       zero,
+				SettledUpTo:       big.NewInt(900),
+				EndEpoch:          big.NewInt(1000),
+				CommissionRateBps: zero,
+			}, tc.getRailErr)
+
+			fwssView, err := FWSS.NewFilecoinWarmStorageServiceStateView(common.HexToAddress("0x01"), client)
+			require.NoError(t, err)
+			payments, err := filecoinpayment.NewPayments(common.HexToAddress("0x02"), client)
+			require.NoError(t, err)
+
+			snap, err := resolveFromChainWithClients(context.Background(), &chainClients{fwssView: fwssView, payments: payments}, dataSetID, 1100, overlayBundle{})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantFinalized, snap.RailFinalized)
+			if tc.wantFinalized {
+				require.Nil(t, snap.SettledUpTo)
+				require.Nil(t, snap.RailEndEpoch)
+			} else {
+				require.Equal(t, int64(900), *snap.SettledUpTo)
+				require.Equal(t, int64(1000), *snap.RailEndEpoch)
+			}
+		})
+	}
 }

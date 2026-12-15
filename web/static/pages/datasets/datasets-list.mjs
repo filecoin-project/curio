@@ -2,19 +2,8 @@ import { LitElement, html, css } from 'https://cdn.jsdelivr.net/gh/lit/dist@3/al
 import RPCCall from '/lib/jsonrpc.mjs'
 import { relativePhrase } from '/lib/dateutil.mjs'
 import { loadingBlock, loadingSpinner, loadingCssText } from '/lib/loading.mjs'
-
-function formatBytes(bytes) {
-  const n = Number(bytes || 0)
-  if (n === 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  let v = n
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`
-}
+import { renderDeletionsTable } from '/lib/pdp-deletion.mjs'
+import { formatBytes } from '/lib/pdp-format.mjs'
 
 function statusTone(status) {
   switch (status) {
@@ -85,6 +74,9 @@ function atRiskContactNote(item) {
   if (item?.status === 'pending_delete') {
     return `Pending deletion on ${when}.${contactOwner}`
   }
+  if (item?.status === 'terminating' && item?.deleteDatePending) {
+    return `Curio is ending the service.${contactOwner}`
+  }
   if (item?.status === 'terminating') {
     return `Service termination is confirmed. Scheduled for deletion on ${when}.${contactOwner} Payment will not stop that.`
   }
@@ -108,6 +100,7 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
     viewMode: { type: String },
     allAtRiskItems: { type: Array },
     loadGeneration: { type: Number },
+    deletions: { type: Object },
   }
 
   constructor() {
@@ -127,8 +120,14 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
     this.viewMode = 'all'
     this.allAtRiskItems = []
     this.loadGeneration = 0
+    this.deletions = null
 
     const params = new URLSearchParams(window.location.search)
+    if (params.get('view') === 'deletions') {
+      this.viewMode = 'deletions'
+      this.loadData()
+      return
+    }
     if (params.get('risk') === 'payment') {
       this.viewMode = 'payment'
       this.sortBy = 'size_bytes'
@@ -166,6 +165,13 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
 
   syncUrl() {
     const url = new URL(window.location.href)
+    if (this.viewMode === 'deletions') {
+      for (const key of ['risk', 'q', 'sort', 'asc']) url.searchParams.delete(key)
+      url.searchParams.set('view', 'deletions')
+      window.history.replaceState({}, '', url)
+      return
+    }
+    url.searchParams.delete('view')
     if (this.viewMode === 'payment') url.searchParams.set('risk', 'payment')
     else url.searchParams.delete('risk')
 
@@ -198,17 +204,46 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
     if (mode === 'payment') {
       this.sortBy = 'size_bytes'
       this.sortAsc = false
-      this.filter = ''
-      this.filterInput = ''
     } else {
       this.sortBy = 'id'
       this.sortAsc = false
+    }
+    if (mode !== 'all') {
+      this.filter = ''
+      this.filterInput = ''
     }
     this.syncUrl()
     this.loadData()
   }
 
+  async loadDeletions() {
+    // A new generation ends a running At risk scan.
+    const generation = ++this.loadGeneration
+    this.loadError = null
+    this.items = []
+    this.total = 0
+    this.deletions = null
+    try {
+      const result = await RPCCall('PDPDataSetDeletions', [])
+      if (generation !== this.loadGeneration) return
+      this.deletions = { items: result?.items ?? [] }
+    } catch (e) {
+      if (generation !== this.loadGeneration) return
+      console.error('Failed to load deletions:', e)
+      this.deletions = { error: "Couldn't load the deletions." }
+    }
+  }
+
+  renderDeletions() {
+    if (!this.deletions) return loadingBlock('Loading deletions…')
+    if (this.deletions.error) return html`<p class="load-error">${this.deletions.error}</p>`
+    return renderDeletionsTable(this.deletions.items)
+  }
+
   async loadData() {
+    if (this.viewMode === 'deletions') {
+      return this.loadDeletions()
+    }
     if (this.viewMode === 'payment') {
       return this.loadPaymentAtRiskProgressive()
     }
@@ -591,9 +626,10 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
       <div class="view-tabs">
         <button type="button" class="view-tab ${this.viewMode === 'all' ? 'active' : ''}" @click=${() => this.setViewMode('all')}>All</button>
         <button type="button" class="view-tab ${this.viewMode === 'payment' ? 'active' : ''}" @click=${() => this.setViewMode('payment')}>At risk</button>
+        <button type="button" class="view-tab ${this.viewMode === 'deletions' ? 'active' : ''}" @click=${() => this.setViewMode('deletions')}>Deletions</button>
       </div>
 
-      ${this.viewMode === 'all' ? html`<p class="hint">${SEARCH_HINT}</p>` : html`
+      ${this.viewMode === 'deletions' ? '' : this.viewMode === 'all' ? html`<p class="hint">${SEARCH_HINT}</p>` : html`
         <p class="hint">Datasets with service terminated or proving stopped, and datasets of at least 100 KiB in payment grace or waiting for deletion.</p>
       `}
 
@@ -610,7 +646,7 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
       </form>
       ` : ''}
 
-      ${this.loadError ? html`<p class="load-error">${this.loadError}</p>` : ''}
+      ${this.loadError && this.viewMode !== 'deletions' ? html`<p class="load-error">${this.loadError}</p>` : ''}
 
       ${this.viewMode === 'payment' && this.scanning
         ? html`<div class="scan-progress-row hint scan-progress">
@@ -622,7 +658,7 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
         ? html`<p class="hint">${this.scanProgressLabel()}</p>`
         : ''}
 
-      ${!this.loadError && this.items.length === 0 && !this.scanning && !this.loading
+      ${this.viewMode === 'deletions' ? this.renderDeletions() : !this.loadError && this.items.length === 0 && !this.scanning && !this.loading
         ? html`<p class="hint">${this.viewMode === 'payment' ? 'No datasets to show.' : 'No datasets found.'}</p>`
         : this.items.length > 0 ? html`
           <table class="table table-dark table-striped table-sm">
@@ -671,7 +707,10 @@ customElements.define('pdp-datasets-list', class PdpDatasetsList extends LitElem
                 </tr>
               ` : html`
                 <tr>
-                  <td class="mono"><a href="/pages/dataset/?id=${ds.id}">${ds.id}</a></td>
+                  <td>
+                    <a class="mono" href="/pages/dataset/?id=${ds.id}">${ds.id}</a>
+                    ${ds.deleting ? html`<span class="badge-status badge-info">Deleting</span>` : ''}
+                  </td>
                   <td class="mono">${ds.objectCount ?? 0}</td>
                   <td class="mono">${formatBytes(ds.sizeBytes)}</td>
                   <td class="status-${statusTone(ds.provingStatus)}">${ds.provingStatus || '—'}</td>

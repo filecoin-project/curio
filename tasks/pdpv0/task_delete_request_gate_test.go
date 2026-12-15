@@ -122,3 +122,85 @@ func TestIntegration_DeleteDataSetSchedule_OnlyRequestedDeletions(t *testing.T) 
 		gateUnrequestedDataSet: false,
 	}, loadGateSchedule(t, ctx, db).delete)
 }
+
+func TestIntegration_DeletionSchedules_RecordLastTask(t *testing.T) {
+	type taskIDs struct {
+		Last      sql.NullInt64 `db:"last_task_id"`
+		Terminate sql.NullInt64 `db:"terminate_service_task_id"`
+		Delete    sql.NullInt64 `db:"delete_data_set_task_id"`
+		Cleanup   sql.NullInt64 `db:"cleanup_pieces_task_id"`
+	}
+
+	tests := []struct {
+		name          string
+		insert        func(t *testing.T, ctx context.Context, db *harmonydb.DB)
+		schedule      func(ctx context.Context, db *harmonydb.DB, addTask harmonytask.AddTaskFunc) error
+		stageTask     func(taskIDs) sql.NullInt64
+		wantScheduled int
+	}{
+		{
+			name: "terminate service",
+			insert: func(t *testing.T, ctx context.Context, db *harmonydb.DB) {
+				insertGateRows(t, ctx, db, false)
+			},
+			schedule: func(ctx context.Context, db *harmonydb.DB, addTask harmonytask.AddTaskFunc) error {
+				return (&TerminateFWSSTask{db: db}).schedule(ctx, addTask)
+			},
+			stageTask:     func(ids taskIDs) sql.NullInt64 { return ids.Terminate },
+			wantScheduled: 2,
+		},
+		{
+			name: "delete data set",
+			insert: func(t *testing.T, ctx context.Context, db *harmonydb.DB) {
+				insertGateRows(t, ctx, db, true)
+			},
+			schedule: func(ctx context.Context, db *harmonydb.DB, addTask harmonytask.AddTaskFunc) error {
+				return (&DeleteDataSetTask{db: db, ethClient: gateBlockNumberClient{block: 200}}).schedule(ctx, addTask)
+			},
+			stageTask:     func(ids taskIDs) sql.NullInt64 { return ids.Delete },
+			wantScheduled: 2,
+		},
+		{
+			name: "cleanup pieces",
+			insert: func(t *testing.T, ctx context.Context, db *harmonydb.DB) {
+				_, err := db.Exec(ctx, `
+					INSERT INTO pdp_delete_data_set (
+						id, after_terminate_service, service_termination_epoch, deletion_allowed, after_delete_data_set
+					)
+					VALUES ($1, TRUE, 100, TRUE, TRUE)
+				`, gateUnrequestedDataSet)
+				require.NoError(t, err)
+			},
+			schedule: func(ctx context.Context, db *harmonydb.DB, addTask harmonytask.AddTaskFunc) error {
+				return (&CleanupPiecesTask{db: db}).schedule(ctx, addTask)
+			},
+			stageTask:     func(ids taskIDs) sql.NullInt64 { return ids.Cleanup },
+			wantScheduled: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, err := harmonydb.NewFromConfigWithITestID(t)
+			require.NoError(t, err)
+			tc.insert(t, ctx, db)
+			require.NoError(t, tc.schedule(ctx, db, gateAddTaskFunc(t, ctx, db)))
+
+			var rows []taskIDs
+			require.NoError(t, db.Select(ctx, &rows, `
+				SELECT last_task_id, terminate_service_task_id, delete_data_set_task_id, cleanup_pieces_task_id
+				FROM pdp_delete_data_set
+			`))
+			scheduled := 0
+			for _, row := range rows {
+				stageTask := tc.stageTask(row)
+				require.Equal(t, stageTask, row.Last, "last_task_id follows the task scheduled for the row")
+				if stageTask.Valid {
+					scheduled++
+				}
+			}
+			require.Equal(t, tc.wantScheduled, scheduled)
+		})
+	}
+}
