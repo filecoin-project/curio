@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -510,6 +511,14 @@ func TestSchedulerOldestFirstBeyondChokePoint(t *testing.T) {
 		INSERT INTO harmony_task (posted_time, added_by, name)
 		VALUES (now() - interval '1 hour', 0, $1) RETURNING id`, task.name).Scan(&oldest)
 	require.NoError(t, err)
+
+	// The test only guards the bug if an unordered read returns the oldest
+	// task past chokePoint, as storage order did in production.
+	var unorderedIDs []harmonytask.TaskID
+	err = db.Select(ctx, &unorderedIDs, `
+		SELECT id FROM harmony_task WHERE owner_id IS NULL AND name = ANY($1)`, []string{task.name})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, slices.Index(unorderedIDs, oldest), 1000, "unordered read must return the oldest task past chokePoint")
 
 	e := makeEngineWithResources(t, db, []harmonytask.TaskInterface{task}, "old1choke:1000", resources.Resources{Cpu: 1, Ram: 1 << 20})
 	e.TestONLY_SetPollDuration(50 * time.Millisecond)
