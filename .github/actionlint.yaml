@@ -13,3 +13,7 @@ paths:
     ignore:
       # GitHub supports concurrency.queue; actionlint#657 tracks parser support.
       - '^unexpected key "queue" for "concurrency" section\.'
+  .github/workflows/ci.yml:
+    ignore:
+      # GitHub supports concurrency.queue; actionlint#657 tracks parser support.
+      - '^unexpected key "queue" for "concurrency" section\.'

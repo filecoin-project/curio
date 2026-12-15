@@ -463,6 +463,7 @@ func resolveFromChainWithClients(
 		payer = info.Payer.Hex()
 	}
 	view := filecoinpayment.PaymentsRailView{}
+	railFinalized := false
 
 	if info.PdpRailId != nil && info.PdpRailId.Sign() > 0 {
 		rail, railErr := clients.payments.GetRail(contract.EthCallOpts(ctx), info.PdpRailId)
@@ -470,6 +471,7 @@ func resolveFromChainWithClients(
 			if !filecoinpayment.IsRailInactiveOrSettledError(railErr) {
 				return Snapshot{}, xerrors.Errorf("GetRail %s: %w", info.PdpRailId, railErr)
 			}
+			railFinalized = true
 		} else {
 			view = rail
 		}
@@ -488,6 +490,7 @@ func resolveFromChainWithClients(
 
 	snap := Classify(currentEpoch, view, payer, deleteOverlay, overlays.prove, nothingOwed)
 	snap.DataSetID = dataSetID
+	snap.RailFinalized = railFinalized
 	if info.PdpRailId != nil && info.PdpRailId.Sign() > 0 {
 		railID := info.PdpRailId.Int64()
 		snap.RailID = &railID

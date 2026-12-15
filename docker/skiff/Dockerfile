@@ -42,6 +42,10 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     go mod download
 
+# The sparse clone's .git is a directory. The submodule checkout's .git is a
+# file, and BuildKit cannot replace a directory with a file during COPY.
+RUN rm -rf extern/filecoin-ffi
+
 COPY . .
 
 # Network build target. Skiff requires an external chain node via ChainApiInfo /

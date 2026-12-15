@@ -97,7 +97,7 @@ type grantChain struct {
 }
 
 type readRequest struct {
-	pieceCID  []byte
+	pieceCID  []byte // nil: any piece the claim reaches, signed as a ReadScopeRequest
 	expires   int64
 	signature []byte
 }
@@ -146,14 +146,15 @@ func VerifyPresentation(presentation, pieceCID []byte, piece PieceLabels, blockC
 	if grant.blockChain.Cmp(blockChain) != 0 {
 		return VerifiedClaim{}, refuse("The chain names another network")
 	}
-	if !bytes.Equal(req.pieceCID, pieceCID) {
+	// A request with no piece CID covers every piece the claim reaches.
+	if req.pieceCID != nil && !bytes.Equal(req.pieceCID, pieceCID) {
 		return VerifiedClaim{}, refuse("The request names another piece")
 	}
 	nowSec := now.Unix()
 	if req.expires < nowSec-clockSkew || req.expires > nowSec+maxRequestLifetime+clockSkew {
 		return VerifiedClaim{}, refuse("The request has expired, or is valid for too long")
 	}
-	signer, err := recoverRequest(grant.blockChain, req)
+	signer, err := recoverRequest(grant, req)
 	if err != nil {
 		return VerifiedClaim{}, err
 	}
@@ -420,9 +421,28 @@ func recoverLink(grant grantChain, link claimLink) (common.Address, error) {
 	return recoverAddress(sum, link.signature)
 }
 
-// recoverRequest returns the signer of req. The caller has decoded the request.
-func recoverRequest(blockChain *big.Int, req readRequest) (common.Address, error) {
-	sum, err := hashTyped("ReadRequest", readRequestMessage(blockChain, req.pieceCID, req.expires))
+// readScopeRequestMessage is the EIP-712 ReadScopeRequest binding a request to grant's final link.
+func readScopeRequestMessage(grant grantChain, expires int64) (readScopeRequestWire, error) {
+	last, err := hashTyped("ReadGrant", readGrantMessage(grant, grant.links[len(grant.links)-1]))
+	if err != nil {
+		return readScopeRequestWire{}, err
+	}
+	return readScopeRequestWire{ChainID: grant.blockChain, Grant: last, Expires: big.NewInt(expires)}, nil
+}
+
+// recoverRequest returns the signer of req. The caller has decoded and verified grant.
+// A request naming a piece is a ReadRequest; one without is a ReadScopeRequest for grant.
+func recoverRequest(grant grantChain, req readRequest) (common.Address, error) {
+	var sum []byte
+	var err error
+	if req.pieceCID != nil {
+		sum, err = hashTyped("ReadRequest", readRequestMessage(grant.blockChain, req.pieceCID, req.expires))
+	} else {
+		var msg readScopeRequestWire
+		if msg, err = readScopeRequestMessage(grant, req.expires); err == nil {
+			sum, err = hashTyped("ReadScopeRequest", msg)
+		}
+	}
 	if err != nil {
 		return common.Address{}, err
 	}
@@ -533,10 +553,14 @@ func decodePresentation(b []byte) (grantChain, readRequest, error) {
 			return grantChain{}, readRequest{}, refuse("The request has an unknown field %s", cborKeyName(key))
 		}
 	}
-	piece, ok := lookup(reqMap, 0)
-	pieceCID, isBytes := piece.([]byte)
-	if !ok || !isBytes {
-		return grantChain{}, readRequest{}, refuse("A request needs a piece CID")
+	// Field 0 is optional: without it the request is a ReadScopeRequest for this chain.
+	var pieceCID []byte
+	if piece, ok := lookup(reqMap, 0); ok {
+		b, isBytes := piece.([]byte)
+		if !isBytes || len(b) == 0 {
+			return grantChain{}, readRequest{}, refuse("A request's piece CID is non-empty bytes")
+		}
+		pieceCID = b
 	}
 	grant, err := decodeGrantChain(items[1])
 	if err != nil {

@@ -3,20 +3,8 @@ import RPCCall from '/lib/jsonrpc.mjs'
 import { pollRPC } from '/lib/poll.mjs'
 import { timeSince } from '/lib/dateutil.mjs'
 import { walletAsideBadge, provingIssueReasons } from '/lib/pdp-proving-status.mjs'
+import { formatBytes } from '/lib/pdp-format.mjs'
 import { loadingSpinner, loadingBlock, loadingStyles, loadingCssText } from '/lib/loading.mjs'
-
-function formatBytes(bytes) {
-  const n = Number(bytes || 0)
-  if (n === 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  let v = n
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`
-}
 
 function shortAddr(addr) {
   if (!addr || addr.length < 12) return addr || '—'
@@ -100,9 +88,9 @@ function paymentAtRiskLines(counts) {
     lines.push(`${counts.terminated} datasets had their service terminated or their proving stopped. Curio keeps their data until deletion is requested.`)
   }
   if (counts.terminating === 1) {
-    lines.push('1 dataset has service termination confirmed and is waiting for its deletion date. Payment will not stop that.')
+    lines.push('1 dataset is being deleted and is waiting for its service to end. Payment will not stop that.')
   } else if (counts.terminating > 1) {
-    lines.push(`${counts.terminating} datasets have service termination confirmed and are waiting for a deletion date. Payment will not stop that.`)
+    lines.push(`${counts.terminating} datasets are being deleted and are waiting for their service to end. Payment will not stop that.`)
   }
   if (counts.pendingDelete === 1) {
     lines.push('1 dataset is pending deletion.')
