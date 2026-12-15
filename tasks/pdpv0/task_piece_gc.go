@@ -23,6 +23,7 @@ import (
 	"github.com/filecoin-project/curio/harmony/resources"
 	"github.com/filecoin-project/curio/harmony/taskhelp"
 	"github.com/filecoin-project/curio/lib/ethchain"
+	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/lib/urlhelper"
 	"github.com/filecoin-project/curio/market/ipni/ipniculib"
 	"github.com/filecoin-project/curio/pdp/contract"
@@ -265,6 +266,9 @@ func processIPNICleanup(ctx context.Context, db *harmonydb.DB, cfg *config.HTTPC
 				}
 				if len(latest) == 0 {
 					log.Debugf("No previous advertisement for piece %s, skipping", piece.PieceCID)
+					if err := ipniplan.ClearAds(tx, piece.PieceCID, piece.PieceSize); err != nil {
+						return false, err
+					}
 					cleanupReady = true
 					return true, nil
 				}
@@ -277,6 +281,9 @@ func processIPNICleanup(ctx context.Context, db *harmonydb.DB, cfg *config.HTTPC
 				}
 				if nLive == 0 {
 					log.Infof("Skipping removal ad for piece %s as every context is already removed", piece.PieceCID)
+					if err := ipniplan.ClearAds(tx, piece.PieceCID, piece.PieceSize); err != nil {
+						return false, err
+					}
 					piece.DeleteIndex = true
 					cleanupReady = true
 					return true, nil
@@ -313,6 +320,9 @@ func processIPNICleanup(ctx context.Context, db *harmonydb.DB, cfg *config.HTTPC
 					chainPrev = next
 				}
 
+				if err := ipniplan.ClearAds(tx, piece.PieceCID, piece.PieceSize); err != nil {
+					return false, err
+				}
 				piece.DeleteIndex = true
 				cleanupReady = true
 

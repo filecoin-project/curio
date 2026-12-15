@@ -95,20 +95,6 @@ func MetadataIsSecure(b []byte) bool {
 	return md.Get(TransportPieceSecure) != nil
 }
 
-// IPNIAds is the set of PDP v0 advertisements a placed piece should have.
-// Public and Private use different ContextIDs, so a removal of one leaves the other.
-type IPNIAds struct {
-	Public  bool
-	Private bool
-}
-
-// DecideIPNIAds chooses advertisements from hash-space membership.
-// A piece in both open-pieces and acl-pieces gets both. The caller has already
-// established that placement has run; an unplaced piece is not decided here.
-func DecideIPNIAds(inOpen, inACL bool) IPNIAds {
-	return IPNIAds{Public: inOpen, Private: inACL}
-}
-
 // PieceAdIsPrivate reports whether the latest IPNI ad for piece should use the
 // private index. 0x0922 Metadata wins; legacy ContextID ENCRYPTED is the fallback.
 func PieceAdIsPrivate(adMetadata, contextID []byte, piece cid.Cid) bool {

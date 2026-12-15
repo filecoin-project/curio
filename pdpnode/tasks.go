@@ -122,8 +122,8 @@ func buildPDPTasks(ctx context.Context, d *Deps, chainSched *chainsched.CurioCha
 	tasks = append(tasks,
 		indexing.NewPDPIndexingTask(db, d.IndexStore, d.CachedPieceReader, cfg, idxMax),
 		indexing.NewPDPIPNITask(db, cfg, idxMax, d.IndexStore),
-		indexing.NewPDPV0IndexingTask(db, d.IndexStore, d.CachedPieceReader, cfg, idxMax),
-		indexing.NewPDPV0IPNITask(db, cfg, idxMax, d.IndexStore, d.CachedPieceReader),
+		indexing.NewPDPV0IndexingTask(db, d.IndexStore, d.CachedPieceReader, d.HashSpaces, cfg, idxMax),
+		indexing.NewPDPV0IPNITask(db, cfg, idxMax, d.IndexStore, d.HashSpaces),
 	)
 
 	if pdponly {

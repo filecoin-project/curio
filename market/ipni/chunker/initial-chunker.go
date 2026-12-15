@@ -124,6 +124,21 @@ func (c *InitialChunker) chunk() error {
 }
 
 func (c *InitialChunker) Finish(ctx context.Context, db *harmonydb.DB, pieceCid cid.Cid, isPDP bool) (ipld.Link, error) {
+	return c.finish(ctx, db, pieceCid, isPDP, 0)
+}
+
+// FinishSlot writes the chain like Finish, numbering the first chunk slot.
+// The caller passes a slot that is not one past another is_pdp chunk for this piece,
+// so serve does not treat the two chains as one. The missing chunk_num values
+// between slots are that boundary, not dropped chunks. A repeated publish of the
+// same entries keeps the existing row.
+func (c *InitialChunker) FinishSlot(ctx context.Context, db *harmonydb.DB, pieceCid cid.Cid, isPDP bool, slot int) (ipld.Link, error) {
+	return c.finish(ctx, db, pieceCid, isPDP, slot)
+}
+
+// finish drains accepted multihashes and stores the chain starting at slot.
+// The caller has already accepted every entry. Slot 0 is the payload chain.
+func (c *InitialChunker) finish(ctx context.Context, db *harmonydb.DB, pieceCid cid.Cid, isPDP bool, slot int) (ipld.Link, error) {
 	defer func() {
 		took := time.Since(c.start)
 		ingestedPerSec := float64(c.ingestedSoFar) / took.Seconds()
@@ -137,10 +152,10 @@ func (c *InitialChunker) Finish(ctx context.Context, db *harmonydb.DB, pieceCid 
 		}
 	}
 
-	return c.finishDB(ctx, db, pieceCid, isPDP)
+	return c.finishDB(ctx, db, pieceCid, isPDP, slot)
 }
 
-func (c *InitialChunker) finishDB(ctx context.Context, db *harmonydb.DB, pieceCid cid.Cid, isPDP bool) (ipld.Link, error) {
+func (c *InitialChunker) finishDB(ctx context.Context, db *harmonydb.DB, pieceCid cid.Cid, isPDP bool, slot int) (ipld.Link, error) {
 	if db == nil {
 		// dry run mode, just log chunk hashes
 		for i, chunk := range c.prevChunks {
@@ -164,7 +179,7 @@ func (c *InitialChunker) finishDB(ctx context.Context, db *harmonydb.DB, pieceCi
 			batch.Queue(`
                 INSERT INTO ipni_chunks (cid, piece_cid, chunk_num, first_cid, start_offset, num_blocks, from_car, is_pdp)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING
-            `, link.String(), pieceCid.String(), i, firstCID.HexString(), startOffset, numBlocks, false, isPDP)
+            `, link.String(), pieceCid.String(), slot+i, firstCID.HexString(), startOffset, numBlocks, false, isPDP)
 		}
 
 		// Send the batch

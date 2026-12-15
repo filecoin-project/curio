@@ -37,14 +37,6 @@ func PayloadContextID(piece cid.Cid) ([]byte, error) {
 	return (&PdpIpniContext{PieceCID: piece, Flags: PDP_IPNI_FLAG_PAYLOAD}).Marshal()
 }
 
-// PieceContextID is the private piece advertisement's ContextID.
-// Flags are 0, so it is neither the payload context nor a legacy encrypted
-// context. Removing this context leaves a payload-context advertisement in
-// place. The caller passes a piece CID v2.
-func PieceContextID(piece cid.Cid) ([]byte, error) {
-	return (&PdpIpniContext{PieceCID: piece}).Marshal()
-}
-
 // Marshal encodes the PdpIpniContext as one flags byte followed by the PieceCID bytes.
 func (p *PdpIpniContext) Marshal() ([]byte, error) {
 	pBytes := p.PieceCID.Bytes()

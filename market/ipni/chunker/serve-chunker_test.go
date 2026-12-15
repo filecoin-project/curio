@@ -7,6 +7,7 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/market/ipni/types"
 )
 
@@ -45,7 +46,7 @@ func TestUsePrivatePieceIndex(t *testing.T) {
 	require.NoError(t, err)
 	publicCtx, err := types.PayloadContextID(piece)
 	require.NoError(t, err)
-	privateCtx, err := types.PieceContextID(piece)
+	privateCtx, err := ipniplan.PieceContextID(piece)
 	require.NoError(t, err)
 	publicMD, err := types.BuildPieceMetadata(false)
 	require.NoError(t, err)
@@ -66,5 +67,20 @@ func TestUsePrivatePieceIndex(t *testing.T) {
 	require.True(t, usePrivatePieceIndex(piece, []pieceAdState{
 		{contextID: publicCtx, metadata: publicMD, removed: true},
 		{contextID: privateCtx, metadata: privateMD},
+	}))
+
+	// The public piece-CID context carries the payload flag, so it selects the public index.
+	pubPiece, err := ipniplan.PublicPieceContextID(piece)
+	require.NoError(t, err)
+	require.False(t, usePrivatePieceIndex(piece, []pieceAdState{
+		{contextID: pubPiece, metadata: publicMD},
+		{contextID: privateCtx, metadata: privateMD},
+	}))
+
+	// A private root uses the same secure metadata and does not select the public index.
+	privRoot, err := ipniplan.RootContextID(piece)
+	require.NoError(t, err)
+	require.True(t, usePrivatePieceIndex(piece, []pieceAdState{
+		{contextID: privRoot, metadata: privateMD},
 	}))
 }

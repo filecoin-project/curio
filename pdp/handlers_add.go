@@ -22,6 +22,7 @@ import (
 	"github.com/filecoin-project/go-state-types/abi"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
+	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/lib/keysmith"
 	"github.com/filecoin-project/curio/pdp/contract"
 	"github.com/filecoin-project/curio/tasks/hashspace"
@@ -578,6 +579,9 @@ func (p *PDPService) placePieceRefs(ctx context.Context, infos map[string]*SubPi
 			err = hashspace.Place(ctx, p.db, p.hashSpaces, p.local, p.pieceIO, info.PieceRef)
 		}
 		if err != nil {
+			return err
+		}
+		if err := ipniplan.SyncPieceRef(ctx, p.db, p.hashSpaces, info.PieceRef); err != nil {
 			return err
 		}
 	}

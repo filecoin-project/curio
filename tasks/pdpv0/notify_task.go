@@ -16,6 +16,7 @@ import (
 	"github.com/filecoin-project/curio/harmony/resources"
 	"github.com/filecoin-project/curio/harmony/taskhelp"
 	"github.com/filecoin-project/curio/lib/hashfolder"
+	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/lib/passcall"
 	"github.com/filecoin-project/curio/lib/paths"
 	"github.com/filecoin-project/curio/lib/piecestore"
@@ -140,6 +141,9 @@ func (t *PDPNotifyTask) Do(ctx context.Context, taskID harmonytask.TaskID, _ fun
 		return true, nil
 	}
 	if err := hashspace.PlaceArrived(ctx, t.db, t.hs, t.local, t.pio, placedRef.Int64, restricted); err != nil {
+		return false, err
+	}
+	if err := ipniplan.SyncPieceRef(ctx, t.db, t.hs, placedRef.Int64); err != nil {
 		return false, err
 	}
 	n, err := t.db.Exec(ctx, `
