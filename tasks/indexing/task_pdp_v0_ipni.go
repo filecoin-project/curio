@@ -104,18 +104,17 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		return false, xerrors.Errorf("converting piece CID to v2: %w", err)
 	}
 
-	adRows, err := ipniplan.LoadAds(ctx, P.db, task.PieceCID, task.Size)
+	recorded, err := ipniplan.LoadAds(ctx, P.db, task.PieceCID, task.Size)
 	if err != nil {
 		return false, err
 	}
-	ads := ipniplan.AdsToSpecs(adRows)
 
 	live, err := P.loadLiveContexts(ctx, task.PieceCID, task.Size, task.Prov)
 	if err != nil {
 		return false, err
 	}
 
-	step := planIPNIStep(ads, live)
+	step := planIPNIStep(recorded, live)
 	if step.noop {
 		_, err = P.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (commit bool, err error) {
 			if err := P.recordCompletion(tx, taskID, task.ID, false, task.Epoch); err != nil {
@@ -135,14 +134,14 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 	var lnk ipld.Link
 	md := step.metadata
 	if step.publish {
-		if step.spec.EntriesKind == ipniplan.ENTRIES_PAYLOAD {
+		if step.recorded.EntriesKind == ipniplan.ENTRIES_PAYLOAD {
 			lnk, err = P.chunkPieceEntries(ctx, pcidV2, stillOwned)
 		} else {
-			mh, merr := ipniplan.ExplicitMultihash(step.spec.Entries)
+			mh, merr := ipniplan.ExplicitMultihash(step.recorded.Entries)
 			if merr != nil {
 				return false, merr
 			}
-			lnk, err = P.chunkExplicit(ctx, pcidV2, []multihash.Multihash{mh}, step.spec.Slot, stillOwned)
+			lnk, err = P.chunkExplicit(ctx, pcidV2, []multihash.Multihash{mh}, step.recorded.Slot, stillOwned)
 		}
 		if err != nil {
 			return false, err
@@ -151,7 +150,7 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 			return false, nil
 		}
 		if len(md) == 0 {
-			md = step.spec.Metadata
+			md = step.recorded.Metadata
 		}
 	} else {
 		lnk = schema.NoEntries
@@ -322,14 +321,15 @@ func (a contextAd) live() bool { return a.found && !a.isRm }
 
 // ipniStep is the one advertisement this run publishes.
 // publish is false for a removal. again means another run is still owed.
-// noop means the planned ads are already published.
+// noop means the recorded ads are already published.
+// recorded is set when publish is true.
 type ipniStep struct {
 	publish   bool
 	again     bool
 	noop      bool
 	contextID []byte
 	metadata  []byte
-	spec      ipniplan.Spec
+	recorded  ipniplan.Ad
 }
 
 // loadLiveContexts reads the newest ad of every context for this provider and piece.
@@ -363,37 +363,37 @@ func (P *PDPV0IPNITask) loadLiveContexts(ctx context.Context, pieceCID string, p
 }
 
 // planIPNIStep chooses the one advertisement this run publishes.
-// Removals of live contexts that are not in the plan come first. A planned ad is
+// Removals of live contexts that are not in the recorded plan come first. A recorded ad is
 // satisfied only when a live ad matches its context and metadata.
-func planIPNIStep(ads []ipniplan.Spec, live []contextAd) ipniStep {
-	planByCtx := make(map[string]ipniplan.Spec, len(ads))
-	for _, s := range ads {
-		planByCtx[string(s.ContextID)] = s
+func planIPNIStep(recorded []ipniplan.Ad, live []contextAd) ipniStep {
+	byCtx := make(map[string]ipniplan.Ad, len(recorded))
+	for _, ad := range recorded {
+		byCtx[string(ad.ContextID)] = ad
 	}
 
 	var queue []ipniStep
-	for _, ad := range live {
-		if !ad.live() {
+	for _, published := range live {
+		if !published.live() {
 			continue
 		}
-		if _, ok := planByCtx[string(ad.contextID)]; ok {
+		if _, ok := byCtx[string(published.contextID)]; ok {
 			continue
 		}
 		queue = append(queue, ipniStep{
 			publish:   false,
-			contextID: ad.contextID,
-			metadata:  ad.metadata,
+			contextID: published.contextID,
+			metadata:  published.metadata,
 		})
 	}
-	for _, s := range ads {
-		if adSatisfied(s, live) {
+	for _, ad := range recorded {
+		if adSatisfied(ad, live) {
 			continue
 		}
 		queue = append(queue, ipniStep{
 			publish:   true,
-			contextID: s.ContextID,
-			metadata:  s.Metadata,
-			spec:      s,
+			contextID: ad.ContextID,
+			metadata:  ad.Metadata,
+			recorded:  ad,
 		})
 	}
 	if len(queue) == 0 {
@@ -403,13 +403,13 @@ func planIPNIStep(ads []ipniplan.Spec, live []contextAd) ipniStep {
 	return queue[0]
 }
 
-// adSatisfied reports whether live already has s's context with matching metadata.
-func adSatisfied(s ipniplan.Spec, live []contextAd) bool {
-	for _, ad := range live {
-		if !ad.live() {
+// adSatisfied reports whether live already has recorded's context with matching metadata.
+func adSatisfied(recorded ipniplan.Ad, live []contextAd) bool {
+	for _, published := range live {
+		if !published.live() {
 			continue
 		}
-		if bytes.Equal(ad.contextID, s.ContextID) && bytes.Equal(ad.metadata, s.Metadata) {
+		if bytes.Equal(published.contextID, recorded.ContextID) && bytes.Equal(published.metadata, recorded.Metadata) {
 			return true
 		}
 	}

@@ -1,5 +1,5 @@
 // Package ipniplan maps hash-space membership to the advertisements a piece should have.
-// Placement writes the resulting specs; the IPNI task only publishes them.
+// Placement records the proposed ads; the IPNI task publishes the recorded set.
 package ipniplan
 
 import (
@@ -33,20 +33,11 @@ const (
 	contextBitPublicPiece types.PdpIpniFlags = 1 << 3
 )
 
-// Spec is one advertisement the publisher should have live for a piece.
-type Spec struct {
-	ContextID   []byte
-	Metadata    []byte
-	Slot        int
-	EntriesKind int16
-	Entries     []byte // one multihash when EntriesKind is ENTRIES_EXPLICIT
-}
-
-// Plan builds the advertisement specs for membership.
+// Plan builds the proposed advertisements for membership.
 // piece is the piece CID v2. root is required when inACL; the caller has already read it.
-// An empty slice means the piece should have no live ads.
-func Plan(piece cid.Cid, inOpen, inACL bool, root cid.Cid) ([]Spec, error) {
-	var out []Spec
+// An empty slice means the piece should have no ads.
+func Plan(piece cid.Cid, inOpen, inACL bool, root cid.Cid) ([]Ad, error) {
+	var out []Ad
 	if inACL {
 		if !root.Defined() {
 			return nil, xerrors.Errorf("CAR root is required for an acl-pieces plan of %s", piece)
@@ -59,7 +50,7 @@ func Plan(piece cid.Cid, inOpen, inACL bool, root cid.Cid) ([]Spec, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Spec{
+		out = append(out, Ad{
 			ContextID:   pieceCtx,
 			Metadata:    privMD,
 			Slot:        SLOT_PRIVATE_PIECE,
@@ -70,7 +61,7 @@ func Plan(piece cid.Cid, inOpen, inACL bool, root cid.Cid) ([]Spec, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Spec{
+		out = append(out, Ad{
 			ContextID:   rootCtx,
 			Metadata:    privMD,
 			Slot:        SLOT_PRIVATE_ROOT,
@@ -87,7 +78,7 @@ func Plan(piece cid.Cid, inOpen, inACL bool, root cid.Cid) ([]Spec, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Spec{
+		out = append(out, Ad{
 			ContextID:   payloadCtx,
 			Metadata:    pubMD,
 			Slot:        0,
@@ -101,7 +92,7 @@ func Plan(piece cid.Cid, inOpen, inACL bool, root cid.Cid) ([]Spec, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Spec{
+		out = append(out, Ad{
 			ContextID:   pubPieceCtx,
 			Metadata:    pieceMD,
 			Slot:        SLOT_PUBLIC_PIECE,
@@ -127,7 +118,7 @@ func PublicPieceContextID(piece cid.Cid) ([]byte, error) {
 	return (&types.PdpIpniContext{PieceCID: piece, Flags: types.PDP_IPNI_FLAG_PAYLOAD | contextBitPublicPiece}).Marshal()
 }
 
-// ExplicitMultihash returns the stored multihash from an ENTRIES_EXPLICIT spec.
+// ExplicitMultihash returns the multihash stored on an ENTRIES_EXPLICIT ad.
 func ExplicitMultihash(entries []byte) (multihash.Multihash, error) {
 	if len(entries) == 0 {
 		return nil, xerrors.Errorf("explicit IPNI entries are empty")

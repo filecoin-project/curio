@@ -43,12 +43,9 @@ func TestPlanMembership(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, both, 4)
 
-	require.True(t, SpecsEqual(priv, priv))
-	require.False(t, SpecsEqual(priv, pub))
-	require.True(t, SpecsEqual(AdsToSpecs([]Ad{
-		{ContextID: priv[0].ContextID, Metadata: priv[0].Metadata, Slot: priv[0].Slot, EntriesKind: priv[0].EntriesKind, Entries: priv[0].Entries},
-		{ContextID: priv[1].ContextID, Metadata: priv[1].Metadata, Slot: priv[1].Slot, EntriesKind: priv[1].EntriesKind, Entries: priv[1].Entries},
-	}), priv))
+	require.True(t, adsEqual(priv, priv))
+	require.False(t, adsEqual(priv, pub))
+	require.True(t, adsEqual([]Ad{priv[1], priv[0]}, priv))
 }
 
 func TestContextIDsDiffer(t *testing.T) {

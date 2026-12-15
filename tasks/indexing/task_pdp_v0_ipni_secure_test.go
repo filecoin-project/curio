@@ -26,18 +26,18 @@ func TestPlanIPNIStep(t *testing.T) {
 	root, err := cid.Parse("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi")
 	require.NoError(t, err)
 
-	ads, err := ipniplan.Plan(piece, true, true, root)
+	proposed, err := ipniplan.Plan(piece, true, true, root)
 	require.NoError(t, err)
-	require.Len(t, ads, 4)
+	require.Len(t, proposed, 4)
 
-	step := planIPNIStep(ads, nil)
+	step := planIPNIStep(proposed, nil)
 	require.True(t, step.publish)
 	require.True(t, step.again)
-	require.Equal(t, ads[0].ContextID, step.contextID)
+	require.Equal(t, proposed[0].ContextID, step.contextID)
 
-	live := make([]contextAd, 0, len(ads))
-	for _, s := range ads {
-		live = append(live, contextAd{found: true, contextID: s.ContextID, metadata: s.Metadata})
+	live := make([]contextAd, 0, len(proposed))
+	for _, ad := range proposed {
+		live = append(live, contextAd{found: true, contextID: ad.ContextID, metadata: ad.Metadata})
 	}
 	step = planIPNIStep(ads, live)
 	require.True(t, step.noop)
@@ -45,16 +45,16 @@ func TestPlanIPNIStep(t *testing.T) {
 	// Wrong metadata on the payload context is not satisfied; publish that planned ad.
 	staleMD, err := types.BuildPieceMetadata(true)
 	require.NoError(t, err)
-	payload := ads[2] // Plan appends ACL first, then open: payload is index 2
+	payload := proposed[2] // Plan appends ACL first, then open: payload is index 2
 	require.Equal(t, ipniplan.ENTRIES_PAYLOAD, payload.EntriesKind)
 	staleLive := []contextAd{{
 		found: true, contextID: payload.ContextID, metadata: staleMD,
 	}}
-	for _, s := range ads {
-		if s.EntriesKind == ipniplan.ENTRIES_PAYLOAD {
+	for _, ad := range proposed {
+		if ad.EntriesKind == ipniplan.ENTRIES_PAYLOAD {
 			continue
 		}
-		staleLive = append(staleLive, contextAd{found: true, contextID: s.ContextID, metadata: s.Metadata})
+		staleLive = append(staleLive, contextAd{found: true, contextID: ad.ContextID, metadata: ad.Metadata})
 	}
 	step = planIPNIStep(ads, staleLive)
 	require.True(t, step.publish)
@@ -84,7 +84,7 @@ func TestPlanIPNIStep(t *testing.T) {
 	step = planIPNIStep(privOnly, bothLive)
 	require.False(t, step.publish)
 	require.True(t, step.again)
-	require.True(t, bytes.Equal(step.contextID, ads[2].ContextID) || bytes.Equal(step.contextID, ads[3].ContextID))
+	require.True(t, bytes.Equal(step.contextID, proposed[2].ContextID) || bytes.Equal(step.contextID, proposed[3].ContextID))
 }
 
 func TestAnnounceAddressIsStable(t *testing.T) {

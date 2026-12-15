@@ -49,16 +49,16 @@ func SyncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 			return err
 		}
 	}
-	specs, err := Plan(pc, inOpen, inACL, root)
+	proposed, err := Plan(pc, inOpen, inACL, root)
 	if err != nil {
 		return err
 	}
-	existing, err := LoadAds(ctx, db, pieceCID, paddedSize)
+	recorded, err := LoadAds(ctx, db, pieceCID, paddedSize)
 	if err != nil {
 		return err
 	}
-	needIndex := inOpen && !specsHavePayload(AdsToSpecs(existing)) && specsHavePayload(specs)
-	if _, err := ReplaceAds(ctx, db, pieceCID, paddedSize, specs, needIndex); err != nil {
+	needIndex := inOpen && !adsHavePayload(recorded) && adsHavePayload(proposed)
+	if _, err := ReplaceAds(ctx, db, pieceCID, paddedSize, proposed, needIndex); err != nil {
 		return err
 	}
 	return nil
@@ -131,10 +131,10 @@ func pieceIndexed(ctx context.Context, db *harmonydb.DB, pieceCID string) (bool,
 	return indexed, nil
 }
 
-// specsHavePayload reports whether specs include a public payload-index ad.
-func specsHavePayload(specs []Spec) bool {
-	for _, s := range specs {
-		if s.EntriesKind == ENTRIES_PAYLOAD {
+// adsHavePayload reports whether ads include a public payload-index ad.
+func adsHavePayload(ads []Ad) bool {
+	for _, ad := range ads {
+		if ad.EntriesKind == ENTRIES_PAYLOAD {
 			return true
 		}
 	}
