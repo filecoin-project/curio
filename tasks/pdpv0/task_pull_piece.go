@@ -23,6 +23,7 @@ import (
 	"github.com/filecoin-project/curio/harmony/resources"
 	"github.com/filecoin-project/curio/harmony/taskhelp"
 	"github.com/filecoin-project/curio/lib/hashfolder"
+	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/lib/parkpiece"
 	"github.com/filecoin-project/curio/lib/paths"
 	"github.com/filecoin-project/curio/lib/piecestore"
@@ -1305,6 +1306,9 @@ func cleanupPullCreatedParkedPieceTx(tx *harmonydb.Tx, parkedPieceID int64) (boo
 func (t *PDPPullPieceTask) placeRefs(ctx context.Context, refs []int64) error {
 	for _, ref := range refs {
 		if err := hashspace.Place(ctx, t.db, t.hashSpaces, t.local, t.pio, ref); err != nil {
+			return err
+		}
+		if err := ipniplan.SyncPieceRef(ctx, t.db, t.hashSpaces, ref); err != nil {
 			return err
 		}
 	}

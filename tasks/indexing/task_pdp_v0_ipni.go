@@ -1,6 +1,7 @@
 package indexing
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -11,7 +12,6 @@ import (
 	"github.com/ipld/go-ipld-prime"
 	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
 	"github.com/ipni/go-libipni/ingest/schema"
-	"github.com/ipni/go-libipni/metadata"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multihash"
@@ -25,8 +25,9 @@ import (
 	"github.com/filecoin-project/curio/harmony/harmonytask"
 	"github.com/filecoin-project/curio/harmony/resources"
 	"github.com/filecoin-project/curio/harmony/taskhelp"
+	"github.com/filecoin-project/curio/lib/hashfolder"
+	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/lib/passcall"
-	"github.com/filecoin-project/curio/lib/storiface"
 	"github.com/filecoin-project/curio/lib/urlhelper"
 	"github.com/filecoin-project/curio/market/indexstore"
 	"github.com/filecoin-project/curio/market/ipni/chunker"
@@ -35,45 +36,25 @@ import (
 	"github.com/filecoin-project/curio/tasks/tasknames"
 )
 
-// PieceSpaceChecker reports open-pieces and acl-pieces membership for a piece CID v2.
-type PieceSpaceChecker interface {
-	PieceInSpaces(ctx context.Context, pc cid.Cid) (inOpen, inACL bool, err error)
-}
-
-// pieceOpener reads a placed piece. CachedPieceReader implements it and PieceSpaceChecker.
-type pieceOpener interface {
-	ReadPieceOrACL(ctx context.Context, pc cid.Cid, retrieval bool) (storiface.Reader, uint64, bool, error)
-}
-
 const (
 	PDP_v0_SP_ID = -2 // This is the SP ID for PDP in the IPNI table
-
-	// unplacedIPNIWait is how long schedule leaves an unplaced piece alone.
-	// Placement has not chosen open-pieces or acl-pieces yet.
-	unplacedIPNIWait = time.Minute
 )
 
 type PDPV0IPNITask struct {
-	db     *harmonydb.DB
-	cfg    *config.CurioConfig
-	max    taskhelp.Limiter
-	idx    *indexstore.IndexStore
-	spaces PieceSpaceChecker
-	pieces pieceOpener
+	db  *harmonydb.DB
+	cfg *config.CurioConfig
+	max taskhelp.Limiter
+	idx *indexstore.IndexStore
+	hs  *hashfolder.Cluster
 }
 
-func NewPDPV0IPNITask(db *harmonydb.DB, cfg *config.CurioConfig, max taskhelp.Limiter, idx *indexstore.IndexStore, spaces PieceSpaceChecker) *PDPV0IPNITask {
-	var pieces pieceOpener
-	if opener, ok := spaces.(pieceOpener); ok {
-		pieces = opener
-	}
+func NewPDPV0IPNITask(db *harmonydb.DB, cfg *config.CurioConfig, max taskhelp.Limiter, idx *indexstore.IndexStore, hs *hashfolder.Cluster) *PDPV0IPNITask {
 	return &PDPV0IPNITask{
-		db:     db,
-		cfg:    cfg,
-		max:    max,
-		idx:    idx,
-		spaces: spaces,
-		pieces: pieces,
+		db:  db,
+		cfg: cfg,
+		max: max,
+		idx: idx,
+		hs:  hs,
 	}
 }
 
@@ -118,73 +99,23 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		return false, xerrors.Errorf("parsing piece CID: %w", err)
 	}
 
-	// Convert to PieceCIDv2 for IPNI ContextID
 	pcidV2, err := commcid.PieceCidV2FromV1(pcid, uint64(task.RawSize))
 	if err != nil {
 		return false, xerrors.Errorf("converting piece CID to v2: %w", err)
 	}
 
-	var latestIsRm bool
-	var latestCtx []byte
-	err = P.db.QueryRow(ctx, `SELECT is_rm, context_id FROM ipni
-		WHERE piece_cid = $1 AND piece_size = $2 AND provider = $3
-		ORDER BY order_number DESC LIMIT 1`, task.PieceCID, task.Size, task.Prov).Scan(&latestIsRm, &latestCtx)
-	hasLatest := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return false, xerrors.Errorf("checking if piece is already published: %w", err)
-	}
-
-	// Legacy private ads used flags 0x03. Replace each once. The replacement is
-	// the private context only; a public ad is a later run.
-	legacy := hasLatest && !latestIsRm && types.ContextEncrypted(latestCtx, pcidV2)
-
-	want, unplaced, err := P.pieceAds(ctx, pcidV2)
+	adRows, err := ipniplan.LoadAds(ctx, P.db, task.PieceCID, task.Size)
 	if err != nil {
 		return false, err
 	}
-	if unplaced {
-		if !legacy {
-			return P.deferUnplaced(ctx, taskID, task.ID, task.PieceCID)
-		}
-		want = types.IPNIAds{Private: true}
+	ads := ipniplan.AdsToSpecs(adRows)
+
+	live, err := P.loadLiveContexts(ctx, task.PieceCID, task.Size, task.Prov)
+	if err != nil {
+		return false, err
 	}
 
-	pubCtx, err := types.PayloadContextID(pcidV2)
-	if err != nil {
-		return false, xerrors.Errorf("marshaling public context: %w", err)
-	}
-	privCtx, err := types.PieceContextID(pcidV2)
-	if err != nil {
-		return false, xerrors.Errorf("marshaling private context: %w", err)
-	}
-	privRootCtx, err := types.PrivateRootContextID(pcidV2)
-	if err != nil {
-		return false, xerrors.Errorf("marshaling private root context: %w", err)
-	}
-	pubPieceCtx, err := types.PublicPieceContextID(pcidV2)
-	if err != nil {
-		return false, xerrors.Errorf("marshaling public piece context: %w", err)
-	}
-
-	// One run publishes one ad. Removals of a context whose copy is gone come
-	// first. A payload-context row with metadata 0x0922 is the previous private
-	// format, not a finished public payload ad.
-	var step ipniStep
-	var publicAd, privateAd, privateRootAd, publicPieceAd contextAd
-	if legacy {
-		// The replacement is the private piece CID. The root ad is the next run.
-		step = ipniStep{publish: true, kind: adPrivatePiece, private: true, again: true}
-	} else {
-		view, err := P.loadIPNIView(ctx, task.PieceCID, task.Size, task.Prov, pubCtx, privCtx, privRootCtx, pubPieceCtx)
-		if err != nil {
-			return false, err
-		}
-		publicAd = view.payload
-		privateAd = view.privatePiece
-		privateRootAd = view.privateRoot
-		publicPieceAd = view.publicPiece
-		step = planIPNIStep(want, view)
-	}
+	step := planIPNIStep(ads, live)
 	if step.noop {
 		_, err = P.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (commit bool, err error) {
 			if err := P.recordCompletion(tx, taskID, task.ID, false, task.Epoch); err != nil {
@@ -201,68 +132,17 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 
 	// 0x0922 selects /download/{pieceCid}. Every ad for this provider carries the
 	// host root, so a later public ad cannot replace the retrieval address.
-	var iContext []byte
-	var md []byte
-	var explicit []multihash.Multihash
-	var slot int
-	switch step.kind {
-	case adPrivatePiece:
-		iContext = privCtx
-		if step.publish {
-			explicit = []multihash.Multihash{pcidV2.Hash()}
-			slot = ipniSlotPrivatePiece
-			md, err = types.BuildPieceMetadata(true)
-		} else {
-			md = privateAd.metadata
-		}
-	case adPrivateRoot:
-		iContext = privRootCtx
-		if step.publish {
-			root, rerr := P.readCarRoot(ctx, pcidV2)
-			if rerr != nil {
-				return false, rerr
-			}
-			explicit = []multihash.Multihash{root.Hash()}
-			slot = ipniSlotPrivateRoot
-			md, err = types.BuildPieceMetadata(true)
-		} else {
-			md = privateRootAd.metadata
-		}
-	case adPublicPiece:
-		iContext = pubPieceCtx
-		if step.publish {
-			explicit = []multihash.Multihash{pcidV2.Hash()}
-			slot = ipniSlotPublicPiece
-			md, err = metadata.FilecoinPieceHttp{}.MarshalBinary()
-		} else {
-			md = publicPieceAd.metadata
-		}
-	default:
-		iContext = pubCtx
-		if step.publish {
-			md, err = types.BuildPieceMetadata(false)
-		} else {
-			md = publicAd.metadata
-		}
-	}
-	if err != nil {
-		return false, xerrors.Errorf("marshaling metadata: %w", err)
-	}
-	if !step.publish && len(md) == 0 {
-		md, err = types.BuildPieceMetadata(false)
-		if err != nil {
-			return false, xerrors.Errorf("marshaling removal metadata: %w", err)
-		}
-	}
-
-	// Note: Till now we were saving everything with pcid1 and from now on it would be pcid2
-	// server-chunker is backward compatible-aware so older pcid1 should still be served fine
 	var lnk ipld.Link
+	md := step.metadata
 	if step.publish {
-		if step.kind == adPayload {
-			lnk, err = P.chunkPieceEntries(ctx, pcidV2, false, stillOwned)
+		if step.spec.EntriesKind == ipniplan.ENTRIES_PAYLOAD {
+			lnk, err = P.chunkPieceEntries(ctx, pcidV2, stillOwned)
 		} else {
-			lnk, err = P.chunkExplicit(ctx, pcidV2, explicit, slot, stillOwned)
+			mh, merr := ipniplan.ExplicitMultihash(step.spec.Entries)
+			if merr != nil {
+				return false, merr
+			}
+			lnk, err = P.chunkExplicit(ctx, pcidV2, []multihash.Multihash{mh}, step.spec.Slot, stillOwned)
 		}
 		if err != nil {
 			return false, err
@@ -270,8 +150,17 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		if lnk == nil {
 			return false, nil
 		}
+		if len(md) == 0 {
+			md = step.spec.Metadata
+		}
 	} else {
 		lnk = schema.NoEntries
+		if len(md) == 0 {
+			md, err = types.BuildPieceMetadata(false)
+			if err != nil {
+				return false, xerrors.Errorf("marshaling removal metadata: %w", err)
+			}
+		}
 	}
 
 	for range ipniHeadCASRetries {
@@ -305,57 +194,22 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 			return false, xerrors.Errorf("converting URL to multiaddr: %w", err)
 		}
 		addrs := []string{addr.String()}
-		if legacy {
-			ilog.Infow("Replacing legacy encrypted IPNI ad", "piece", pcidV2, "provider", task.Prov, "addr", addr.String(), "task", taskID, "kind", step.kind)
-		} else if !step.publish {
-			ilog.Infow("Removing IPNI context", "piece", pcidV2, "provider", task.Prov, "addr", addr.String(), "task", taskID, "kind", step.kind)
+		if step.publish {
+			ilog.Infow("Announcing piece to IPNI", "piece", pcidV2, "provider", task.Prov, "addr", addr.String(), "task", taskID)
 		} else {
-			ilog.Infow("Announcing piece to IPNI", "piece", pcidV2, "provider", task.Prov, "addr", addr.String(), "task", taskID, "kind", step.kind)
-		}
-
-		var publicMD []byte
-		if legacy {
-			publicMD, err = types.BuildPieceMetadata(false)
-			if err != nil {
-				return false, xerrors.Errorf("marshaling removal metadata: %w", err)
-			}
+			ilog.Infow("Removing IPNI context", "piece", pcidV2, "provider", task.Prov, "addr", addr.String(), "task", taskID)
 		}
 
 		comm, err := P.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (commit bool, err error) {
-			chainPrev := prev
-			if legacy {
-				// Removal retires the encrypted ContextID. The ad below is the private one.
-				rmAddr, err := urlhelper.FromURLWithPort(host)
-				if err != nil {
-					return false, xerrors.Errorf("converting removal URL to multiaddr: %w", err)
-				}
-				rm := schema.Advertisement{
-					Provider:  task.Prov,
-					Entries:   schema.NoEntries,
-					ContextID: latestCtx,
-					Metadata:  publicMD,
-					IsRm:      true,
-					Addresses: []string{rmAddr.String()},
-				}
-				rmCID, inserted, err := insertSignedAd(tx, pkey, chainPrev, &rm, pcidV2.String(), task.PieceCID, task.Size)
-				if err != nil {
-					return false, err
-				}
-				if !inserted {
-					return false, nil
-				}
-				chainPrev = rmCID
-			}
-
 			adv := schema.Advertisement{
 				Provider:  task.Prov,
 				Entries:   lnk,
-				ContextID: iContext,
+				ContextID: step.contextID,
 				Metadata:  md,
-				IsRm:      !step.publish && !legacy,
+				IsRm:      !step.publish,
 				Addresses: addrs,
 			}
-			_, inserted, err := insertSignedAd(tx, pkey, chainPrev, &adv, pcidV2.String(), task.PieceCID, task.Size)
+			_, inserted, err := insertSignedAd(tx, pkey, prev, &adv, pcidV2.String(), task.PieceCID, task.Size)
 			if err != nil {
 				return false, err
 			}
@@ -373,24 +227,18 @@ func (P *PDPV0IPNITask) Do(ctx context.Context, taskID harmonytask.TaskID, still
 		}
 
 		if comm {
-			ilog.Infow("IPNI task complete", "task_id", taskID, "piece_cid", task.PieceCID, "private", step.private, "publish", step.publish, "again", step.again)
+			ilog.Infow("IPNI task complete", "task_id", taskID, "piece_cid", task.PieceCID, "publish", step.publish, "again", step.again)
 			return true, nil
 		}
 	}
 	return false, xerrors.Errorf("failed to publish piece to IPNI after %d attempts", ipniHeadCASRetries)
 }
 
-// chunkPieceEntries builds the advertisement entries for pcidV2.
-// When private is set, the only entry is the piece CID and the chunk is marked
-// as a piece announcement. Otherwise the entries are the public payload index.
+// chunkPieceEntries builds the public payload advertisement entries for pcidV2.
 // A nil link with a nil error means the caller lost task ownership before the write.
-func (P *PDPV0IPNITask) chunkPieceEntries(ctx context.Context, pcidV2 cid.Cid, private bool, stillOwned func() bool) (ipld.Link, error) {
+func (P *PDPV0IPNITask) chunkPieceEntries(ctx context.Context, pcidV2 cid.Cid, stillOwned func() bool) (ipld.Link, error) {
 	chk := chunker.NewInitialChunker()
-	if private {
-		if err := chk.Accept([]multihash.Multihash{pcidV2.Hash()}); err != nil {
-			return nil, xerrors.Errorf("adding private piece CID to chunk: %w", err)
-		}
-	} else if err := chunkPublicPayload(ctx, chk, pcidV2, P.idx.GetPieceHashRange); err != nil {
+	if err := chunkPublicPayload(ctx, chk, pcidV2, P.idx.GetPieceHashRange); err != nil {
 		return nil, err
 	}
 
@@ -398,7 +246,7 @@ func (P *PDPV0IPNITask) chunkPieceEntries(ctx context.Context, pcidV2 cid.Cid, p
 		return nil, nil
 	}
 
-	lnk, err := chk.Finish(ctx, P.db, pcidV2, private)
+	lnk, err := chk.Finish(ctx, P.db, pcidV2, false)
 	if err != nil {
 		return nil, xerrors.Errorf("chunking IPNI entries: %w", err)
 	}
@@ -461,116 +309,92 @@ func chunkPublicPayload(ctx context.Context, chk *chunker.InitialChunker, pcidV2
 	}
 }
 
-// pieceAds reports which announcements pcidV2 should have.
-// unplaced is set when the piece is in neither hash space. The caller waits
-// for placement instead of guessing from data-set ACL. The caller passes a piece CID v2.
-func (P *PDPV0IPNITask) pieceAds(ctx context.Context, pcidV2 cid.Cid) (ads types.IPNIAds, unplaced bool, err error) {
-	if P.spaces == nil {
-		return types.IPNIAds{}, false, xerrors.Errorf("piece spaces are not configured")
-	}
-	inOpen, inACL, err := P.spaces.PieceInSpaces(ctx, pcidV2)
-	if err != nil {
-		return types.IPNIAds{}, false, xerrors.Errorf("checking piece hash spaces: %w", err)
-	}
-	if !inOpen && !inACL {
-		return types.IPNIAds{}, true, nil
-	}
-	return types.DecideIPNIAds(inOpen, inACL), false, nil
-}
-
 // contextAd is the latest advertisement for one ContextID from one provider.
 type contextAd struct {
-	found    bool
-	isRm     bool
-	secure   bool
-	metadata []byte
+	contextID []byte
+	found     bool
+	isRm      bool
+	metadata  []byte
 }
 
 // live reports whether indexers still have this context.
 func (a contextAd) live() bool { return a.found && !a.isRm }
 
-// payloadPublished reports whether this context is a live public payload ad.
-// A live ad with metadata 0x0922 is the previous private format on the payload context.
-func (a contextAd) payloadPublished() bool { return a.live() && !a.secure }
-
-// adKind selects which IPNI context this run writes.
-type adKind int
-
-const (
-	adPayload adKind = iota
-	adPrivatePiece
-	adPrivateRoot
-	adPublicPiece
-)
-
-// ipniView is the latest fixed-context ads for one piece.
-type ipniView struct {
-	payload      contextAd
-	privatePiece contextAd
-	privateRoot  contextAd
-	publicPiece  contextAd
-}
-
 // ipniStep is the one advertisement this run publishes.
-// publish is false for a removal. private is set for a private piece or private root context.
-// again means another run is still owed. noop means the wanted ads are already published.
+// publish is false for a removal. again means another run is still owed.
+// noop means the planned ads are already published.
 type ipniStep struct {
-	publish bool
-	private bool
-	again   bool
-	noop    bool
-	kind    adKind
+	publish   bool
+	again     bool
+	noop      bool
+	contextID []byte
+	metadata  []byte
+	spec      ipniplan.Spec
 }
 
-// latestContext reads the newest ad for contextID from provider.
-// The caller passes the v1 piece CID, padded size, signing provider, and one ContextID.
-func (P *PDPV0IPNITask) latestContext(ctx context.Context, pieceCID string, pieceSize int64, provider string, contextID []byte) (contextAd, error) {
-	var isRm bool
-	var md []byte
-	err := P.db.QueryRow(ctx, `SELECT is_rm, metadata FROM ipni
-		WHERE piece_cid = $1 AND piece_size = $2 AND context_id = $3 AND provider = $4
-		ORDER BY order_number DESC LIMIT 1`, pieceCID, pieceSize, contextID, provider).Scan(&isRm, &md)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return contextAd{}, nil
-	}
+// loadLiveContexts reads the newest ad of every context for this provider and piece.
+func (P *PDPV0IPNITask) loadLiveContexts(ctx context.Context, pieceCID string, pieceSize int64, provider string) ([]contextAd, error) {
+	rows, err := P.db.Query(ctx, `SELECT context_id, metadata, is_rm
+		FROM (
+			SELECT DISTINCT ON (context_id) context_id, metadata, is_rm
+			FROM ipni
+			WHERE piece_cid = $1 AND piece_size = $2 AND provider = $3
+			ORDER BY context_id, order_number DESC
+		) latest
+		ORDER BY context_id`, pieceCID, pieceSize, provider)
 	if err != nil {
-		return contextAd{}, xerrors.Errorf("checking IPNI context for piece %s: %w", pieceCID, err)
+		return nil, xerrors.Errorf("loading IPNI contexts for piece %s: %w", pieceCID, err)
 	}
-	return contextAd{found: true, isRm: isRm, secure: types.MetadataIsSecure(md), metadata: md}, nil
+	defer rows.Close()
+
+	var out []contextAd
+	for rows.Next() {
+		var ad contextAd
+		if err := rows.Scan(&ad.contextID, &ad.metadata, &ad.isRm); err != nil {
+			return nil, xerrors.Errorf("reading IPNI contexts for piece %s: %w", pieceCID, err)
+		}
+		ad.found = true
+		out = append(out, ad)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, xerrors.Errorf("reading IPNI contexts for piece %s: %w", pieceCID, err)
+	}
+	return out, nil
 }
 
 // planIPNIStep chooses the one advertisement this run publishes.
-// view holds the latest fixed contexts for this provider. The caller has already applied
-// the legacy 0x03 replacement. Removals come first. Piece CID and private root ads come
-// before the public 0x0920 payload index.
-func planIPNIStep(want types.IPNIAds, view ipniView) ipniStep {
+// Removals of live contexts that are not in the plan come first. A planned ad is
+// satisfied only when a live ad matches its context and metadata.
+func planIPNIStep(ads []ipniplan.Spec, live []contextAd) ipniStep {
+	planByCtx := make(map[string]ipniplan.Spec, len(ads))
+	for _, s := range ads {
+		planByCtx[string(s.ContextID)] = s
+	}
+
 	var queue []ipniStep
-	add := func(step ipniStep) {
-		queue = append(queue, step)
+	for _, ad := range live {
+		if !ad.live() {
+			continue
+		}
+		if _, ok := planByCtx[string(ad.contextID)]; ok {
+			continue
+		}
+		queue = append(queue, ipniStep{
+			publish:   false,
+			contextID: ad.contextID,
+			metadata:  ad.metadata,
+		})
 	}
-	if view.payload.live() && !want.Public {
-		add(ipniStep{kind: adPayload})
-	}
-	if view.publicPiece.live() && !want.Public {
-		add(ipniStep{kind: adPublicPiece})
-	}
-	if view.privatePiece.live() && !want.Private {
-		add(ipniStep{kind: adPrivatePiece, private: true})
-	}
-	if view.privateRoot.live() && !want.Private {
-		add(ipniStep{kind: adPrivateRoot, private: true})
-	}
-	if want.Private && !view.privatePiece.live() {
-		add(ipniStep{publish: true, kind: adPrivatePiece, private: true})
-	}
-	if want.Private && !view.privateRoot.live() {
-		add(ipniStep{publish: true, kind: adPrivateRoot, private: true})
-	}
-	if want.Public && !view.publicPiece.live() {
-		add(ipniStep{publish: true, kind: adPublicPiece})
-	}
-	if want.Public && !view.payload.payloadPublished() {
-		add(ipniStep{publish: true, kind: adPayload})
+	for _, s := range ads {
+		if adSatisfied(s, live) {
+			continue
+		}
+		queue = append(queue, ipniStep{
+			publish:   true,
+			contextID: s.ContextID,
+			metadata:  s.Metadata,
+			spec:      s,
+		})
 	}
 	if len(queue) == 0 {
 		return ipniStep{noop: true}
@@ -579,24 +403,17 @@ func planIPNIStep(want types.IPNIAds, view ipniView) ipniStep {
 	return queue[0]
 }
 
-// deferUnplaced releases the IPNI claim and sets ipni_not_before so schedule
-// tries again after unplacedIPNIWait. The caller owns taskID, the piece is in
-// neither hash space, and no advertisement was written. done is true when the
-// harmony task should end; the piecerefs row stays needs_ipni.
-func (P *PDPV0IPNITask) deferUnplaced(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string) (bool, error) {
-	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs
-		SET ipni_task_id = NULL,
-		    ipni_not_before = NOW() + ($3 * INTERVAL '1 second')
-		WHERE id = $1 AND ipni_task_id = $2 AND needs_ipni = TRUE`,
-		id, taskID, int64(unplacedIPNIWait.Seconds()))
-	if err != nil {
-		return false, xerrors.Errorf("deferring unplaced IPNI piece: %w", err)
+// adSatisfied reports whether live already has s's context with matching metadata.
+func adSatisfied(s ipniplan.Spec, live []contextAd) bool {
+	for _, ad := range live {
+		if !ad.live() {
+			continue
+		}
+		if bytes.Equal(ad.contextID, s.ContextID) && bytes.Equal(ad.metadata, s.Metadata) {
+			return true
+		}
 	}
-	if n != 1 {
-		return false, nil
-	}
-	ilog.Infow("IPNI waiting for piece placement", "task_id", taskID, "piece_cid", pieceCID, "wait", unplacedIPNIWait)
-	return true, nil
+	return false
 }
 
 // insertSignedAd chains adv onto prev and inserts it when ipni_head is still prev.
@@ -641,7 +458,7 @@ func insertSignedAd(tx *harmonydb.Tx, pkey crypto.PrivKey, prev string, adv *sch
 // the claim. A placement that bumped the epoch keeps needs_ipni and only the
 // claim is cleared. The caller owns taskID for that row.
 func (P *PDPV0IPNITask) recordCompletion(tx *harmonydb.Tx, taskID harmonytask.TaskID, id int64, keep bool, epoch int64) error {
-	n, err := tx.Exec(`UPDATE pdp_piecerefs SET needs_ipni = $3, ipni_task_id = NULL, ipni_not_before = NULL, advertisement_created_at = NOW()
+	n, err := tx.Exec(`UPDATE pdp_piecerefs SET needs_ipni = $3, ipni_task_id = NULL, advertisement_created_at = NOW()
 									WHERE id = $1 AND ipni_task_id = $2 AND ipni_epoch = $4`, id, taskID, keep, epoch)
 	if err != nil {
 		return xerrors.Errorf("store indexing success: updating pipeline: %w", err)
@@ -699,20 +516,8 @@ func (P *PDPV0IPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTa
 		ilog.Infow("requeued legacy encrypted IPNI ads", "count", n)
 	}
 
-	n, err = P.requeueStaleSecurePayloadAds(ctx)
-	if err != nil {
+	if err := ipniplan.RecordMissingIPNIPlans(ctx, P.db, P.hs); err != nil {
 		return err
-	}
-	if n > 0 {
-		ilog.Infow("requeued previous private IPNI ads on the payload context", "count", n)
-	}
-
-	n, err = P.requeueMissingIdentityAds(ctx)
-	if err != nil {
-		return err
-	}
-	if n > 0 {
-		ilog.Infow("requeued pieces missing a piece-CID or root IPNI ad", "count", n)
 	}
 
 	// schedule submits
@@ -727,7 +532,7 @@ func (P *PDPV0IPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTa
 												WHERE ipni_task_id IS NULL
 												AND needs_ipni = TRUE
 												AND needs_indexing = FALSE
-												AND (ipni_not_before IS NULL OR ipni_not_before <= NOW())
+												AND ipni_plan_epoch > 0
 												ORDER BY created_at ASC LIMIT 1;`)
 			if err != nil {
 				return false, xerrors.Errorf("getting PDP pending indexing tasks: %w", err)
@@ -746,7 +551,7 @@ func (P *PDPV0IPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTa
 			pending := pendings[0]
 			n, err := tx.Exec(`UPDATE pdp_piecerefs SET ipni_task_id = $1
 						 WHERE ipni_task_id IS NULL AND id = $2
-						   AND (ipni_not_before IS NULL OR ipni_not_before <= NOW())`, id, pending.ID)
+						   AND ipni_plan_epoch > 0`, id, pending.ID)
 			if err != nil {
 				return false, xerrors.Errorf("updating PDP ipni task id: %w", err)
 			}
@@ -772,11 +577,9 @@ func (P *PDPV0IPNITask) Adder(taskFunc harmonytask.AddTaskFunc) {}
 const legacyEncryptedContextByte = int(types.PDP_IPNI_FLAG_PAYLOAD | types.PDP_IPNI_FLAG_ENCRYPTED)
 
 // requeueLegacyPrivateAds marks piecerefs whose latest ad from this provider
-// still has the encrypted ContextID byte so the task publishes one removal and
-// one replacement. A migrated piece's latest ad drops that byte, so it no longer matches.
+// still has the encrypted ContextID byte so the task publishes a removal.
+// Only rows with a plan are claimed. A migrated piece's latest ad drops that byte.
 func (P *PDPV0IPNITask) requeueLegacyPrivateAds(ctx context.Context) (int, error) {
-	// $1 is legacyEncryptedContextByte, the same flags byte as ipni_legacy_encrypted_context.
-	// $2 is the PDP v0 provider. Another provider's context bytes do not match.
 	n, err := P.db.Exec(ctx, `
 		WITH legacy AS (
 			SELECT piece_cid, piece_size, max(order_number) AS order_number
@@ -796,6 +599,7 @@ func (P *PDPV0IPNITask) requeueLegacyPrivateAds(ctx context.Context) (int, error
 		  AND l.piece_size = pp.piece_padded_size
 		  AND pr.needs_ipni = FALSE
 		  AND pr.ipni_task_id IS NULL
+		  AND pr.ipni_plan_epoch > 0
 		  AND NOT EXISTS (
 			SELECT 1 FROM ipni newer
 			WHERE newer.piece_cid = l.piece_cid
@@ -807,132 +611,6 @@ func (P *PDPV0IPNITask) requeueLegacyPrivateAds(ctx context.Context) (int, error
 		return 0, xerrors.Errorf("requeueing legacy encrypted IPNI ads: %w", err)
 	}
 	return n, nil
-}
-
-// requeueStaleSecurePayloadAds marks pieces whose latest payload-context ad from
-// this provider is still the previous private format (metadata 0x0922). That row
-// is not a finished public payload ad, including when a newer piece-context ad
-// already exists and the piece sits in both spaces. The caller runs this from schedule.
-func (P *PDPV0IPNITask) requeueStaleSecurePayloadAds(ctx context.Context) (int, error) {
-	md, err := types.BuildPieceMetadata(true)
-	if err != nil {
-		return 0, xerrors.Errorf("marshaling previous private metadata: %w", err)
-	}
-	n, err := P.db.Exec(ctx, `
-		WITH stale AS (
-			SELECT piece_cid, piece_size
-			FROM (
-				SELECT DISTINCT ON (piece_cid, piece_size)
-					piece_cid, piece_size, metadata, is_rm
-				FROM ipni
-				WHERE provider = (SELECT peer_id FROM ipni_peerid WHERE sp_id = $2)
-				  AND octet_length(context_id) >= 1
-				  AND get_byte(context_id, 0) = $1
-				ORDER BY piece_cid, piece_size, order_number DESC
-			) latest
-			WHERE is_rm = FALSE
-			  AND metadata = $3
-		)
-		UPDATE pdp_piecerefs pr
-		SET needs_ipni = TRUE
-		FROM parked_piece_refs ppr, parked_pieces pp, stale s
-		WHERE pr.piece_ref = ppr.ref_id
-		  AND pp.id = ppr.piece_id
-		  AND s.piece_cid = pr.piece_cid
-		  AND s.piece_size = pp.piece_padded_size
-		  AND pr.needs_ipni = FALSE
-		  AND pr.ipni_task_id IS NULL`, int(types.PDP_IPNI_FLAG_PAYLOAD), PDP_v0_SP_ID, md)
-	if err != nil {
-		return 0, xerrors.Errorf("requeueing previous private payload-context ads: %w", err)
-	}
-	return n, nil
-}
-
-// requeueMissingIdentityAds marks pieces that already have a live piece or payload ad
-// but are missing the matching piece-CID or private root context. The caller runs this from schedule.
-func (P *PDPV0IPNITask) requeueMissingIdentityAds(ctx context.Context) (int, error) {
-	n, err := P.requeueMissingFlag(ctx, 0, int(types.PDP_IPNI_FLAG_ROOT))
-	if err != nil {
-		return 0, err
-	}
-	nPiece, err := P.requeueMissingFlag(ctx, int(types.PDP_IPNI_FLAG_PAYLOAD), int(types.PDP_IPNI_FLAG_PAYLOAD|types.PDP_IPNI_FLAG_PIECE))
-	if err != nil {
-		return 0, err
-	}
-	return n + nPiece, nil
-}
-
-// requeueMissingFlag sets needs_ipni when the latest haveFlag context is live and no live
-// wantFlag context exists for that piece. The caller passes flag bytes for this PDP provider.
-func (P *PDPV0IPNITask) requeueMissingFlag(ctx context.Context, haveFlag, wantFlag int) (int, error) {
-	n, err := P.db.Exec(ctx, `
-		WITH have AS (
-			SELECT piece_cid, piece_size
-			FROM (
-				SELECT DISTINCT ON (piece_cid, piece_size)
-					piece_cid, piece_size, is_rm
-				FROM ipni
-				WHERE provider = (SELECT peer_id FROM ipni_peerid WHERE sp_id = $3)
-				  AND octet_length(context_id) >= 1
-				  AND get_byte(context_id, 0) = $1
-				ORDER BY piece_cid, piece_size, order_number DESC
-			) latest
-			WHERE is_rm = FALSE
-		),
-		got AS (
-			SELECT piece_cid, piece_size
-			FROM (
-				SELECT DISTINCT ON (piece_cid, piece_size)
-					piece_cid, piece_size, is_rm
-				FROM ipni
-				WHERE provider = (SELECT peer_id FROM ipni_peerid WHERE sp_id = $3)
-				  AND octet_length(context_id) >= 1
-				  AND get_byte(context_id, 0) = $2
-				ORDER BY piece_cid, piece_size, order_number DESC
-			) latest
-			WHERE is_rm = FALSE
-		)
-		UPDATE pdp_piecerefs pr
-		SET needs_ipni = TRUE
-		FROM parked_piece_refs ppr, parked_pieces pp, have h
-		WHERE pr.piece_ref = ppr.ref_id
-		  AND pp.id = ppr.piece_id
-		  AND h.piece_cid = pr.piece_cid
-		  AND h.piece_size = pp.piece_padded_size
-		  AND pr.needs_ipni = FALSE
-		  AND pr.ipni_task_id IS NULL
-		  AND NOT EXISTS (
-			SELECT 1 FROM got g
-			WHERE g.piece_cid = h.piece_cid AND g.piece_size = h.piece_size
-		  )`, haveFlag, wantFlag, PDP_v0_SP_ID)
-	if err != nil {
-		return 0, xerrors.Errorf("requeueing IPNI ads missing flag %d: %w", wantFlag, err)
-	}
-	return n, nil
-}
-
-// loadIPNIView reads the latest fixed contexts.
-// The caller passes the v1 piece CID, padded size, provider, and each fixed ContextID.
-func (P *PDPV0IPNITask) loadIPNIView(ctx context.Context, pieceCID string, pieceSize int64, provider string, payload, privatePiece, privateRoot, publicPiece []byte) (ipniView, error) {
-	var view ipniView
-	var err error
-	view.payload, err = P.latestContext(ctx, pieceCID, pieceSize, provider, payload)
-	if err != nil {
-		return ipniView{}, err
-	}
-	view.privatePiece, err = P.latestContext(ctx, pieceCID, pieceSize, provider, privatePiece)
-	if err != nil {
-		return ipniView{}, err
-	}
-	view.privateRoot, err = P.latestContext(ctx, pieceCID, pieceSize, provider, privateRoot)
-	if err != nil {
-		return ipniView{}, err
-	}
-	view.publicPiece, err = P.latestContext(ctx, pieceCID, pieceSize, provider, publicPiece)
-	if err != nil {
-		return ipniView{}, err
-	}
-	return view, nil
 }
 
 // The ipni provider key for pdp is at PDP_v0_SP_ID

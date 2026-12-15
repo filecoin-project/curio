@@ -1,7 +1,7 @@
 package indexing
 
 import (
-	"context"
+	"bytes"
 	"testing"
 
 	"github.com/ipfs/go-cid"
@@ -9,18 +9,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/filecoin-project/curio/deps/config"
+	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/lib/urlhelper"
 	"github.com/filecoin-project/curio/market/ipni/types"
 )
-
-type stubSpaces struct {
-	inOpen, inACL bool
-	err           error
-}
-
-func (s stubSpaces) PieceInSpaces(context.Context, cid.Cid) (bool, bool, error) {
-	return s.inOpen, s.inACL, s.err
-}
 
 func TestLegacyEncryptedContextByte(t *testing.T) {
 	// ipni_legacy_encrypted_context hard-codes this flags byte.
@@ -28,97 +20,71 @@ func TestLegacyEncryptedContextByte(t *testing.T) {
 	require.Equal(t, types.PDP_IPNI_FLAG_PAYLOAD|types.PDP_IPNI_FLAG_ENCRYPTED, types.PdpIpniFlags(legacyEncryptedContextByte))
 }
 
-func TestPieceAdsFromSpaces(t *testing.T) {
-	pcid, err := cid.Parse("bafkzcibfxx3meais3xzh6qn56y6hiasmrufhegoweu3o5ccofs74nfdfr4yn76pqz4pq")
-	require.NoError(t, err)
-
-	task := &PDPV0IPNITask{spaces: stubSpaces{inOpen: false, inACL: true}}
-	ads, unplaced, err := task.pieceAds(context.Background(), pcid)
-	require.NoError(t, err)
-	require.False(t, unplaced)
-	require.Equal(t, types.IPNIAds{Private: true}, ads)
-
-	task.spaces = stubSpaces{inOpen: true, inACL: true}
-	ads, unplaced, err = task.pieceAds(context.Background(), pcid)
-	require.NoError(t, err)
-	require.False(t, unplaced)
-	require.Equal(t, types.IPNIAds{Public: true, Private: true}, ads)
-
-	task.spaces = stubSpaces{inOpen: true, inACL: false}
-	ads, unplaced, err = task.pieceAds(context.Background(), pcid)
-	require.NoError(t, err)
-	require.False(t, unplaced)
-	require.Equal(t, types.IPNIAds{Public: true}, ads)
-
-	task.spaces = stubSpaces{}
-	_, unplaced, err = task.pieceAds(context.Background(), pcid)
-	require.NoError(t, err)
-	require.True(t, unplaced)
-}
-
 func TestPlanIPNIStep(t *testing.T) {
-	live := contextAd{found: true}
-	secure := contextAd{found: true, secure: true}
-	payload := contextAd{found: true}
-	removed := contextAd{found: true, isRm: true}
+	piece, err := cid.Parse("bafkzcibfxx3meais3xzh6qn56y6hiasmrufhegoweu3o5ccofs74nfdfr4yn76pqz4pq")
+	require.NoError(t, err)
+	root, err := cid.Parse("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi")
+	require.NoError(t, err)
 
-	// Private piece CID comes before the private root, so another run is still owed.
-	step := planIPNIStep(types.IPNIAds{Private: true}, ipniView{})
+	ads, err := ipniplan.Plan(piece, true, true, root)
+	require.NoError(t, err)
+	require.Len(t, ads, 4)
+
+	step := planIPNIStep(ads, nil)
 	require.True(t, step.publish)
-	require.Equal(t, adPrivatePiece, step.kind)
-	require.True(t, step.private)
 	require.True(t, step.again)
+	require.Equal(t, ads[0].ContextID, step.contextID)
 
-	// Public piece CID comes before the 0x0920 payload index.
-	step = planIPNIStep(types.IPNIAds{Public: true}, ipniView{})
-	require.True(t, step.publish)
-	require.Equal(t, adPublicPiece, step.kind)
-	require.False(t, step.private)
-	require.True(t, step.again)
-
-	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, ipniView{})
-	require.True(t, step.publish)
-	require.Equal(t, adPrivatePiece, step.kind)
-	require.True(t, step.again)
-
-	done := ipniView{payload: payload, privatePiece: live, privateRoot: live, publicPiece: live}
-	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, done)
+	live := make([]contextAd, 0, len(ads))
+	for _, s := range ads {
+		live = append(live, contextAd{found: true, contextID: s.ContextID, metadata: s.Metadata})
+	}
+	step = planIPNIStep(ads, live)
 	require.True(t, step.noop)
 
-	// The previous private format reused the payload context with secure metadata.
-	// It is not a finished public ad. The private root and public piece CID are already live.
-	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, ipniView{
-		payload: secure, privatePiece: live, privateRoot: live, publicPiece: live,
-	})
+	// Wrong metadata on the payload context is not satisfied; publish that planned ad.
+	staleMD, err := types.BuildPieceMetadata(true)
+	require.NoError(t, err)
+	payload := ads[2] // Plan appends ACL first, then open: payload is index 2
+	require.Equal(t, ipniplan.ENTRIES_PAYLOAD, payload.EntriesKind)
+	staleLive := []contextAd{{
+		found: true, contextID: payload.ContextID, metadata: staleMD,
+	}}
+	for _, s := range ads {
+		if s.EntriesKind == ipniplan.ENTRIES_PAYLOAD {
+			continue
+		}
+		staleLive = append(staleLive, contextAd{found: true, contextID: s.ContextID, metadata: s.Metadata})
+	}
+	step = planIPNIStep(ads, staleLive)
 	require.True(t, step.publish)
-	require.Equal(t, adPayload, step.kind)
-	require.False(t, step.private)
+	require.Equal(t, payload.ContextID, step.contextID)
 	require.False(t, step.again)
 
-	step = planIPNIStep(types.IPNIAds{Public: true, Private: true}, ipniView{payload: secure})
-	require.True(t, step.publish)
-	require.Equal(t, adPrivatePiece, step.kind)
-	require.True(t, step.again)
-
-	// Losing the public copy removes that context. The private piece and root are already live.
-	step = planIPNIStep(types.IPNIAds{Private: true}, ipniView{payload: payload, privatePiece: live, privateRoot: live})
+	// A live context not in the plan is removed first.
+	extraCtx, err := (&types.PdpIpniContext{
+		PieceCID: piece,
+		Flags:    types.PDP_IPNI_FLAG_PAYLOAD | types.PDP_IPNI_FLAG_ENCRYPTED,
+	}).Marshal()
+	require.NoError(t, err)
+	privOnly, err := ipniplan.Plan(piece, false, true, root)
+	require.NoError(t, err)
+	liveExtra := []contextAd{
+		{found: true, contextID: extraCtx, metadata: staleMD},
+		{found: true, contextID: privOnly[0].ContextID, metadata: privOnly[0].Metadata},
+		{found: true, contextID: privOnly[1].ContextID, metadata: privOnly[1].Metadata},
+	}
+	step = planIPNIStep(privOnly, liveExtra)
 	require.False(t, step.publish)
-	require.Equal(t, adPayload, step.kind)
+	require.Equal(t, extraCtx, step.contextID)
 	require.False(t, step.again)
 
-	step = planIPNIStep(types.IPNIAds{Private: true}, ipniView{payload: secure})
+	// Losing the public copy removes those contexts first.
+	bothLive := append([]contextAd{}, live...)
+	step = planIPNIStep(privOnly, bothLive)
 	require.False(t, step.publish)
-	require.Equal(t, adPayload, step.kind)
 	require.True(t, step.again)
-
-	step = planIPNIStep(types.IPNIAds{Public: true}, ipniView{privatePiece: live, privateRoot: live})
-	require.False(t, step.publish)
-	require.Equal(t, adPrivatePiece, step.kind)
-	require.True(t, step.again)
-
-	step = planIPNIStep(types.IPNIAds{Public: true}, ipniView{payload: removed, publicPiece: removed})
-	require.True(t, step.publish)
-	require.Equal(t, adPublicPiece, step.kind)
+	require.True(t, bytes.Equal(step.contextID, ads[2].ContextID) || bytes.Equal(step.contextID, ads[3].ContextID))
 }
 
 func TestAnnounceAddressIsStable(t *testing.T) {

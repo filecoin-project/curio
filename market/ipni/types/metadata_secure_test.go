@@ -34,35 +34,14 @@ func TestMetadataIsSecureRejectsGarbage(t *testing.T) {
 	require.False(t, MetadataIsSecure([]byte{0xff, 0xfe, 0xfd}))
 }
 
-func TestDecideIPNIAds(t *testing.T) {
-	require.Equal(t, IPNIAds{Private: true}, DecideIPNIAds(false, true))
-	require.Equal(t, IPNIAds{Public: true, Private: true}, DecideIPNIAds(true, true))
-	require.Equal(t, IPNIAds{Public: true}, DecideIPNIAds(true, false))
-	require.Equal(t, IPNIAds{}, DecideIPNIAds(false, false))
-}
-
-func TestPayloadAndPieceContextIDsDiffer(t *testing.T) {
+func TestPayloadContextID(t *testing.T) {
 	piece, err := cid.Parse("bafkzcibfxx3meais3xzh6qn56y6hiasmrufhegoweu3o5ccofs74nfdfr4yn76pqz4pq")
 	require.NoError(t, err)
 
 	payload, err := PayloadContextID(piece)
 	require.NoError(t, err)
-	private, err := PieceContextID(piece)
-	require.NoError(t, err)
-	require.NotEqual(t, payload, private)
 	require.Equal(t, byte(PDP_IPNI_FLAG_PAYLOAD), payload[0])
-	require.Equal(t, byte(0), private[0])
 	require.False(t, ContextEncrypted(payload, piece))
-	require.False(t, ContextEncrypted(private, piece))
-
-	privRoot, err := PrivateRootContextID(piece)
-	require.NoError(t, err)
-	pubPiece, err := PublicPieceContextID(piece)
-	require.NoError(t, err)
-	require.Equal(t, byte(PDP_IPNI_FLAG_ROOT), privRoot[0])
-	require.Equal(t, byte(PDP_IPNI_FLAG_PAYLOAD|PDP_IPNI_FLAG_PIECE), pubPiece[0])
-	require.NotEqual(t, payload, pubPiece)
-	require.NotEqual(t, private, privRoot)
 }
 
 func TestPieceAdIsPrivate(t *testing.T) {

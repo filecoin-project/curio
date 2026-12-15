@@ -166,7 +166,6 @@ func Open(ctx context.Context, cctx *cli.Context) (*Deps, error) {
 	if err != nil {
 		return nil, xerrors.Errorf("hash space: %w", err)
 	}
-
 	sectorReader := pieceprovider.NewSectorReader(stor, si)
 	ppr := pieceprovider.NewPieceParkReader(stor, si)
 	cpr := cachedreader.NewCachedPieceReader(db, sectorReader, ppr, indexStore)

@@ -26,6 +26,7 @@ import (
 	"github.com/filecoin-project/go-state-types/abi"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
+	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/lib/parkpiece"
 	"github.com/filecoin-project/curio/lib/piecestore"
 	"github.com/filecoin-project/curio/lib/proof"
@@ -98,8 +99,12 @@ func readHasExtraByte(r io.Reader) (bool, error) {
 
 // placeRef copies pieceRef into the hash space the arrival read flag requires.
 // restricted goes to acl-pieces; otherwise open-pieces. Linked data sets still apply.
+// After placement, the IPNI ad plan is synced from membership.
 func (p *PDPService) placeRef(ctx context.Context, pieceRef int64, restricted bool) error {
-	return hashspace.PlaceArrived(ctx, p.db, p.hashSpaces, p.local, p.pieceIO, pieceRef, restricted)
+	if err := hashspace.PlaceArrived(ctx, p.db, p.hashSpaces, p.local, p.pieceIO, pieceRef, restricted); err != nil {
+		return err
+	}
+	return ipniplan.SyncPieceRef(ctx, p.db, p.hashSpaces, pieceRef)
 }
 
 // uploadReadRestricted reads the stored arrival flag for a direct upload intent.
