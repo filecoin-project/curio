@@ -3,23 +3,28 @@ import {LitElement, html, css} from 'https://cdn.jsdelivr.net/gh/lit/dist@3/all/
 class ClipboardCopy extends LitElement {
     static properties = {
         text: { type: String },
+        isCopied: { state: true },
     };
 
     static styles = css`
     :host {
       display: inline-block;
     }
-    .copy-icon {
+    button {
+      display: inline-flex;
+      vertical-align: middle;
+      background: none;
+      border: 0;
+      padding: 2px;
       cursor: pointer;
       margin-left: 0.5em;
-      color: #6c757d;
-      transition: color 0.3s ease;
+      color: var(--color-text-secondary);
     }
-    .copy-icon:hover {
-      color: #fff;
+    button:hover {
+      color: var(--color-text-primary);
     }
-    .copied {
-      color: #28a745;
+    button.copied {
+      color: var(--color-success-fg);
     }
   `;
 
@@ -30,25 +35,23 @@ class ClipboardCopy extends LitElement {
     }
 
     render() {
+        const label = this.isCopied ? 'Copied' : 'Copy to clipboard';
         return html`
-        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"
-                  integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw=="
-                  crossOrigin="anonymous"/>
-        <span class="copy-icon ${this.isCopied ? 'copied' : ''}" @click=${this._copyToClipboard} title="Copy to clipboard">
-            <i class="far fa-clipboard"></i>
-        </span>
-    `;
+            <button type="button" class=${this.isCopied ? 'copied' : ''} @click=${this._copyToClipboard}
+                    aria-label=${label} title=${label}>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"
+                     stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                    <path d=${this.isCopied ? 'M2.5 8.5 6 12 13.5 4.5' : 'M5 3H3V15H13V3H11 M5 1H11V5H5Z'} />
+                </svg>
+            </button>
+        `;
     }
 
     _copyToClipboard() {
         navigator.clipboard.writeText(this.text).then(() => {
-            console.log('Copied to clipboard:', this.text);
             this.isCopied = true;
-            this.requestUpdate();
-            setTimeout(() => {
-                this.isCopied = false;
-                this.requestUpdate();
-            }, 2000);
+            clearTimeout(this._resetTimer);
+            this._resetTimer = setTimeout(() => { this.isCopied = false; }, 2000);
         }).catch(err => {
             console.error('Failed to copy:', err);
         });

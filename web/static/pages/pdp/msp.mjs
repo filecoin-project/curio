@@ -1,6 +1,7 @@
 import {css, html, LitElement} from 'https://cdn.jsdelivr.net/gh/lit/dist@3/all/lit-all.min.js';
 import RPCCall from '/lib/jsonrpc.mjs';
 import '/lib/clipboard-copy.mjs';
+import '/lib/cu-wallet-display.mjs';
 
 customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElement {
     static properties = {
@@ -33,7 +34,6 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         .close-btn { background: transparent; border: 0; color: #aaa; font-size: 1.5rem; line-height: 1; }
         .badge { font-size: .85rem; }
         .key-row { display: flex; align-items: center; gap: .5rem; margin-bottom: .35rem; }
-        .key-row code { word-break: break-all; }
         textarea.form-control { font-family: monospace; min-height: 9rem; }
     `;
 
@@ -225,7 +225,7 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                             <td>${this.renderPermissions(msp)}</td>
                             <td>${this.renderKeys(msp)}</td>
                             <td>
-                                <div class="d-flex gap-2">
+                                <div class="d-flex flex-wrap gap-2">
                                     <button class="btn btn-secondary btn-sm" ?disabled=${this.busy}
                                             @click=${() => this.open({ kind: 'permissions', msp, witnessRead: msp.witness_read, restrictedPieces: msp.witness_restricted_pieces })}>
                                         Permissions
@@ -252,8 +252,12 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
             return html`<span class="text-muted">None</span>`;
         }
         return html`
-            <span class="badge text-bg-info me-1">Inclusion proofs</span>
-            ${msp.witness_restricted_pieces ? html`<span class="badge text-bg-info">Restricted pieces</span>` : ''}
+            <div class="d-flex flex-wrap gap-1">
+                <span class="badge text-bg-info">Inclusion proofs</span>
+                ${msp.witness_restricted_pieces
+                    ? html`<span class="badge text-bg-info">Restricted pieces</span>`
+                    : ''}
+            </div>
         `;
     }
 
@@ -263,7 +267,7 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         }
         return msp.keys.map((key) => html`
             <div class="key-row">
-                <code>${key.kid}</code>
+                <code class="text-nowrap"><cu-wallet-display .wallet_id=${key.kid}></cu-wallet-display></code>
                 <span class="text-muted">${key.alg}</span>
                 ${key.revoked_at
                     ? html`<span class="badge bg-secondary">Revoked</span>`

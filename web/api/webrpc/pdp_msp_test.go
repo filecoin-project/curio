@@ -128,6 +128,13 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, list.MSPs[0].Keys, 2)
 	require.Equal(t, "key-old", list.MSPs[0].Keys[0].KID)
+	encoded, err := json.Marshal(list.MSPs[0].Keys[0])
+	require.NoError(t, err)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &fields))
+	require.Equal(t, oldKey.kid, fields["kid"])
+	require.NotContains(t, fields, "key_id")
+
 	require.NoError(t, rpc.PDPMSPRevokeKey(ctx, list.MSPs[0].Keys[0].ID))
 	require.ErrorContains(t, rpc.PDPMSPRevokeKey(ctx, list.MSPs[0].Keys[0].ID), "already revoked")
 	require.ErrorIs(t, refused(oldKey), pdp.ErrMSPUnauthenticated)

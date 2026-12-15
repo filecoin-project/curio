@@ -200,7 +200,7 @@ func (v *MSPVerifier) lookupKey(ctx context.Context, iss, kid string) (key mspKe
 		SELECT m.id, m.enabled, m.witness_read, m.witness_restricted_pieces, k.alg, k.public_key, k.revoked_at IS NOT NULL
 		FROM pdp_msps m
 		JOIN pdp_msp_keys k ON k.msp_id = m.id
-		WHERE m.issuer = $1 AND k.kid = $2`, iss, kid).Scan(
+		WHERE m.issuer = $1 AND k.key_id = $2`, iss, kid).Scan(
 		&key.mspID, &key.enabled, &key.witnessRead, &key.restrictedPieces, &key.alg, &key.publicKey, &key.revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return mspKey{}, false, nil
