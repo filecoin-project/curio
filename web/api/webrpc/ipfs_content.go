@@ -107,7 +107,7 @@ func (a *WebRPC) maybeUpgradePieceCid(ctx context.Context, c cid.Cid) (bool, cid
 		return false, c, xerrors.Errorf("failed to lookup piece info: %w", err)
 	}
 
-	if rawSize < 127 {
+	if rawSize == 0 {
 		return false, c, nil
 	}
 

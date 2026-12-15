@@ -1171,11 +1171,6 @@ func (d *CurioStorageDealMarket) migratePcid(ctx context.Context) {
 					}
 					return false, xerrors.Errorf("failed to get piece deal: %w", err)
 				}
-				if rawSize < 127 {
-					log.Warnw("raw_size too small, skipping piece CID migration", "piece_cid", pieceCID.PieceCID, "raw_size", rawSize)
-					return false, nil
-				}
-
 				pcid2, err := commcid.PieceCidV2FromV1(pcid, rawSize)
 				if err != nil {
 					return false, xerrors.Errorf("failed to convert to piece cid v2: %w", err)
@@ -1268,11 +1263,6 @@ func (d *CurioStorageDealMarket) migratePcid(ctx context.Context) {
 			log.Errorf("failed to parse piece CID: %w", err)
 			continue
 		}
-		if pieceInfo.RawSize < 127 {
-			log.Warnw("raw_size too small, skipping ipni piece_cid_v2 update", "piece_cid", pieceInfo.PieceCID, "raw_size", pieceInfo.RawSize)
-			continue
-		}
-
 		pcid2, err := commcid.PieceCidV2FromV1(pcid, uint64(pieceInfo.RawSize))
 		if err != nil {
 			log.Errorf("failed to convert to piece cid v2: %w", err)

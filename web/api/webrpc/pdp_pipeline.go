@@ -88,10 +88,10 @@ func (a *WebRPC) PDPPieceDealDetail(ctx context.Context, pieceCID string) (*PDPP
 		}
 		err = a.Deps.DB.Select(ctx, &sizes, `
 			SELECT piece_raw_size AS raw_size FROM parked_pieces
-			WHERE piece_cid = $1 AND piece_raw_size >= 127
+			WHERE piece_cid = $1 AND piece_raw_size > 0
 			UNION
 			SELECT raw_size FROM market_piece_deal
-			WHERE piece_cid = $1 AND raw_size >= 127 AND sp_id = $2
+			WHERE piece_cid = $1 AND raw_size > 0 AND sp_id = $2
 		`, piece.String(), indexing.PDP_v1_SP_ID)
 		if err != nil {
 			return nil, xerrors.Errorf("getting PDP piece raw sizes: %w", err)

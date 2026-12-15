@@ -133,7 +133,7 @@ func (a *WebRPC) GetAd(ctx context.Context, ad string) (*IpniAd, error) {
 				return nil, xerrors.Errorf("failed to get raw size: %w", err)
 			}
 			log.Warnw("raw_size missing, using piece cid v1", "piece_cid", pi.PieceCID)
-		} else if rawSize >= 127 {
+		} else if rawSize > 0 {
 			pcid2, err = commcid.PieceCidV2FromV1(pi.PieceCID, rawSize)
 			if err != nil {
 				log.Warnw("failed to generate piece cid v2, using piece cid v1", "piece_cid", pi.PieceCID, "raw_size", rawSize, "err", err)

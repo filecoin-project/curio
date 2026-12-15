@@ -40,8 +40,8 @@ const MAX_PADDED_PIECE_SIZE = abi.PaddedPieceSize(64 << 30)
 const PIECE_UPLOAD_CLAIM_TTL = 3 * time.Hour
 
 var (
-	// 127
-	PieceSizeMinLimit = abi.PaddedPieceSize(128).Unpadded()
+	// FRC-0069 zero-pads pieces shorter than 127 bytes, so any non-empty piece is accepted
+	PieceSizeMinLimit = abi.UnpaddedPieceSize(1)
 	// 68182605824
 	PieceSizeMaxLimit = MAX_PADDED_PIECE_SIZE.Unpadded()
 )

@@ -179,7 +179,7 @@ func (a *WebRPC) GetMK12DealPipelines(ctx context.Context, limit int, offset int
 		}
 		s.Miner = addr.String()
 		s.PieceCidV2 = s.PieceCid
-		if s.RawSize.Valid && s.RawSize.Int64 >= 127 {
+		if s.RawSize.Valid && s.RawSize.Int64 > 0 {
 			pcid, err := cid.Parse(s.PieceCid)
 			if err != nil {
 				return nil, xerrors.Errorf("failed to parse v1 piece CID: %w", err)
@@ -356,7 +356,7 @@ func (a *WebRPC) StorageDealInfo(ctx context.Context, deal string) (*StorageDeal
 	d.Miner = addr.String()
 
 	d.PieceCidV2 = d.PieceCid
-	if d.RawSize.Valid && d.RawSize.Int64 >= 127 {
+	if d.RawSize.Valid && d.RawSize.Int64 > 0 {
 		pcid, err := cid.Parse(d.PieceCid)
 		if err != nil {
 			return &StorageDealSummary{}, xerrors.Errorf("failed to parse piece CID: %w", err)
@@ -419,7 +419,7 @@ func (a *WebRPC) MK12StorageDealList(ctx context.Context, limit int, offset int)
 
 		// Find PieceCidV2 only of rawSize is present
 		// It will be absent only for Offline deals (mk12, mk12-ddo), waiting for data
-		if mk12Summaries[i].RawSize.Valid && mk12Summaries[i].RawSize.Int64 >= 127 {
+		if mk12Summaries[i].RawSize.Valid && mk12Summaries[i].RawSize.Int64 > 0 {
 			pcid, err := cid.Parse(mk12Summaries[i].PieceCidV1)
 			if err != nil {
 				return nil, xerrors.Errorf("failed to parse v1 piece CID: %w", err)
@@ -601,7 +601,7 @@ func (a *WebRPC) MK12DDOStorageDealList(ctx context.Context, limit int, offset i
 		}
 		deal.Miner = miner.String()
 		deal.PieceCidV2 = deal.PieceCidV1
-		if deal.RawSize.Valid && deal.RawSize.Int64 >= 127 {
+		if deal.RawSize.Valid && deal.RawSize.Int64 > 0 {
 			pieceCID, err := cid.Parse(deal.PieceCidV1)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse v1 piece CID: %w", err)
@@ -981,9 +981,9 @@ func (a *WebRPC) PieceDealDetail(ctx context.Context, pieceCid string) (*PieceDe
 			RawSize uint64 `db:"raw_size"`
 		}
 		err = a.Deps.DB.Select(ctx, &sizes, `
-			SELECT piece_raw_size AS raw_size FROM parked_pieces WHERE piece_cid = $1 AND piece_raw_size >= 127
+			SELECT piece_raw_size AS raw_size FROM parked_pieces WHERE piece_cid = $1 AND piece_raw_size > 0
 			UNION
-			SELECT raw_size FROM market_piece_deal WHERE piece_cid = $1 AND raw_size >= 127
+			SELECT raw_size FROM market_piece_deal WHERE piece_cid = $1 AND raw_size > 0
 		`, pcid1.String())
 		if err != nil {
 			return nil, xerrors.Errorf("failed to get piece raw sizes: %w", err)
