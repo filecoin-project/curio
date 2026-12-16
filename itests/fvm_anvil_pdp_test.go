@@ -76,25 +76,29 @@ import (
 // in-process Curio PDP node through provider registration, a public piece, a
 // read-restricted piece, proving, and download.
 //
-// The chain scenario is skipped unless CURIO_FVM_ANVIL_ITEST=1. CI compiles this
-// file and runs TestFWSSExtraDataRoundTrip. A set flag with a missing tool fails
-// the test instead of skipping.
+// The scenario always runs. A missing tool or checkout fails the test.
+// scripts/ci/install-fvm-anvil-pdp.sh installs the pinned binaries and checkouts.
 //
-//	CURIO_FVM_ANVIL_ITEST=1 \
 //	FVM_ANVIL=/path/to/fvm-anvil \
 //	FVM_ANVIL_SRC=/path/to/fvm-anvil \
+//	FVM_ANVIL_ACTOR_BUNDLE=/path/to/builtin-actors-mainnet.car \
 //	FILECOIN_SERVICES_CONTRACTS=/path/to/service_contracts \
-//	go test -tags='debug,fvm,nosupraseal' -timeout 45m -count=1 -v \
+//	go test -tags='debug,fvm,nosupraseal' -timeout 90m -count=1 -v \
 //	  ./itests/fvm_anvil_pdp_test.go -run 'TestFVMAnvilPDP|TestFWSSExtraDataRoundTrip'
 //
 // FVM_ANVIL_SRC is the fvm-anvil checkout (tests/curio/deploy_fwss.py).
 // FILECOIN_SERVICES_CONTRACTS is the service_contracts directory deploy_fwss.py
-// builds. Both must be git checkouts. forge, cast, python3, make, and git must
-// be on PATH. The itest database is the shared template on 127.0.0.1:5432
+// builds. Both must be git checkouts. forge, cast, evm, python3, make, and git
+// must be on PATH. The itest database is the shared template on 127.0.0.1:5432
 // (database, user, and password yugabyte).
 func TestFVMAnvilPDP(t *testing.T) {
-	if os.Getenv("CURIO_FVM_ANVIL_ITEST") != "1" {
-		t.Skip("set CURIO_FVM_ANVIL_ITEST=1 to run the fvm-anvil PDP scenario")
+	started := time.Now()
+	phase := started
+	logPhase := func(name string) {
+		t.Helper()
+		now := time.Now()
+		t.Logf("phase %s: %s (total %s)", name, now.Sub(phase).Round(time.Millisecond), now.Sub(started).Round(time.Millisecond))
+		phase = now
 	}
 	for _, level := range []string{"pdpv0", "pdp", "curio/chainsched", "message"} {
 		_ = logging.SetLogLevel(level, "info")
@@ -113,14 +117,15 @@ func TestFVMAnvilPDP(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(contracts, "foundry.toml")); err != nil {
 		t.Fatalf("FILECOIN_SERVICES_CONTRACTS %s has no foundry.toml", contracts)
 	}
-	for _, tool := range []string{"python3", "forge", "cast", "make", "git"} {
+	for _, tool := range []string{"python3", "forge", "cast", "evm", "make", "git"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			t.Fatalf("CURIO_FVM_ANVIL_ITEST=1 but %s is not on PATH", tool)
+			t.Fatalf("%s is not on PATH", tool)
 		}
 	}
 
 	work := t.TempDir()
 	rpcBase, priv := startAnvil(t, ctx, bin, work)
+	logPhase("anvil")
 	rpc := withRPCV1(rpcBase)
 	eth, err := ethclient.Dial(rpc)
 	require.NoError(t, err)
@@ -128,6 +133,7 @@ func TestFVMAnvilPDP(t *testing.T) {
 	wrapped := &ethchain.ChainErrorWrap{EthClient: eth}
 
 	manifest := deployFWSS(t, ctx, script, rpc, priv, contracts, work)
+	logPhase("deploy")
 	contract.SetAddresses(contract.Addresses{
 		PDPVerifier:     common.HexToAddress(manifest.Contracts.PDP),
 		FWSService:      common.HexToAddress(manifest.Contracts.FWSS),
@@ -168,6 +174,7 @@ func TestFVMAnvilPDP(t *testing.T) {
 		PaymentTokenAddress:      token,
 	}, nil))
 	waitRegistered(t, ctx, wrapped, from)
+	logPhase("register")
 
 	chainAPI := dialFilecoin(t, ctx, rpc)
 	node := startPDPNode(t, ctx, db, wrapped, chainAPI, httpLn)
@@ -190,9 +197,12 @@ func TestFVMAnvilPDP(t *testing.T) {
 	assertPublicDownload(t, node.URL, publicV1, publicRaw)
 	assertPrivateHidden(t, node.URL, privateV1, privateV2)
 	assertPrivateDownload(t, node.URL, ownerKey, privateV2, privateRaw, chainID)
+	logPhase("upload-download")
 
 	waitPiecesReady(t, ctx, db, chainAPI, publicID, privateID)
+	logPhase("pieces-ready")
 	waitProved(t, ctx, db, wrapped, chainAPI)
+	logPhase("proved")
 }
 
 // TestFWSSExtraDataRoundTrip checks the EIP-712 payload the chain scenario signs.
@@ -248,7 +258,7 @@ func anvilBinary(t *testing.T) string {
 	}
 	p, err := exec.LookPath("fvm-anvil")
 	if err != nil {
-		t.Fatal("CURIO_FVM_ANVIL_ITEST=1 but fvm-anvil is not on PATH and FVM_ANVIL is unset")
+		t.Fatal("fvm-anvil is not on PATH and FVM_ANVIL is unset")
 	}
 	return p
 }
@@ -257,7 +267,7 @@ func requireDirEnv(t *testing.T, name string) string {
 	t.Helper()
 	p := os.Getenv(name)
 	if p == "" {
-		t.Fatalf("CURIO_FVM_ANVIL_ITEST=1 but %s is unset", name)
+		t.Fatalf("%s is unset", name)
 	}
 	info, err := os.Stat(p)
 	if err != nil || !info.IsDir() {
@@ -279,7 +289,7 @@ func startAnvil(t *testing.T, ctx context.Context, bin, work string) (rpcURL, pr
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = logf.Close() })
 
-	cmd := exec.CommandContext(ctx, bin,
+	args := []string{
 		"--host", "127.0.0.1",
 		"--port", fmt.Sprint(port),
 		"--chain-id", "31415926",
@@ -288,7 +298,11 @@ func startAnvil(t *testing.T, ctx context.Context, bin, work string) (rpcURL, pr
 		"--block-time", "1",
 		"--mixed-mining",
 		"--config-out", cfgPath,
-	)
+	}
+	if bundle := os.Getenv("FVM_ANVIL_ACTOR_BUNDLE"); bundle != "" {
+		args = append(args, "--actor-bundle", bundle)
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	require.NoError(t, cmd.Start())
