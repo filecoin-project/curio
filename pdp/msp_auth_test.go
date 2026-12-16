@@ -178,26 +178,33 @@ func TestMSPVerify(t *testing.T) {
 		mspID := mspTestAddMSP(t, db, issuer, true, false)
 		key := mspTestAddKey(t, db, mspID, "key-1")
 		now := float64(mspTestNow.Unix())
+		fractional := NewMSPVerifier(db, mspTestAudience)
+		fractional.now = func() time.Time { return mspTestNow.Add(500 * time.Millisecond) }
 		for _, tc := range []struct {
-			name    string
-			nbf     any
-			wantErr bool
+			name     string
+			verifier *MSPVerifier
+			nbf      any
+			reason   string
 		}{
-			{"within skew", now + 29.9, false},
-			{"exactly at skew", now + 30, false},
-			{"past skew", now + 30.1, true},
-			{"null", nil, true},
-			{"string", "1800000000", true},
+			{"within skew", v, now + 29.9, ""},
+			{"exactly at skew", v, now + 30, ""},
+			{"past skew", v, now + 30.1, "credential is not yet valid"},
+			{"fractional clock within skew", fractional, 1_800_000_030.4, ""},
+			{"fractional clock exactly at skew", fractional, 1_800_000_030.5, ""},
+			{"fractional clock past skew", fractional, 1_800_000_030.6, "credential is not yet valid"},
+			{"null", fractional, nil, "not-before time is not valid"},
+			{"string", fractional, "1800000000", "not-before time is not valid"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				tok := mspTestBaseline(issuer, "key-1", key)
 				tok.claims["nbf"] = tc.nbf
-				_, err := tok.verify(t, v)
-				if tc.wantErr {
-					require.ErrorIs(t, err, ErrMSPUnauthenticated)
-				} else {
+				_, err := tok.verify(t, tc.verifier)
+				if tc.reason == "" {
 					require.NoError(t, err)
+					return
 				}
+				require.ErrorIs(t, err, ErrMSPUnauthenticated)
+				require.ErrorContains(t, err, tc.reason)
 			})
 		}
 	})
@@ -453,6 +460,11 @@ func TestParseMSPJWK(t *testing.T) {
 		jwk(map[string]any{"alg": "EdDSA", "use": "sig"}),
 		jwk(map[string]any{"alg": ""}),
 		`{"kty":"OKP","crv":"Ed25519","kid":"key-1","alg":null,"x":"` + x + `"}`,
+		`{"kty":"OKP","crv":"Ed25519","kid":"key-1","KID":"other","x":"` + x + `"}`,
+		`{"kty":"OKP","crv":"Ed25519","KID":"other","kid":"key-1","x":"` + x + `"}`,
+		`{"kty":"OKP","crv":"Ed25519","kid":"key-1","x":"` + x + `","X":"other","alg":"EdDSA","ALG":"ES256"}`,
+		jwk(map[string]any{"ALG": "ES256"}),
+		`{"kty":"OKP","crv":"Ed25519","kid":"key-1","alg":1,"alg":null,"x":"` + x + `"}`,
 	}
 	for _, raw := range accepted {
 		kid, alg, got, err := ParseMSPJWK(raw)
@@ -463,14 +475,23 @@ func TestParseMSPJWK(t *testing.T) {
 	}
 
 	seed := base64.RawURLEncoding.EncodeToString(priv.Seed())
+	// Go's edwards25519.TestInvalidEncodings point in base64url.
+	const invalidPoint = "7________________________________________38"
 	rejected := map[string]struct{ raw, reason string }{
 		"private key":       {jwk(map[string]any{"d": seed}), "private key"},
 		"null private key":  {`{"kty":"OKP","crv":"Ed25519","kid":"key-1","d":null,"x":"` + x + `"}`, "private key"},
+		"uppercase D":       {`{"kty":"OKP","crv":"Ed25519","kid":"key-1","D":null,"x":"` + x + `"}`, "private key"},
+		"uppercase KTY":     {jwk(map[string]any{"kty": nil, "KTY": "OKP"}), "Ed25519 key"},
+		"uppercase CRV":     {jwk(map[string]any{"crv": nil, "CRV": "Ed25519"}), "Ed25519 key"},
+		"uppercase KID":     {jwk(map[string]any{"kid": nil, "KID": "key-1"}), "key ID"},
+		"uppercase X":       {jwk(map[string]any{"x": nil, "X": x}), "32 bytes"},
+		"non-string alg":    {jwk(map[string]any{"alg": 1}), "not a JSON Web Key"},
 		"another key type":  {jwk(map[string]any{"kty": "EC"}), "Ed25519 key"},
 		"another curve":     {jwk(map[string]any{"crv": "X25519"}), "Ed25519 key"},
 		"another algorithm": {jwk(map[string]any{"alg": "ES256"}), "EdDSA algorithm"},
 		"no key ID":         {jwk(map[string]any{"kid": nil}), "key ID"},
 		"short key":         {jwk(map[string]any{"x": base64.RawURLEncoding.EncodeToString(pub[:16])}), "32 bytes"},
+		"invalid point":     {jwk(map[string]any{"x": invalidPoint}), "invalid Ed25519 public key"},
 		"all-zero key":      {jwk(map[string]any{"x": base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize))}), "weak key"},
 		"not JSON":          {"-----BEGIN PUBLIC KEY-----", "not a JSON Web Key"},
 	}

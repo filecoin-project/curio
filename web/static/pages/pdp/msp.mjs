@@ -3,12 +3,27 @@ import RPCCall from '/lib/jsonrpc.mjs';
 import '/lib/clipboard-copy.mjs';
 import '/lib/cu-wallet-display.mjs';
 
+const inputErrors = new Map([
+    ['issuer cannot be empty', 'Enter an issuer.'],
+    ['an MSP with this issuer already exists', 'An MSP with this issuer already exists.'],
+    ['the key is not a JSON Web Key', 'Paste a valid JSON Web Key.'],
+    ['the key contains a private key; register the public key only', 'Paste the public key only.'],
+    ['the key must be an Ed25519 key (kty OKP, crv Ed25519)', 'Paste an Ed25519 public key.'],
+    ['the key must be for the EdDSA algorithm', 'Use a key for the EdDSA algorithm.'],
+    ['the key needs a key ID (kid)', 'Enter a key ID (kid).'],
+    ['the public key (x) must be 32 bytes in base64url', 'The public key (x) must encode 32 bytes in base64url.'],
+    ['the public key is a known weak key; ask the MSP for its real public key', 'This key is weak. Ask the MSP for a different public key.'],
+    ['invalid Ed25519 public key', 'Invalid Ed25519 public key. Check the key with the MSP.'],
+    ['this MSP already has a key with that key ID; a key ID cannot be registered twice', 'This MSP has already used this key ID.'],
+    ['this MSP already has this public key under another key ID; a public key cannot be registered twice', 'This MSP has already registered this public key.'],
+]);
+
 customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElement {
     static properties = {
         audience: { type: String },
         msps: { type: Array },
         loading: { type: Boolean },
-        // True once the list has been read. Until then audience and msps are placeholders, not facts.
+        // Only a fresh list can be used for management actions.
         loaded: { type: Boolean },
         error: { type: String },
         // Open dialog: { kind: 'add-msp' | 'permissions' | 'add-key', msp, ...fields }.
@@ -19,17 +34,15 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
 
     static styles = css`
         :host { display: block; }
-        .modal-backdrop {
-          position: fixed; inset: 0; background: rgba(0,0,0,0.6);
-          display: flex; align-items: center; justify-content: center; z-index: 1050;
-        }
-        .modal-card {
+        dialog::backdrop { background: rgba(0,0,0,0.6); }
+        dialog {
+          padding: 0; border: 0;
           background: #1f1f1f; color: #fff; border-radius: .5rem; width: 40rem; max-width: 95vw;
           box-shadow: 0 1rem 3rem rgba(0,0,0,.3);
         }
-        .modal-header, .modal-footer { padding: 1rem 1.25rem; border-color: rgba(255,255,255,.1); }
-        .modal-header { border-bottom: 1px solid; }
-        .modal-footer { border-top: 1px solid; }
+        .modal-header, .modal-footer { padding: 1rem 1.25rem; }
+        .modal-header { border-bottom: 1px solid var(--color-border-subtle); }
+        .modal-footer { border-top: 1px solid var(--color-border-subtle); }
         .modal-body { padding: 1rem 1.25rem; }
         .close-btn { background: transparent; border: 0; color: #aaa; font-size: 1.5rem; line-height: 1; }
         .badge { font-size: .85rem; }
@@ -41,7 +54,7 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         super();
         this.audience = '';
         this.msps = [];
-        this.loading = true;
+        this.loading = false;
         this.loaded = false;
         this.error = '';
         this.dialog = null;
@@ -52,47 +65,73 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         this.load();
     }
 
-    async load() {
+    async load(failureMessage = 'Could not load the MSP list. Please try again.') {
+        if (this.loading) return;
+        this.loading = true;
+        this.loaded = false;
+        this.error = '';
         try {
             const res = await RPCCall('PDPMSPList', []);
             this.audience = res?.audience || '';
             this.msps = Array.isArray(res?.msps) ? res.msps : [];
             this.loaded = true;
-            this.error = '';
-        } catch (e) {
-            this.error = e?.message || 'Could not load the MSP list.';
+        } catch {
+            this.error = failureMessage;
         } finally {
             this.loading = false;
         }
     }
 
-    open(dialog) {
+    async open(dialog) {
         this.dialog = dialog;
         this.dialogError = '';
+        await this.updateComplete;
+        this.renderRoot.querySelector('dialog').showModal();
     }
 
     close() {
+        if (this.busy) return;
+        this.renderRoot.querySelector('dialog')?.close();
         this.dialog = null;
         this.dialogError = '';
+        this.backdropPressed = false;
+        if (!this.loaded) this.renderRoot.querySelector('h2').focus();
     }
 
-    // call runs one change, then reloads the list. A failure stays in the open dialog, or on the page when none is open.
+    handleDialogKeydown(e) {
+        if (e.key !== 'Tab') return;
+        const first = e.currentTarget.querySelector('.close-btn');
+        const last = e.currentTarget.querySelector('[type="submit"]');
+        if (e.target === (e.shiftKey ? first : last)) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+        }
+    }
+
     async call(method, params) {
+        if (this.busy || !this.loaded) return;
+        this.dialogError = '';
         this.busy = true;
         try {
             await RPCCall(method, params);
-            this.close();
-            await this.load();
         } catch (e) {
-            const message = e?.message || 'The change could not be saved.';
-            if (this.dialog) {
+            const message = inputErrors.get(e?.message);
+            if (this.dialog && message) {
                 this.dialogError = message;
             } else {
-                this.error = message;
+                this.error = 'Could not confirm whether the changes were saved. Reload the list before trying again.';
             }
         } finally {
             this.busy = false;
         }
+        if (this.dialogError) {
+            await this.updateComplete;
+            this.renderRoot.querySelector('dialog[open] [autofocus]')?.focus();
+            return;
+        }
+        this.loaded = false;
+        this.close();
+        if (!this.error) await this.load('Changes saved, but the MSP list could not be refreshed.');
     }
 
     submitAddMSP(e) {
@@ -163,11 +202,15 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
             <link rel="stylesheet" href="/ux/vendor/bootstrap.min.css">
             <link rel="stylesheet" href="/ux/main.css">
             <div class="container-fluid" style="min-width: 60em;">
-                <h2>Trusted MSPs</h2>
+                <h2 tabindex="-1">Trusted MSPs</h2>
                 <p class="text-muted">
                     A managed service provider (MSP) on this list can sign short-lived credentials for the operations you allow.
                 </p>
-                ${this.error ? html`<div class="alert alert-danger">${this.error}</div>` : ''}
+                ${this.error ? html`
+                    <div class="alert alert-danger" role="alert">
+                        ${this.error}
+                        <button class="btn btn-secondary btn-sm ms-2" @click=${() => this.load(this.error)}>Retry</button>
+                    </div>` : ''}
                 ${this.loading ? html`<div class="text-muted">Loading…</div>` : ''}
                 ${this.loaded ? html`
                     ${this.renderAudience()}
@@ -185,8 +228,8 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         if (!this.audience) {
             return html`
                 <div class="alert alert-warning">
-                    This node has no public domain name, so it cannot check MSP credentials.
-                    Set <code>HTTP.DomainName</code> in the configuration first.
+                    Could not determine the audience for MSP credentials.
+                    Check this node's public URL settings.
                 </div>`;
         }
         return html`
@@ -194,7 +237,6 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                 Audience for this provider: <code>${this.audience}</code>
                 <clipboard-copy .text=${this.audience}></clipboard-copy><br>
                 Each MSP must set this value as the audience of the credentials it issues to you.
-                It comes from this node's HTTP configuration.
             </div>`;
     }
 
@@ -290,8 +332,8 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         const dialogs = {
             'add-msp': { title: 'Add MSP', submit: this.submitAddMSP, action: 'Add', body: () => html`
                 <div class="mb-3">
-                    <label class="form-label">Issuer</label>
-                    <input class="form-control" type="text" required placeholder="https://msp.example.com"
+                    <label class="form-label" for="msp-issuer">Issuer</label>
+                    <input class="form-control" id="msp-issuer" type="text" autofocus required placeholder="https://msp.example.com"
                            .value=${d.issuer} @input=${(e) => { d.issuer = e.target.value; }}>
                     <div class="form-text text-muted">The issuer value this MSP puts in its credentials. Ask the MSP for it.</div>
                 </div>
@@ -300,8 +342,8 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                 this.renderPermissionInputs(d) },
             'add-key': { title: `Add key for ${d.msp?.issuer}`, submit: this.submitAddKey, action: 'Add key', body: () => html`
                 <div class="mb-3">
-                    <label class="form-label">Public key (JSON Web Key)</label>
-                    <textarea class="form-control" required spellcheck="false"
+                    <label class="form-label" for="msp-jwk">Public key (JSON Web Key)</label>
+                    <textarea class="form-control" id="msp-jwk" autofocus required spellcheck="false"
                               placeholder='{"kty":"OKP","crv":"Ed25519","kid":"key-1","x":"…"}'
                               .value=${d.jwk} @input=${(e) => { d.jwk = e.target.value; }}></textarea>
                     <div class="form-text text-muted">
@@ -312,24 +354,26 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         };
         const view = dialogs[d.kind];
         return html`
-            <div class="modal-backdrop"
-                 @mousedown=${(e) => { this.backdropPressed = e.target === e.currentTarget; }}
-                 @click=${(e) => { if (this.backdropPressed && e.target === e.currentTarget) this.close(); }}>
-                <form class="modal-card" @submit=${view.submit}>
+            <dialog aria-labelledby="msp-dialog-title" closedby=${this.busy ? 'none' : 'closerequest'}
+                    @keydown=${this.handleDialogKeydown}
+                    @cancel=${(e) => { e.preventDefault(); this.close(); }}
+                    @mousedown=${(e) => { this.backdropPressed = e.target === e.currentTarget; }}
+                    @click=${(e) => { if (this.backdropPressed && e.target === e.currentTarget) this.close(); }}>
+                <form @submit=${view.submit}>
                     <div class="modal-header justify-content-between">
-                        <h5 class="mb-0">${view.title}</h5>
-                        <button type="button" class="close-btn" @click=${this.close} aria-label="Close">&times;</button>
+                        <h5 id="msp-dialog-title" class="mb-0">${view.title}</h5>
+                        <button type="button" class="close-btn" ?disabled=${this.busy} @click=${this.close} aria-label="Close">&times;</button>
                     </div>
-                    <div class="modal-body">
-                        ${this.dialogError ? html`<div class="alert alert-danger">${this.dialogError}</div>` : ''}
+                    <fieldset class="modal-body" ?disabled=${this.busy}>
+                        ${this.dialogError ? html`<div class="alert alert-danger" role="alert">${this.dialogError}</div>` : ''}
                         ${view.body()}
-                    </div>
+                    </fieldset>
                     <div class="modal-footer gap-2">
-                        <button type="button" class="btn btn-secondary" @click=${this.close}>Cancel</button>
+                        <button type="button" class="btn btn-secondary" ?disabled=${this.busy} @click=${this.close}>Cancel</button>
                         <button type="submit" class="btn btn-primary" ?disabled=${this.busy}>${view.action}</button>
                     </div>
                 </form>
-            </div>
+            </dialog>
         `;
     }
 
@@ -337,7 +381,7 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         return html`
             <div class="mb-2 form-check">
                 <input class="form-check-input" type="checkbox" id="msp-witness-read"
-                       .checked=${d.witnessRead}
+                       .checked=${d.witnessRead} ?autofocus=${d.kind === 'permissions'}
                        @change=${(e) => { this.dialog = { ...d, witnessRead: e.target.checked, restrictedPieces: false }; }}>
                 <label class="form-check-label" for="msp-witness-read">Request piece inclusion proofs</label>
             </div>
@@ -347,7 +391,7 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                        @change=${(e) => { this.dialog = { ...d, restrictedPieces: e.target.checked }; }}>
                 <label class="form-check-label" for="msp-restricted-pieces">Include restricted pieces</label>
                 <div class="form-text text-muted">
-                    Lets this MSP get inclusion proofs for every restricted piece stored here, without a grant from the data owner.
+                    Authorizes inclusion proofs for all restricted pieces stored here without a grant from the data owner.
                 </div>
             </div>
         `;

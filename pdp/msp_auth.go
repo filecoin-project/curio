@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/drand/kyber/group/edwards25519"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/yugabyte/pgx/v5"
 	"golang.org/x/xerrors"
@@ -101,7 +102,6 @@ func (v *MSPVerifier) VerifyWitness(r *http.Request, pieceCID string) (MSPGrant,
 			rejectErr = mspReject("issuer and key ID are required")
 			return nil, rejectErr
 		}
-		// The database refuses a NUL byte in text, which would read as a failed lookup.
 		if strings.ContainsRune(iss, 0) || strings.ContainsRune(kid, 0) {
 			rejectErr = mspReject("issuer or key ID is not valid")
 			return nil, rejectErr
@@ -185,7 +185,8 @@ type mspKey struct {
 	revoked          bool
 }
 
-// lookupKey reads the allowlist entry for iss and kid. found is false when there is none.
+// lookupKey reads the allowlist entry for a nonempty issuer and key ID.
+// The caller must reject NUL bytes in both values before querying the database.
 func (v *MSPVerifier) lookupKey(ctx context.Context, iss, kid string) (key mspKey, found bool, err error) {
 	err = v.db.QueryRow(ctx, `
 		SELECT m.id, m.enabled, m.witness_read, m.witness_restricted_pieces, k.alg, k.public_key, k.revoked_at IS NOT NULL
@@ -202,6 +203,7 @@ func (v *MSPVerifier) lookupKey(ctx context.Context, iss, kid string) (key mspKe
 	return key, true, nil
 }
 
+// mspReject classifies a credential failure after the caller has ruled out server errors.
 func mspReject(reason string) error {
 	return fmt.Errorf("%w: %s", ErrMSPUnauthenticated, reason)
 }
@@ -229,37 +231,43 @@ func checkMSPExpiry(exp, now time.Time, maxTTL, skew time.Duration) error {
 // ParseMSPJWK reads an Ed25519 public key in JWK form and returns its key ID, algorithm and key.
 // A JWK that carries a private key is refused. Errors never quote the input.
 func ParseMSPJWK(raw string) (kid, alg string, pub ed25519.PublicKey, err error) {
-	var jwk struct {
-		Kty string          `json:"kty"`
-		Crv string          `json:"crv"`
-		Kid string          `json:"kid"`
-		Alg string          `json:"alg"`
-		X   string          `json:"x"`
-		D   json.RawMessage `json:"d"`
-	}
+	var jwk map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &jwk); err != nil {
 		return "", "", nil, xerrors.New("the key is not a JSON Web Key")
 	}
-	if len(jwk.D) > 0 {
+	if jwk["d"] != nil || jwk["D"] != nil {
 		return "", "", nil, xerrors.New("the key contains a private key; register the public key only")
 	}
-	if jwk.Kty != "OKP" || jwk.Crv != "Ed25519" {
+	var kty, crv, encodedKey string
+	for name, dst := range map[string]*string{
+		"kty": &kty, "crv": &crv, "kid": &kid, "alg": &alg, "x": &encodedKey,
+	} {
+		if value := jwk[name]; value != nil {
+			if err := json.Unmarshal(value, dst); err != nil {
+				return "", "", nil, xerrors.New("the key is not a JSON Web Key")
+			}
+		}
+	}
+	if kty != "OKP" || crv != "Ed25519" {
 		return "", "", nil, xerrors.New("the key must be an Ed25519 key (kty OKP, crv Ed25519)")
 	}
-	if jwk.Alg != "" && jwk.Alg != MSP_ALG_EDDSA {
+	if alg != "" && alg != MSP_ALG_EDDSA {
 		return "", "", nil, xerrors.New("the key must be for the EdDSA algorithm")
 	}
-	if jwk.Kid == "" {
+	if kid == "" {
 		return "", "", nil, xerrors.New("the key needs a key ID (kid)")
 	}
-	x, err := base64.RawURLEncoding.DecodeString(jwk.X)
+	x, err := base64.RawURLEncoding.DecodeString(encodedKey)
 	if err != nil || len(x) != ed25519.PublicKeySize {
 		return "", "", nil, xerrors.New("the public key (x) must be 32 bytes in base64url")
 	}
 	if mspWeakKey(x) {
 		return "", "", nil, xerrors.New("the public key is a known weak key; ask the MSP for its real public key")
 	}
-	return jwk.Kid, MSP_ALG_EDDSA, ed25519.PublicKey(x), nil
+	if err := new(edwards25519.Curve).Point().UnmarshalBinary(x); err != nil {
+		return "", "", nil, xerrors.New("invalid Ed25519 public key")
+	}
+	return kid, MSP_ALG_EDDSA, ed25519.PublicKey(x), nil
 }
 
 // mspWeakKeys are the Ed25519 public keys of small order, in hex with the sign bit cleared.

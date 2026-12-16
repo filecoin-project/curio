@@ -2,6 +2,7 @@ package webrpc
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -42,31 +43,46 @@ func (a *WebRPC) PDPMSPList(ctx context.Context) (PDPMSPListResult, error) {
 		out.Audience = pdp.MSPAudience(&a.Deps.Cfg.HTTP)
 	}
 
-	err := a.Deps.DB.Select(ctx, &out.MSPs, `
-		SELECT id, issuer, enabled, witness_read, witness_restricted_pieces, created_at
-		FROM pdp_msps ORDER BY issuer`)
-	if err != nil {
-		log.Errorf("PDPMSPList: reading MSPs: %v", err)
+	loadError := func(err error) (PDPMSPListResult, error) {
+		log.Errorf("PDPMSPList: reading MSPs and keys: %v", err)
 		return PDPMSPListResult{}, fmt.Errorf("failed to load the MSP list")
 	}
-	var keys []PDPMSPKey
-	err = a.Deps.DB.Select(ctx, &keys, `
-		SELECT id, msp_id, key_id, alg, created_at, revoked_at
-		FROM pdp_msp_keys ORDER BY created_at, id`)
+	rows, err := a.Deps.DB.Query(ctx, `
+		SELECT m.id, m.issuer, m.enabled, m.witness_read, m.witness_restricted_pieces, m.created_at,
+		       k.id, k.key_id, k.alg, k.created_at, k.revoked_at
+		FROM pdp_msps m
+		LEFT JOIN pdp_msp_keys k ON k.msp_id = m.id
+		ORDER BY m.issuer, m.id, k.created_at, k.id`)
 	if err != nil {
-		log.Errorf("PDPMSPList: reading MSP keys: %v", err)
-		return PDPMSPListResult{}, fmt.Errorf("failed to load the MSP list")
+		return loadError(err)
 	}
+	defer rows.Close()
 
-	byMSP := make(map[int64][]PDPMSPKey, len(out.MSPs))
-	for _, k := range keys {
-		byMSP[k.MSPID] = append(byMSP[k.MSPID], k)
-	}
-	for i := range out.MSPs {
-		out.MSPs[i].Keys = byMSP[out.MSPs[i].ID]
-		if out.MSPs[i].Keys == nil {
-			out.MSPs[i].Keys = []PDPMSPKey{}
+	var current *PDPMSP
+	for rows.Next() {
+		var m PDPMSP
+		var keyID sql.NullInt64
+		var kid, alg sql.NullString
+		var createdAt sql.NullTime
+		var revokedAt *time.Time
+		if err := rows.Scan(&m.ID, &m.Issuer, &m.Enabled, &m.WitnessRead, &m.WitnessRestrictedPieces, &m.CreatedAt,
+			&keyID, &kid, &alg, &createdAt, &revokedAt); err != nil {
+			return loadError(err)
 		}
+		if current == nil || current.ID != m.ID {
+			m.Keys = []PDPMSPKey{}
+			out.MSPs = append(out.MSPs, m)
+			current = &out.MSPs[len(out.MSPs)-1]
+		}
+		if keyID.Valid {
+			current.Keys = append(current.Keys, PDPMSPKey{
+				ID: keyID.Int64, MSPID: m.ID, KID: kid.String, Alg: alg.String,
+				CreatedAt: createdAt.Time, RevokedAt: revokedAt,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return loadError(err)
 	}
 	return out, nil
 }
