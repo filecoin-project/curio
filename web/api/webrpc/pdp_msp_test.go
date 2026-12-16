@@ -77,7 +77,7 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	list, err := rpc.PDPMSPList(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "https://sp.example.com", list.Audience)
-	require.Empty(t, list.MSPs)
+	require.Equal(t, []PDPMSP{}, list.MSPs)
 	verifier := pdp.NewMSPVerifier(db, list.Audience)
 	refused := func(k pdpMSPTestKey) error {
 		_, err := verifier.VerifyWitness(k.request(t, issuer, list.Audience), pdpMSPTestPiece)
@@ -101,10 +101,12 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.True(t, msp.Enabled)
 	require.True(t, msp.WitnessRead)
 	require.False(t, msp.WitnessRestrictedPieces)
-	require.Empty(t, msp.Keys)
+	require.Equal(t, []PDPMSPKey{}, msp.Keys)
 
 	oldKey := newPDPMSPTestKey(t, "key-old")
 	require.ErrorIs(t, refused(oldKey), pdp.ErrMSPUnauthenticated)
+	const invalidJWK = `{"kty":"OKP","crv":"Ed25519","kid":"key-old","x":"7________________________________________38"}`
+	require.EqualError(t, rpc.PDPMSPAddKey(ctx, msp.ID, invalidJWK), "invalid Ed25519 public key")
 	require.NoError(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk))
 	require.Equal(t, pdp.MSPGrant{MSPID: msp.ID, Issuer: issuer, RestrictedPieces: false}, accepted(oldKey))
 
@@ -133,21 +135,18 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &fields))
 	require.Equal(t, oldKey.kid, fields["kid"])
 	require.NotContains(t, fields, "key_id")
+	require.NotContains(t, fields, "msp_id")
 
 	require.NoError(t, rpc.PDPMSPRevokeKey(ctx, list.MSPs[0].Keys[0].ID))
 	require.ErrorContains(t, rpc.PDPMSPRevokeKey(ctx, list.MSPs[0].Keys[0].ID), "already revoked")
 	require.ErrorIs(t, refused(oldKey), pdp.ErrMSPUnauthenticated)
 	accepted(newKey)
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "key ID cannot be registered twice")
+	replacement := newPDPMSPTestKey(t, oldKey.kid)
+	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, replacement.jwk), "key ID cannot be registered twice")
 	relabelled := oldKey.withKID(t, "key-old-again")
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, relabelled.jwk), "public key cannot be registered twice")
 	require.ErrorIs(t, refused(relabelled), pdp.ErrMSPUnauthenticated)
-
-	list, err = rpc.PDPMSPList(ctx)
-	require.NoError(t, err)
-	require.Len(t, list.MSPs[0].Keys, 2)
-	require.NotNil(t, list.MSPs[0].Keys[0].RevokedAt)
-	require.Nil(t, list.MSPs[0].Keys[1].RevokedAt)
 
 	require.NoError(t, rpc.PDPMSPAdd(ctx, "https://other.example", false, true))
 	list, err = rpc.PDPMSPList(ctx)
@@ -157,6 +156,25 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.False(t, list.MSPs[1].WitnessRead)
 	require.False(t, list.MSPs[1].WitnessRestrictedPieces)
 	require.NoError(t, rpc.PDPMSPAddKey(ctx, list.MSPs[1].ID, newKey.jwk))
+
+	_, err = db.Exec(ctx, `UPDATE pdp_msp_keys SET created_at = $2 WHERE msp_id = $1`, msp.ID, msp.CreatedAt)
+	require.NoError(t, err)
+	list, err = rpc.PDPMSPList(ctx)
+	require.NoError(t, err)
+	require.Len(t, list.MSPs, 2)
+	require.Equal(t, msp.ID, list.MSPs[0].ID)
+	keys, otherKeys := list.MSPs[0].Keys, list.MSPs[1].Keys
+	require.Len(t, keys, 2)
+	require.Equal(t, keys[0].CreatedAt, keys[1].CreatedAt)
+	require.Less(t, keys[0].ID, keys[1].ID)
+	require.NotNil(t, keys[0].RevokedAt)
+	require.Nil(t, keys[1].RevokedAt)
+	require.Equal(t, msp.ID, keys[1].MSPID)
+	require.Equal(t, newKey.kid, keys[1].KID)
+	require.Len(t, otherKeys, 1)
+	require.Equal(t, list.MSPs[1].ID, otherKeys[0].MSPID)
+	require.Equal(t, newKey.kid, otherKeys[0].KID)
+	require.NotEqual(t, keys[1].ID, otherKeys[0].ID)
 
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, true, true))
 	require.True(t, accepted(newKey).RestrictedPieces)

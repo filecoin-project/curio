@@ -862,7 +862,9 @@ The server verifies the JWT token as follows:
 
 ### MSP Credentials
 
-An operator lists the managed service providers (MSPs) it trusts on the PDP page of the Curio UI, under "Trusted MSPs": each MSP's issuer, its Ed25519 public keys, and the operations it may perform. The MSP signs a short-lived JWT with its private key and sends it as `Authorization: Bearer <JWT>`. Curio holds public keys only.
+Operators configure trusted managed service providers (MSPs) under "Trusted MSPs" on the PDP page. Each entry specifies the issuer, Ed25519 public keys, and permissions.
+
+The MSP verifier expects a short-lived JWT in the `Authorization: Bearer <JWT>` header.
 
 **Header**
 
@@ -874,7 +876,7 @@ An operator lists the managed service providers (MSPs) it trusts on the PDP page
 
 - `iss`: the MSP's issuer, as registered.
 - `aud`: this provider's external address with its port, if any, and no path, for example `https://sp.example.com`. The UI shows the value. It must be a single string; a list is refused.
-- `exp`: expiry in seconds since the Unix epoch. Required. A credential is accepted until 30 seconds after `exp`, and `exp` may be at most 5 minutes 30 seconds ahead for `witness.read`.
+- `exp`: required Unix timestamp in seconds. Fractional seconds are discarded. The credential expires at `exp` + 30 seconds. For `witness.read`, `exp` may be at most 5 minutes 30 seconds ahead.
 - `nbf`: optional start time in seconds since the Unix epoch. Fractional seconds are allowed. Curio accepts a credential up to 30 seconds before this time to allow for clock skew.
 - `iat`: ignored.
 - `op`: the operation. `witness.read` requests inclusion proofs.
@@ -884,7 +886,7 @@ A credential is also refused when the MSP is disabled, the key is revoked, or th
 
 **Revocation**
 
-The list is read on every request. Revoking a key or disabling an MSP applies to the next request on every node and stays in effect after a restart. A revoked key cannot be registered again for the same MSP, and neither can its key ID.
+The verifier checks the allowlist on each key lookup. Revoking a key or disabling an MSP takes effect on the next lookup on every node and persists across restarts. A revoked key and its key ID cannot be registered again for the same MSP.
 
 ---
 
