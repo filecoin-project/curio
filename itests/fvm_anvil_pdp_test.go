@@ -78,6 +78,8 @@ import (
 //
 // The scenario always runs. A missing tool or checkout fails the test.
 // scripts/ci/install-fvm-anvil-pdp.sh installs the pinned binaries and checkouts.
+// It also points forge at a stamped out/ and cache directory so a later run
+// does not recompile unchanged FWSS sources.
 //
 //	FVM_ANVIL=/path/to/fvm-anvil \
 //	FVM_ANVIL_SRC=/path/to/fvm-anvil \

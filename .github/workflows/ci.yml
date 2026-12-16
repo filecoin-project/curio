@@ -284,10 +284,48 @@ jobs:
           make deps
         shell: bash
 
+      # prepare emits cache keys from the pinned checkouts. Restore runs before
+      # the build, and save runs after, because a single actions/cache step
+      # stores its path when that step finishes.
+      - name: Prepare fvm-anvil PDP checkouts
+        if: matrix.test-suite.name == 'test-itest-fvm-anvil-pdp'
+        id: anvil-prep
+        run: bash scripts/ci/install-fvm-anvil-pdp.sh prepare
+        shell: bash
+
+      - name: Restore fvm-anvil cargo target
+        if: matrix.test-suite.name == 'test-itest-fvm-anvil-pdp'
+        id: fvm-anvil-cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/curio-fvm-anvil-itest/src/fvm-anvil/target
+            ${{ runner.temp }}/curio-fvm-anvil-itest/cargo/registry
+            ${{ runner.temp }}/curio-fvm-anvil-itest/cargo/git
+          key: ${{ steps.anvil-prep.outputs.cargo-cache-key }}
+
+      - name: Restore FWSS forge cache
+        if: matrix.test-suite.name == 'test-itest-fvm-anvil-pdp'
+        id: fwss-forge-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/curio-fvm-anvil-itest/forge-cache
+          key: ${{ steps.anvil-prep.outputs.forge-cache-key }}
+
       - name: Install fvm-anvil PDP scenario tools
         if: matrix.test-suite.name == 'test-itest-fvm-anvil-pdp'
         run: bash scripts/ci/install-fvm-anvil-pdp.sh
         shell: bash
+
+      - name: Save fvm-anvil cargo target
+        if: success() && matrix.test-suite.name == 'test-itest-fvm-anvil-pdp' && steps.fvm-anvil-cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/curio-fvm-anvil-itest/src/fvm-anvil/target
+            ${{ runner.temp }}/curio-fvm-anvil-itest/cargo/registry
+            ${{ runner.temp }}/curio-fvm-anvil-itest/cargo/git
+          key: ${{ steps.anvil-prep.outputs.cargo-cache-key }}
 
       - name: Run tests with coverage
         env:
@@ -299,6 +337,13 @@ jobs:
             timeout=90m
           fi
           go test -v --tags="debug,fvm,nosupraseal" -timeout "$timeout" -coverprofile=coverage/${{ matrix.test-suite.name }}.out -covermode=atomic ${{ matrix.test-suite.target }}
+
+      - name: Save FWSS forge cache
+        if: success() && matrix.test-suite.name == 'test-itest-fvm-anvil-pdp' && steps.fwss-forge-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/curio-fvm-anvil-itest/forge-cache
+          key: ${{ steps.anvil-prep.outputs.forge-cache-key }}
 
       - name: Upload coverage artifact
         uses: actions/upload-artifact@v4
