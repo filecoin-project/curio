@@ -447,7 +447,9 @@ func (ee eventEmitter) EmitTaskCompleted(taskName string, success bool) {
 //
 // Returns nil on error so the scheduler preserves its existing in-memory state
 // and reservations rather than replacing them with an empty/partial snapshot.
-// Tasks beyond chokePoint per type are dropped to bound memory.
+// Tasks beyond chokePoint per type are dropped to bound memory. The rows are
+// read oldest first, so the dropped tasks are the newest: a type with more
+// than chokePoint tasks queued still runs its oldest task next.
 func (e *TaskEngine) pollAllTaskTypes() map[string][]task {
 	var rows []struct {
 		ID         TaskID    `db:"id"`
@@ -461,7 +463,9 @@ func (e *TaskEngine) pollAllTaskTypes() map[string][]task {
 		names[i] = h.Name
 	}
 	err := e.cfg.db.Select(context.Background(), &rows,
-		`SELECT id, name, update_time, posted_time, retries FROM harmony_task WHERE owner_id IS NULL AND name = ANY($1)`, names)
+		`SELECT id, name, update_time, posted_time, retries FROM harmony_task
+		WHERE owner_id IS NULL AND name = ANY($1)
+		ORDER BY posted_time, id`, names)
 	if err != nil {
 		log.Errorw("failed to poll tasks from db", "error", err)
 		return nil
