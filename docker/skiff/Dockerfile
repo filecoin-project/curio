@@ -44,7 +44,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 # The sparse clone's .git is a directory. The submodule checkout's .git is a
 # file, and BuildKit cannot replace a directory with a file during COPY.
-RUN rm -rf extern/filecoin-ffi
+RUN rm -rf extern/filecoin-ffi/.git
 
 COPY . .
 
