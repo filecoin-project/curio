@@ -227,7 +227,11 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                             <td>
                                 <div class="d-flex flex-wrap gap-2">
                                     <button class="btn btn-secondary btn-sm" ?disabled=${this.busy}
-                                            @click=${() => this.open({ kind: 'permissions', msp, witnessRead: msp.witness_read, restrictedPieces: msp.witness_restricted_pieces })}>
+                                            @click=${() => this.open({
+                                                kind: 'permissions', msp,
+                                                witnessRead: msp.witness_read,
+                                                restrictedPieces: msp.witness_read && msp.witness_restricted_pieces,
+                                            })}>
                                         Permissions
                                     </button>
                                     <button class="btn btn-secondary btn-sm" ?disabled=${this.busy}
@@ -333,16 +337,17 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         return html`
             <div class="mb-2 form-check">
                 <input class="form-check-input" type="checkbox" id="msp-witness-read"
-                       .checked=${d.witnessRead} @change=${(e) => { d.witnessRead = e.target.checked; }}>
+                       .checked=${d.witnessRead}
+                       @change=${(e) => { this.dialog = { ...d, witnessRead: e.target.checked, restrictedPieces: false }; }}>
                 <label class="form-check-label" for="msp-witness-read">Request piece inclusion proofs</label>
             </div>
-            <div class="mb-2 form-check">
+            <div class="mb-2 ms-4 form-check">
                 <input class="form-check-input" type="checkbox" id="msp-restricted-pieces"
-                       .checked=${d.restrictedPieces} @change=${(e) => { d.restrictedPieces = e.target.checked; }}>
+                       .checked=${d.restrictedPieces} ?disabled=${!d.witnessRead}
+                       @change=${(e) => { this.dialog = { ...d, restrictedPieces: e.target.checked }; }}>
                 <label class="form-check-label" for="msp-restricted-pieces">Include restricted pieces</label>
                 <div class="form-text text-muted">
                     Lets this MSP get inclusion proofs for every restricted piece stored here, without a grant from the data owner.
-                    It applies only together with the permission above.
                 </div>
             </div>
         `;

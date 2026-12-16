@@ -78,6 +78,7 @@ func (a *WebRPC) PDPMSPAdd(ctx context.Context, issuer string, witnessRead, rest
 		return fmt.Errorf("issuer cannot be empty")
 	}
 
+	restrictedPieces = witnessRead && restrictedPieces
 	n, err := a.Deps.DB.Exec(ctx, `
 		INSERT INTO pdp_msps (issuer, witness_read, witness_restricted_pieces) VALUES ($1, $2, $3)
 		ON CONFLICT (issuer) DO NOTHING`, issuer, witnessRead, restrictedPieces)
@@ -106,6 +107,7 @@ func (a *WebRPC) PDPMSPSetEnabled(ctx context.Context, id int64, enabled bool) e
 
 // PDPMSPSetPermissions replaces the operations an MSP may perform.
 func (a *WebRPC) PDPMSPSetPermissions(ctx context.Context, id int64, witnessRead, restrictedPieces bool) error {
+	restrictedPieces = witnessRead && restrictedPieces
 	n, err := a.Deps.DB.Exec(ctx, `
 		UPDATE pdp_msps SET witness_read = $2, witness_restricted_pieces = $3 WHERE id = $1`,
 		id, witnessRead, restrictedPieces)

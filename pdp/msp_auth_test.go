@@ -29,11 +29,11 @@ const (
 var mspTestNow = time.Unix(1_800_000_000, 0)
 
 type mspTestToken struct {
-	key    ed25519.PrivateKey
-	header map[string]any
-	claims map[string]any
-	res    MSPResource
-	tamper func(t *testing.T, signed string) string
+	key      ed25519.PrivateKey
+	header   map[string]any
+	claims   map[string]any
+	pieceCID string
+	tamper   func(t *testing.T, signed string) string
 }
 
 func mspTestBaseline(issuer, kid string, key ed25519.PrivateKey) mspTestToken {
@@ -47,7 +47,7 @@ func mspTestBaseline(issuer, kid string, key ed25519.PrivateKey) mspTestToken {
 			"op":       MSP_OP_WITNESS_READ,
 			"pieceCid": mspTestPiece,
 		},
-		res: MSPResource{PieceCID: mspTestPiece},
+		pieceCID: mspTestPiece,
 	}
 }
 
@@ -68,7 +68,7 @@ func (tok mspTestToken) sign(t *testing.T) string {
 
 func (tok mspTestToken) verify(t *testing.T, v *MSPVerifier) (MSPGrant, error) {
 	t.Helper()
-	return v.Verify(mspTestRequest(tok.sign(t)), MSP_OP_WITNESS_READ, tok.res)
+	return v.VerifyWitness(mspTestRequest(tok.sign(t)), tok.pieceCID)
 }
 
 func mspTestRequest(token string) *http.Request {
@@ -167,11 +167,39 @@ func TestMSPVerify(t *testing.T) {
 		_, err = mspTestBaseline(issuer, "key-2", second).verify(t, v)
 		require.NoError(t, err)
 
-		ignored := mspTestBaseline(issuer, "key-1", first)
-		ignored.claims["nbf"] = mspTestNow.Add(time.Hour).Unix()
-		ignored.claims["iat"] = mspTestNow.Add(time.Hour).Unix()
-		_, err = ignored.verify(t, v)
+		futureIAT := mspTestBaseline(issuer, "key-1", first)
+		futureIAT.claims["iat"] = mspTestNow.Add(time.Hour).Unix()
+		_, err = futureIAT.verify(t, v)
 		require.NoError(t, err)
+	})
+
+	t.Run("checks the optional not-before time", func(t *testing.T) {
+		const issuer = "https://nbf.msp.example"
+		mspID := mspTestAddMSP(t, db, issuer, true, false)
+		key := mspTestAddKey(t, db, mspID, "key-1")
+		now := float64(mspTestNow.Unix())
+		for _, tc := range []struct {
+			name    string
+			nbf     any
+			wantErr bool
+		}{
+			{"within skew", now + 29.9, false},
+			{"exactly at skew", now + 30, false},
+			{"past skew", now + 30.1, true},
+			{"null", nil, true},
+			{"string", "1800000000", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tok := mspTestBaseline(issuer, "key-1", key)
+				tok.claims["nbf"] = tc.nbf
+				_, err := tok.verify(t, v)
+				if tc.wantErr {
+					require.ErrorIs(t, err, ErrMSPUnauthenticated)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
 	})
 
 	t.Run("rejects a credential that fails any one check", func(t *testing.T) {
@@ -200,7 +228,7 @@ func TestMSPVerify(t *testing.T) {
 		}{
 			{"signed with a key that is not registered", func(tok *mspTestToken) { tok.key = unregistered }, "verification error"},
 			{"payload changed after signing", func(tok *mspTestToken) {
-				tok.res.PieceCID = mspTestOtherPiece
+				tok.pieceCID = mspTestOtherPiece
 				tok.tamper = func(t *testing.T, signed string) string {
 					forged := mspTestBaseline(issuer, "key-1", key)
 					forged.claims["pieceCid"] = mspTestOtherPiece
@@ -239,6 +267,7 @@ func TestMSPVerify(t *testing.T) {
 				tok.claims["exp"] = float64(mspTestNow.Add(-MSP_CLOCK_SKEW).Unix()) + 0.9
 			}, "expired"},
 			{"expires further ahead than allowed", func(tok *mspTestToken) { tok.claims["exp"] = mspTestNow.Add(time.Hour).Unix() }, "further ahead"},
+			{"operation missing", func(tok *mspTestToken) { delete(tok.claims, "op") }, "operation does not match"},
 			{"another operation", func(tok *mspTestToken) { tok.claims["op"] = "tus.create" }, "operation does not match"},
 			{"another piece", func(tok *mspTestToken) { tok.claims["pieceCid"] = mspTestOtherPiece }, "piece CID does not match"},
 			{"piece CID missing", func(tok *mspTestToken) { delete(tok.claims, "pieceCid") }, "piece CID does not match"},
@@ -254,7 +283,7 @@ func TestMSPVerify(t *testing.T) {
 		}
 
 		t.Run("no credential", func(t *testing.T) {
-			_, err := v.Verify(mspTestRequest(""), MSP_OP_WITNESS_READ, MSPResource{PieceCID: mspTestPiece})
+			_, err := v.VerifyWitness(mspTestRequest(""), mspTestPiece)
 			require.ErrorIs(t, err, ErrMSPUnauthenticated)
 			require.ErrorContains(t, err, "missing Authorization header")
 		})
@@ -277,12 +306,7 @@ func TestMSPVerify(t *testing.T) {
 		key := mspTestAddKey(t, db, mspID, "key-1")
 
 		tok := mspTestBaseline(issuer, "key-1", key)
-		tok.claims["op"] = "tus.create"
-		_, err := v.Verify(mspTestRequest(tok.sign(t)), "tus.create", tok.res)
-		requireMSPServerError(t, err)
-
-		tok = mspTestBaseline(issuer, "key-1", key)
-		_, err = v.Verify(mspTestRequest(tok.sign(t)), MSP_OP_WITNESS_READ, MSPResource{})
+		_, err := v.VerifyWitness(mspTestRequest(tok.sign(t)), "")
 		requireMSPServerError(t, err)
 
 		_, err = tok.verify(t, mspTestVerifier(db, ""))
@@ -297,7 +321,7 @@ func TestMSPVerify(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		tok := mspTestBaseline(issuer, "key-1", key)
-		_, err := v.Verify(mspTestRequest(tok.sign(t)).WithContext(ctx), MSP_OP_WITNESS_READ, tok.res)
+		_, err := v.VerifyWitness(mspTestRequest(tok.sign(t)).WithContext(ctx), tok.pieceCID)
 		requireMSPServerError(t, err)
 	})
 

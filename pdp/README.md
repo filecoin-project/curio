@@ -875,10 +875,10 @@ An operator lists the managed service providers (MSPs) it trusts on the PDP page
 - `iss`: the MSP's issuer, as registered.
 - `aud`: this provider's external address with its port, if any, and no path, for example `https://sp.example.com`. The UI shows the value. It must be a single string; a list is refused.
 - `exp`: expiry in seconds since the Unix epoch. Required. A credential is accepted until 30 seconds after `exp`, and `exp` may be at most 5 minutes 30 seconds ahead for `witness.read`.
+- `nbf`: optional start time in seconds since the Unix epoch. Fractional seconds are allowed. Curio accepts a credential up to 30 seconds before this time to allow for clock skew.
+- `iat`: ignored.
 - `op`: the operation. `witness.read` requests inclusion proofs.
 - `pieceCid`: for `witness.read`, the PieceCID v2 the request is for.
-
-`nbf` and `iat` are ignored.
 
 A credential is also refused when the MSP is disabled, the key is revoked, or the operator has not granted the operation.
 
