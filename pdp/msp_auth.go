@@ -22,16 +22,11 @@ import (
 )
 
 const (
-	MSP_OP_WITNESS_READ = "witness.read"
-	MSP_ALG_EDDSA       = "EdDSA"
-	MSP_CLOCK_SKEW      = 30 * time.Second
+	MSP_OP_WITNESS_READ      = "witness.read"
+	MSP_WITNESS_READ_MAX_TTL = 5 * time.Minute
+	MSP_ALG_EDDSA            = "EdDSA"
+	MSP_CLOCK_SKEW           = 30 * time.Second
 )
-
-// MSP_OP_MAX_TTL is how far ahead exp may be for each operation, not counting MSP_CLOCK_SKEW.
-// An operation that is not listed here cannot be verified.
-var MSP_OP_MAX_TTL = map[string]time.Duration{
-	MSP_OP_WITNESS_READ: 5 * time.Minute,
-}
 
 var (
 	// ErrMSPUnauthenticated means the request carries no acceptable MSP credential.
@@ -47,11 +42,6 @@ type MSPGrant struct {
 	MSPID            int64
 	Issuer           string
 	RestrictedPieces bool
-}
-
-// MSPResource is what a credential must be bound to for the requested operation.
-type MSPResource struct {
-	PieceCID string
 }
 
 // MSPVerifier checks MSP credentials against the allowlist in pdp_msps and pdp_msp_keys.
@@ -80,17 +70,13 @@ func MSPAudience(cfg *config.HTTPConfig) string {
 	return u.Scheme + "://" + u.Host
 }
 
-// Verify checks the request's bearer credential for op on res and returns the issuer's grant.
+// VerifyWitness checks the request's bearer credential for a witness read on pieceCID.
 // The error wraps ErrMSPUnauthenticated or ErrMSPForbidden; any other error is a server-side failure.
-func (v *MSPVerifier) Verify(r *http.Request, op string, res MSPResource) (MSPGrant, error) {
-	maxTTL, defined := MSP_OP_MAX_TTL[op]
-	if !defined {
-		return MSPGrant{}, xerrors.Errorf("MSP operation %q is not defined", op)
-	}
+func (v *MSPVerifier) VerifyWitness(r *http.Request, pieceCID string) (MSPGrant, error) {
 	if v.audience == "" {
 		return MSPGrant{}, xerrors.New("MSP audience is not configured")
 	}
-	if op == MSP_OP_WITNESS_READ && res.PieceCID == "" {
+	if pieceCID == "" {
 		return MSPGrant{}, xerrors.New("witness read needs a piece CID to bind the credential to")
 	}
 
@@ -161,20 +147,29 @@ func (v *MSPVerifier) Verify(r *http.Request, op string, res MSPResource) (MSPGr
 	if !ok {
 		return MSPGrant{}, mspReject("expiration is missing or not valid")
 	}
-	if err := checkMSPExpiry(exp, v.now(), maxTTL, MSP_CLOCK_SKEW); err != nil {
+	now := v.now()
+	if err := checkMSPExpiry(exp, now, MSP_WITNESS_READ_MAX_TTL, MSP_CLOCK_SKEW); err != nil {
 		return MSPGrant{}, mspReject(err.Error())
 	}
-	if got, _ := claims["op"].(string); got == "" || got != op {
-		return MSPGrant{}, mspReject("operation does not match")
-	}
-	if op == MSP_OP_WITNESS_READ {
-		if got, _ := claims["pieceCid"].(string); got == "" || got != res.PieceCID {
-			return MSPGrant{}, mspReject("piece CID does not match")
+	if rawNBF, present := claims["nbf"]; present {
+		nbf, ok := rawNBF.(float64)
+		if !ok {
+			return MSPGrant{}, mspReject("not-before time is not valid")
+		}
+		latest := now.Add(MSP_CLOCK_SKEW)
+		if nbf > float64(latest.Unix())+float64(latest.Nanosecond())/float64(time.Second) {
+			return MSPGrant{}, mspReject("credential is not yet valid")
 		}
 	}
+	if op, _ := claims["op"].(string); op != MSP_OP_WITNESS_READ {
+		return MSPGrant{}, mspReject("operation does not match")
+	}
+	if got, _ := claims["pieceCid"].(string); got != pieceCID {
+		return MSPGrant{}, mspReject("piece CID does not match")
+	}
 
-	if !key.allows(op) {
-		return MSPGrant{}, fmt.Errorf("%w: %s", ErrMSPForbidden, op)
+	if !key.witnessRead {
+		return MSPGrant{}, fmt.Errorf("%w: %s", ErrMSPForbidden, MSP_OP_WITNESS_READ)
 	}
 	iss, _ := claims["iss"].(string)
 	return MSPGrant{MSPID: key.mspID, Issuer: iss, RestrictedPieces: key.restrictedPieces}, nil
@@ -188,10 +183,6 @@ type mspKey struct {
 	alg              string
 	publicKey        []byte
 	revoked          bool
-}
-
-func (k mspKey) allows(op string) bool {
-	return op == MSP_OP_WITNESS_READ && k.witnessRead
 }
 
 // lookupKey reads the allowlist entry for iss and kid. found is false when there is none.

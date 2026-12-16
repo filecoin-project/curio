@@ -73,7 +73,6 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	rpc := &WebRPC{Deps: &deps.Deps{DB: db, Cfg: config.DefaultCurioConfig()}}
 
 	const issuer = "https://msp.example"
-	res := pdp.MSPResource{PieceCID: pdpMSPTestPiece}
 
 	list, err := rpc.PDPMSPList(ctx)
 	require.NoError(t, err)
@@ -81,11 +80,11 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.Empty(t, list.MSPs)
 	verifier := pdp.NewMSPVerifier(db, list.Audience)
 	refused := func(k pdpMSPTestKey) error {
-		_, err := verifier.Verify(k.request(t, issuer, list.Audience), pdp.MSP_OP_WITNESS_READ, res)
+		_, err := verifier.VerifyWitness(k.request(t, issuer, list.Audience), pdpMSPTestPiece)
 		return err
 	}
 	accepted := func(k pdpMSPTestKey) pdp.MSPGrant {
-		grant, err := verifier.Verify(k.request(t, issuer, list.Audience), pdp.MSP_OP_WITNESS_READ, res)
+		grant, err := verifier.VerifyWitness(k.request(t, issuer, list.Audience), pdpMSPTestPiece)
 		require.NoError(t, err)
 		return grant
 	}
@@ -150,16 +149,24 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.NotNil(t, list.MSPs[0].Keys[0].RevokedAt)
 	require.Nil(t, list.MSPs[0].Keys[1].RevokedAt)
 
-	require.NoError(t, rpc.PDPMSPAdd(ctx, "https://other.example", true, false))
+	require.NoError(t, rpc.PDPMSPAdd(ctx, "https://other.example", false, true))
 	list, err = rpc.PDPMSPList(ctx)
 	require.NoError(t, err)
+	require.Len(t, list.MSPs, 2)
 	require.Equal(t, "https://other.example", list.MSPs[1].Issuer)
+	require.False(t, list.MSPs[1].WitnessRead)
+	require.False(t, list.MSPs[1].WitnessRestrictedPieces)
 	require.NoError(t, rpc.PDPMSPAddKey(ctx, list.MSPs[1].ID, newKey.jwk))
 
-	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, false, true))
-	require.ErrorIs(t, refused(newKey), pdp.ErrMSPForbidden)
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, true, true))
 	require.True(t, accepted(newKey).RestrictedPieces)
+	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, false, true))
+	list, err = rpc.PDPMSPList(ctx)
+	require.NoError(t, err)
+	require.Equal(t, msp.ID, list.MSPs[0].ID)
+	require.False(t, list.MSPs[0].WitnessRead)
+	require.False(t, list.MSPs[0].WitnessRestrictedPieces)
+	require.ErrorIs(t, refused(newKey), pdp.ErrMSPForbidden)
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, true, false))
 	require.False(t, accepted(newKey).RestrictedPieces)
 	require.ErrorContains(t, rpc.PDPMSPSetPermissions(ctx, msp.ID+1000, true, true), "MSP not found")
