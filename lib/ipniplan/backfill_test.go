@@ -1,0 +1,240 @@
+package ipniplan
+
+import (
+	"testing"
+
+	"github.com/ipfs/go-cid"
+	"github.com/stretchr/testify/require"
+
+	commcid "github.com/filecoin-project/go-fil-commcid"
+
+	"github.com/filecoin-project/curio/market/ipni/types"
+)
+
+const testProvider = "test-provider"
+
+// provider registers the PDP IPNI provider the live ads belong to.
+func (f *optInFixture) provider() {
+	f.t.Helper()
+	_, err := f.db.Exec(f.ctx, `INSERT INTO ipni_peerid (priv_key, peer_id, sp_id) VALUES ('\x01', $1, $2)`, testProvider, PDP_IPNI_SP_ID)
+	require.NoError(f.t, err)
+}
+
+// publish inserts one published ad for the piece context and returns its CID string.
+func (f *optInFixture) publish(pieceCID string, ctxID, md []byte, isRm bool) {
+	f.t.Helper()
+	f.nextLink++
+	_, err := f.db.Exec(f.ctx, `INSERT INTO ipni
+		(ad_cid, context_id, metadata, is_rm, provider, addresses, signature, entries, piece_cid, piece_size)
+		VALUES ($1, $2, $3, $4, $5, 'addr', '\x01', 'entries', $6, $7)`,
+		"ad-"+string(rune('a'+f.nextLink)), ctxID, md, isRm, testProvider, pieceCID, testPaddedSize)
+	require.NoError(f.t, err)
+}
+
+func (f *optInFixture) v2(pieceCID string) cid.Cid {
+	f.t.Helper()
+	v1, err := cid.Parse(pieceCID)
+	require.NoError(f.t, err)
+	pc, err := commcid.PieceCidV2FromV1(v1, testRawSize)
+	require.NoError(f.t, err)
+	return pc
+}
+
+func TestIntegration_BackfillRecordsLiveAdsWithoutHashSpace(t *testing.T) {
+	f := newOptInFixture(t)
+	f.provider()
+	f.dataSet(1, ptr(true))
+
+	// Indexed, opted in, and already advertised. The file is not placed, so a plan
+	// that came from the hash space would be empty.
+	piece := pieceCID(t, 1)
+	ref := f.ref(piece, true, false)
+	f.link(1, piece, ref)
+	pc := f.v2(piece)
+
+	payloadCtx, err := types.PayloadContextID(pc)
+	require.NoError(t, err)
+	pubPieceCtx, err := PublicPieceContextID(pc)
+	require.NoError(t, err)
+	removedCtx, err := PieceContextID(pc)
+	require.NoError(t, err)
+	f.publish(piece, payloadCtx, []byte("payload-md"), false)
+	f.publish(piece, pubPieceCtx, []byte("piece-md"), false)
+	f.publish(piece, removedCtx, []byte("old-md"), false)
+	f.publish(piece, removedCtx, []byte("old-md"), true) // a later removal
+
+	f.backfill()
+
+	got := f.state(ref)
+	require.NotZero(t, got.PlanEpoch)
+	require.False(t, got.NeedsIPNI, "everything recorded is already published")
+	require.False(t, got.NeedsIndexing)
+
+	ads, err := LoadAds(f.ctx, f.db, piece, testPaddedSize)
+	require.NoError(t, err)
+	byCtx := map[string]Ad{}
+	for _, ad := range ads {
+		byCtx[string(ad.ContextID)] = ad
+	}
+	require.Len(t, byCtx, 2, "the removed context is not planned")
+	require.Equal(t, Ad{ContextID: payloadCtx, Metadata: []byte("payload-md"), Slot: 0, EntriesKind: ENTRIES_PAYLOAD, Entries: []byte{}}, byCtx[string(payloadCtx)])
+	pub := byCtx[string(pubPieceCtx)]
+	require.Equal(t, SLOT_PUBLIC_PIECE, pub.Slot)
+	require.Equal(t, ENTRIES_EXPLICIT, pub.EntriesKind)
+	require.Equal(t, []byte("piece-md"), pub.Metadata)
+	require.Equal(t, []byte(pc.Hash()), pub.Entries)
+}
+
+func TestIntegration_BackfillFallsBackWhenLiveAdHasNoPlanForm(t *testing.T) {
+	f := newOptInFixture(t)
+	f.provider()
+	f.dataSet(1, ptr(true))
+
+	piece := pieceCID(t, 1)
+	f.placeOpen(piece)
+	ref := f.ref(piece, true, false)
+	f.link(1, piece, ref)
+	pc := f.v2(piece)
+
+	// A legacy encrypted payload ad: the plan table has no row for it.
+	legacy, err := (&types.PdpIpniContext{PieceCID: pc, Flags: types.PDP_IPNI_FLAG_PAYLOAD | types.PDP_IPNI_FLAG_ENCRYPTED}).Marshal()
+	require.NoError(t, err)
+	f.publish(piece, legacy, []byte("legacy-md"), false)
+
+	f.backfill()
+
+	got := f.state(ref)
+	require.NotZero(t, got.PlanEpoch)
+	require.True(t, got.NeedsIPNI, "the full sync queues the publisher")
+	require.Equal(t, map[int]int16{0: ENTRIES_PAYLOAD, SLOT_PUBLIC_PIECE: ENTRIES_EXPLICIT}, f.ads(piece))
+}
+
+func TestIntegration_BackfillPlacesOptedOutPiecesFromDataSets(t *testing.T) {
+	f := newOptInFixture(t)
+	f.provider()
+	f.dataSet(1, ptr(false))
+	f.dataSet(2, ptr(false))
+	f.secure(2)
+
+	// Nothing is placed in the hash space: the data sets say where the pieces go.
+	open := pieceCID(t, 1)
+	openRef := f.ref(open, true, false)
+	f.link(1, open, openRef)
+
+	secured := pieceCID(t, 2)
+	securedRef := f.ref(secured, true, false)
+	f.link(2, secured, securedRef)
+
+	both := pieceCID(t, 3)
+	bothRef := f.ref(both, true, false)
+	f.link(1, both, bothRef)
+	f.link(2, both, bothRef)
+
+	f.backfill()
+
+	for _, ref := range []int64{openRef, securedRef, bothRef} {
+		got := f.state(ref)
+		require.NotZero(t, got.PlanEpoch)
+		require.True(t, got.NeedsIPNI)
+		require.False(t, got.NeedsIndexing)
+	}
+	require.Equal(t, pieceOnlySlots, f.ads(open))
+	require.Equal(t, map[int]int16{SLOT_PRIVATE_PIECE: ENTRIES_EXPLICIT}, f.ads(secured))
+	require.Equal(t, map[int]int16{SLOT_PRIVATE_PIECE: ENTRIES_EXPLICIT, SLOT_PUBLIC_PIECE: ENTRIES_EXPLICIT}, f.ads(both))
+}
+
+func TestAdFromLiveRejectsForeignAndUnknownContexts(t *testing.T) {
+	pc, err := commcid.DataCommitmentToPieceCidv2(make([]byte, 32), testRawSize)
+	require.NoError(t, err)
+	other, err := commcid.DataCommitmentToPieceCidv2(append(make([]byte, 31), 1), testRawSize)
+	require.NoError(t, err)
+
+	ctx := func(piece cid.Cid, flags types.PdpIpniFlags) []byte {
+		b, err := (&types.PdpIpniContext{PieceCID: piece, Flags: flags}).Marshal()
+		require.NoError(t, err)
+		return b
+	}
+	_, ok := adFromLive(pc, ctx(pc, types.PDP_IPNI_FLAG_PAYLOAD), nil)
+	require.True(t, ok)
+	_, ok = adFromLive(pc, ctx(other, types.PDP_IPNI_FLAG_PAYLOAD), nil)
+	require.False(t, ok, "another piece's context")
+	_, ok = adFromLive(pc, ctx(pc, contextBitRoot), nil)
+	require.False(t, ok, "a root ad has no recoverable entries")
+	_, ok = adFromLive(pc, ctx(pc, types.PDP_IPNI_FLAG_PAYLOAD|types.PDP_IPNI_FLAG_ENCRYPTED), nil)
+	require.False(t, ok, "a legacy encrypted payload ad")
+	_, ok = adFromLive(pc, []byte{0x01}, nil)
+	require.False(t, ok, "a malformed context")
+}
+
+func TestIntegration_BackfillSkipsFailedPiecesAndReportsIncomplete(t *testing.T) {
+	f := newOptInFixture(t)
+	f.dataSet(1, ptr(false))
+
+	good := pieceCID(t, 1)
+	goodRef := f.ref(good, true, false)
+	f.link(1, good, goodRef)
+
+	// A piece CID that cannot be parsed fails every attempt.
+	bad := "not-a-piece-cid"
+	badRef := f.ref(bad, true, false)
+	f.link(1, bad, badRef)
+
+	complete, err := RecordMissingIPNIPlans(f.ctx, f.db, f.hs)
+	require.NoError(t, err)
+	require.False(t, complete, "a piece that failed is still owed a plan")
+	require.NotZero(t, f.state(goodRef).PlanEpoch, "one failing piece does not hold up the others")
+	require.Zero(t, f.state(badRef).PlanEpoch)
+}
+
+func TestIntegration_BackfillLeavesOptedInAndPendingPiecesAlone(t *testing.T) {
+	f := newOptInFixture(t)
+	f.dataSet(1, ptr(false))
+	f.dataSet(2, ptr(true))
+
+	// Opted in and not indexed: the indexing task plans it.
+	in := pieceCID(t, 1)
+	inRef := f.ref(in, false, true)
+	f.link(2, in, inRef)
+
+	// Opted out, but also pending in a data set whose flag is not known yet.
+	pending := pieceCID(t, 2)
+	pendingRef := f.ref(pending, false, false)
+	f.link(1, pending, pendingRef)
+	_, err := f.db.Exec(f.ctx, `INSERT INTO pdp_data_set_piece_adds
+		(data_set, piece, add_message_hash, add_message_index, sub_piece, sub_piece_offset, sub_piece_size, pdp_pieceref)
+		VALUES (NULL, $1, 'pending-create', 0, $1, 0, 128, $2)`, pending, pendingRef)
+	require.NoError(t, err)
+
+	complete, err := RecordMissingIPNIPlans(f.ctx, f.db, f.hs)
+	require.NoError(t, err)
+	require.True(t, complete, "nothing selectable is left, and the rest are planned as they arrive")
+	require.Zero(t, f.state(inRef).PlanEpoch)
+	require.Zero(t, f.state(pendingRef).PlanEpoch)
+}
+
+func TestIntegration_PlanOptedOutDataSetPlansCreateAndAddPieces(t *testing.T) {
+	f := newOptInFixture(t)
+	f.dataSet(1, ptr(false))
+	f.dataSet(2, ptr(true))
+
+	// Create-and-add rows name no data set until it is created, then match on the create hash.
+	add := func(piece string, createHash string) int64 {
+		ref := f.ref(piece, false, false)
+		_, err := f.db.Exec(f.ctx, `INSERT INTO pdp_data_set_piece_adds
+			(data_set, piece, add_message_hash, add_message_index, sub_piece, sub_piece_offset, sub_piece_size, pdp_pieceref)
+			VALUES (NULL, $1, $2, 0, $1, 0, 128, $3)`, piece, createHash, ref)
+		require.NoError(t, err)
+		return ref
+	}
+	optedOut := add(pieceCID(t, 1), "create-b")
+	optedIn := add(pieceCID(t, 2), "create-c")
+
+	require.NoError(t, PlanOptedOutDataSet(f.ctx, f.db, 1))
+	require.NoError(t, PlanOptedOutDataSet(f.ctx, f.db, 2))
+
+	got := f.state(optedOut)
+	require.NotZero(t, got.PlanEpoch)
+	require.True(t, got.NeedsIPNI)
+	require.Equal(t, pieceOnlySlots, f.ads(pieceCID(t, 1)))
+	require.Zero(t, f.state(optedIn).PlanEpoch, "an opted-in piece waits for its index")
+}

@@ -2,6 +2,7 @@ package indexing
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/ipfs/go-cid"
@@ -105,6 +106,9 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 	var wrotePrivate bool
 	if inACL || unplacedRestricted {
 		wrotePrivate, err = P.ensurePrivateIndex(ctx, pcid2, task.ID)
+		if errors.Is(err, ErrPieceNotIndexable) {
+			return P.skipNotIndexable(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, err)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -170,6 +174,9 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 		}
 		// wait for AddIndex goroutine to finish cleanly
 		_ = eg.Wait()
+		if errors.Is(err, ErrPieceNotIndexable) {
+			return P.skipNotIndexable(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, err)
+		}
 		return false, xerrors.Errorf("indexing failed: %w", err)
 	}
 
@@ -234,6 +241,30 @@ func (P *PDPIndexingV0Task) ensurePrivateIndex(ctx context.Context, pcid2 cid.Ci
 		return false, xerrors.Errorf("adding private indexes (interrupted %t): %w", interrupted, err)
 	}
 	log.Infow("Private piece indexed", "piece_cid", pcid2, "id", refID, "blocks", blocks, "seconds", time.Since(startTime).Seconds())
+	return true, nil
+}
+
+// skipNotIndexable ends the indexing claim on a piece whose bytes are not an
+// error-free CAR and reports the task done. The piece still gets the IPNI ads
+// that name its piece CID, but no payload or root ads, which need the index.
+// It does not run the full plan sync, which would queue indexing a second time.
+// The caller owns taskID for that piecerefs row.
+func (P *PDPIndexingV0Task) skipNotIndexable(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string, rawSize uint64, padded abi.PaddedPieceSize, cause error) (bool, error) {
+	log.Debugw("Piece is not an error-free CAR, advertising its piece CID only", "piece_cid", pieceCID, "id", id, "error", cause)
+	// Plan first: a failure here retries this task with its claim intact.
+	if err := ipniplan.SyncPieceOnly(ctx, P.db, P.hs, pieceCID, int64(rawSize), int64(padded)); err != nil {
+		return false, xerrors.Errorf("skipping non-CAR piece: writing piece-only IPNI plan: %w", err)
+	}
+	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs
+		SET needs_indexing = FALSE,
+		    indexing_task_id = NULL
+		WHERE id = $1 AND indexing_task_id = $2`, id, taskID)
+	if err != nil {
+		return false, xerrors.Errorf("skipping non-CAR piece: updating pipeline: %w", err)
+	}
+	if n != 1 {
+		return false, xerrors.Errorf("skipping non-CAR piece: updated %d rows", n)
+	}
 	return true, nil
 }
 

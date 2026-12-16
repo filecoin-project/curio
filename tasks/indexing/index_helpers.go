@@ -157,7 +157,7 @@ func IndexCAR(r IndexReader, buffSize int, recs chan<- indexstore.Record, addFai
 func indexCAR(r IndexReader, buffSize int, recs chan<- indexstore.Record, addFail <-chan struct{}, recordOffset uint64) (uint64, int64, bool, error) {
 	blockReader, err := carv2.NewBlockReader(bufio.NewReaderSize(r, buffSize), carv2.ZeroLengthSectionAsEOF(true))
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("getting block reader over piece: %w", err)
+		return 0, 0, false, fmt.Errorf("getting block reader over piece: %w: %w", ErrPieceNotIndexable, err)
 	}
 
 	var blocks int64
@@ -170,7 +170,7 @@ func indexCAR(r IndexReader, buffSize int, recs chan<- indexstore.Record, addFai
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return 0, blocks, interrupted, fmt.Errorf("generating index for piece: %w", err)
+			return 0, blocks, interrupted, fmt.Errorf("generating index for piece: %w: %w", ErrPieceNotIndexable, err)
 		}
 		if !head {
 			// Read the first block to know the header size
@@ -314,6 +314,11 @@ func IndexPDPv0(pieceCid cid.Cid,
 }
 
 var errNoDataSegmentIndex = errors.New("no data segment index")
+
+// ErrPieceNotIndexable marks a piece whose bytes are not an error-free CAR, either
+// as a whole or in an aggregate segment. Opening the piece, writing the index
+// store, and locating the data segment index fail with other errors.
+var ErrPieceNotIndexable = errors.New("piece is not an error-free CAR")
 
 // segmentIndexer contains the format-specific work for a validated data
 // segment. It returns the child piece CID to store in the aggregate index, the

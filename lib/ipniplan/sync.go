@@ -2,37 +2,58 @@ package ipniplan
 
 import (
 	"context"
+	"time"
 
 	"github.com/ipfs/go-cid"
 	"golang.org/x/xerrors"
-
-	commcid "github.com/filecoin-project/go-fil-commcid"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 	"github.com/filecoin-project/curio/lib/hashfolder"
 )
 
 // SyncFromCluster writes the IPNI ad plan from current hash-space membership.
-// No-op when the piece is not indexed yet. The caller has finished placing or
-// removing hash-space files for this piece (add-piece / remove-piece paths).
+// The caller has finished placing or removing hash-space files for this piece
+// (add-piece / remove-piece paths).
+//
+// A piece held only by data sets without withIPFSIndexing gets the ads that name
+// the piece CID and no payload or root ads, so nothing is indexed for it. Any
+// other piece gets its full plan once it is indexed, and is a no-op before that.
 func SyncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize int64) error {
+	return syncFromCluster(ctx, db, hs, pieceCID, rawSize, paddedSize, false)
+}
+
+// SyncPieceOnly writes the piece-CID-only plan for a piece whose bytes cannot be
+// indexed, such as an opted-in piece that is not an error-free CAR, and drops any
+// indexing still queued for it.
+func SyncPieceOnly(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize int64) error {
+	return syncFromCluster(ctx, db, hs, pieceCID, rawSize, paddedSize, true)
+}
+
+// syncFromCluster is SyncFromCluster. pieceOnly forces the piece-CID-only plan.
+func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize int64, pieceOnly bool) error {
 	if hs == nil || db == nil {
 		return nil
 	}
-	indexed, err := pieceIndexed(ctx, db, pieceCID)
+	if !pieceOnly {
+		optIn, err := pieceIndexOptIn(ctx, db, pieceCID)
+		if err != nil {
+			return err
+		}
+		pieceOnly = optIn == OPT_IN_NO
+	}
+	if !pieceOnly {
+		// Payload and root ads need the index, so wait for it.
+		indexed, err := pieceIndexed(ctx, db, pieceCID)
+		if err != nil {
+			return err
+		}
+		if !indexed {
+			return nil
+		}
+	}
+	pc, err := pieceCIDv2(pieceCID, rawSize)
 	if err != nil {
 		return err
-	}
-	if !indexed {
-		return nil
-	}
-	v1, err := cid.Parse(pieceCID)
-	if err != nil {
-		return xerrors.Errorf("parsing piece cid %s: %w", pieceCID, err)
-	}
-	pc, err := commcid.PieceCidV2FromV1(v1, uint64(rawSize))
-	if err != nil {
-		return xerrors.Errorf("piece cid v2 for %s: %w", pieceCID, err)
 	}
 	inOpen, err := hs.Public.HasFile(ctx, pc)
 	if err != nil {
@@ -41,6 +62,14 @@ func SyncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 	inACL, err := hs.ACL.HasFile(ctx, pc)
 	if err != nil {
 		return xerrors.Errorf("checking acl-pieces for IPNI plan of %s: %w", pc, err)
+	}
+	if pieceOnly {
+		return writePieceOnly(ctx, db, pieceCID, pc, paddedSize, inOpen, inACL)
+	}
+
+	recorded, err := LoadAds(ctx, db, pieceCID, paddedSize)
+	if err != nil {
+		return err
 	}
 	root := cid.Undef
 	if inACL {
@@ -53,13 +82,31 @@ func SyncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 	if err != nil {
 		return err
 	}
-	recorded, err := LoadAds(ctx, db, pieceCID, paddedSize)
+	needIndex := indexNeeded(inOpen, recorded, proposed)
+	_, err = ReplaceAds(ctx, db, pieceCID, paddedSize, proposed, needIndex, false)
+	return err
+}
+
+// writePieceOnly records the piece-CID-only plan for a placement and drops indexing
+// that no task has claimed. It reads no hash-space file.
+func writePieceOnly(ctx context.Context, db *harmonydb.DB, pieceCID string, pc cid.Cid, paddedSize int64, inOpen, inACL bool) error {
+	proposed, err := PlanPieceOnly(pc, inOpen, inACL)
 	if err != nil {
 		return err
 	}
-	needIndex := indexNeeded(inOpen, recorded, proposed)
-	if _, err := ReplaceAds(ctx, db, pieceCID, paddedSize, proposed, needIndex); err != nil {
+	if _, err := ReplaceAds(ctx, db, pieceCID, paddedSize, proposed, false, true); err != nil {
 		return err
+	}
+	return dropQueuedIndexing(ctx, db, pieceCID)
+}
+
+// dropQueuedIndexing clears indexing that no task has claimed for the piece.
+// A claimed ref keeps running; the plan no longer waits on it.
+func dropQueuedIndexing(ctx context.Context, db *harmonydb.DB, pieceCID string) error {
+	_, err := db.Exec(ctx, `UPDATE pdp_piecerefs SET needs_indexing = FALSE
+		WHERE piece_cid = $1 AND needs_indexing = TRUE AND indexing_task_id IS NULL`, pieceCID)
+	if err != nil {
+		return xerrors.Errorf("dropping queued indexing of %s: %w", pieceCID, err)
 	}
 	return nil
 }
@@ -89,34 +136,116 @@ func SyncPieceRef(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster,
 	return SyncFromCluster(ctx, db, hs, r.PieceCID, r.RawSize, r.PaddedSize)
 }
 
-// RecordMissingIPNIPlans writes IPNI plans for indexed piecerefs that still have
-// ipni_plan_epoch = 0. The IPNI / PDP side runs this; hash-space placement does not.
-func RecordMissingIPNIPlans(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster) error {
+const (
+	// BACKFILL_BATCH is how many unplanned pieces one backfill select returns.
+	BACKFILL_BATCH = 512
+	// BACKFILL_BUDGET bounds the time one backfill pass spends writing plans.
+	BACKFILL_BUDGET = 20 * time.Second
+	// RELEASE_BATCH bounds how many queued opted-out pieces one pass releases.
+	RELEASE_BATCH = 1000
+)
+
+// OptIn is the withIPFSIndexing state of a piece across the data sets that hold it.
+type OptIn int
+
+const (
+	// OPT_IN_UNRESOLVED means no data set holds the piece, or a holding data set has no ipfs_indexing value yet.
+	OPT_IN_UNRESOLVED OptIn = iota
+	// OPT_IN_YES means at least one holding data set has withIPFSIndexing.
+	OPT_IN_YES
+	// OPT_IN_NO means at least one data set holds the piece and every one lacks withIPFSIndexing.
+	OPT_IN_NO
+)
+
+// RecordMissingIPNIPlans writes IPNI plans for piecerefs that still have
+// ipni_plan_epoch = 0. It works from pieces the database links to a data set: indexed ones,
+// and pieces of data sets without withIPFSIndexing, which are never indexed and only
+// need their piece-CID ads. Pieces that opted in wait for their index, which plans them.
+// Most pieces are planned from the database alone; see backfillPiece.
+// It first reconciles opted-out pieces an earlier backfill queued for indexing, then
+// writes plans until BACKFILL_BUDGET is spent. A piece that fails is logged and left
+// for the next call.
+//
+// complete is true when nothing is left to plan or reconcile. The caller can then
+// stop calling: placement and indexing plan every piece from here on.
+func RecordMissingIPNIPlans(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster) (complete bool, err error) {
 	if hs == nil || db == nil {
-		return nil
+		return false, nil
 	}
-	var pieces []struct {
-		PieceCID   string `db:"piece_cid"`
-		RawSize    int64  `db:"piece_raw_size"`
-		PaddedSize int64  `db:"piece_padded_size"`
-	}
-	err := db.Select(ctx, &pieces, `SELECT DISTINCT pr.piece_cid, pp.piece_raw_size, pp.piece_padded_size
-		FROM pdp_piecerefs pr
-		JOIN parked_piece_refs ppr ON ppr.ref_id = pr.piece_ref
-		JOIN parked_pieces pp ON pp.id = ppr.piece_id
-		WHERE pr.indexed_at IS NOT NULL
-		  AND pr.ipni_plan_epoch = 0
-		ORDER BY pr.piece_cid
-		LIMIT 32`)
-	if err != nil {
-		return xerrors.Errorf("listing piecerefs without an IPNI plan: %w", err)
-	}
-	for _, p := range pieces {
-		if err := SyncFromCluster(ctx, db, hs, p.PieceCID, p.RawSize, p.PaddedSize); err != nil {
-			return err
+	deadline := time.Now().Add(BACKFILL_BUDGET)
+
+	for time.Now().Before(deadline) {
+		n, err := releaseOptedOutIndexing(ctx, db, RELEASE_BATCH)
+		if err != nil {
+			return false, err
+		}
+		if n == 0 {
+			break
 		}
 	}
-	return nil
+
+	tried := map[string]struct{}{}
+	failed := false
+	for time.Now().Before(deadline) {
+		var pieces []struct {
+			PieceCID   string `db:"piece_cid"`
+			RawSize    int64  `db:"piece_raw_size"`
+			PaddedSize int64  `db:"piece_padded_size"`
+		}
+		// A data set that opted out never indexes, unless another data set holding
+		// the piece did opt in. That piece waits for its index like any opted-in one.
+		// So does a piece with a pending add, whose data set is not known yet.
+		err := db.Select(ctx, &pieces, `SELECT DISTINCT pr.piece_cid, pp.piece_raw_size, pp.piece_padded_size
+			FROM pdp_piecerefs pr
+			JOIN pdp_data_set_pieces dsp ON dsp.pdp_pieceref = pr.id
+			JOIN pdp_data_sets ds ON ds.id = dsp.data_set
+			JOIN parked_piece_refs ppr ON ppr.ref_id = pr.piece_ref
+			JOIN parked_pieces pp ON pp.id = ppr.piece_id
+			WHERE pr.ipni_plan_epoch = 0
+			  AND (pr.indexed_at IS NOT NULL
+			       OR (ds.ipfs_indexing IS FALSE
+			           AND NOT EXISTS (
+			               SELECT 1 FROM pdp_piecerefs r2
+			               JOIN pdp_data_set_pieces d2 ON d2.pdp_pieceref = r2.id
+			               JOIN pdp_data_sets s2 ON s2.id = d2.data_set
+			               WHERE r2.piece_cid = pr.piece_cid AND s2.ipfs_indexing IS NOT FALSE)
+			           AND NOT EXISTS (
+			               SELECT 1 FROM pdp_piecerefs r3
+			               JOIN pdp_data_set_piece_adds a3 ON a3.pdp_pieceref = r3.id
+			               LEFT JOIN pdp_data_sets s3 ON s3.id = a3.data_set OR s3.create_message_hash = a3.add_message_hash
+			               WHERE r3.piece_cid = pr.piece_cid AND s3.ipfs_indexing IS NOT FALSE)))
+			ORDER BY pr.piece_cid
+			LIMIT $1`, BACKFILL_BATCH)
+		if err != nil {
+			return false, xerrors.Errorf("listing piecerefs without an IPNI plan: %w", err)
+		}
+		if len(pieces) == 0 {
+			return !failed, nil
+		}
+		progressed := false
+		for _, p := range pieces {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if !time.Now().Before(deadline) {
+				return false, nil
+			}
+			if _, ok := tried[p.PieceCID]; ok {
+				continue
+			}
+			tried[p.PieceCID] = struct{}{}
+			progressed = true
+			if err := backfillPiece(ctx, db, hs, p.PieceCID, p.RawSize, p.PaddedSize); err != nil {
+				log.Warnw("planning IPNI ads failed; will retry", "piece_cid", p.PieceCID, "error", err)
+				failed = true
+			}
+		}
+		if !progressed {
+			// Everything selected failed earlier in this call.
+			return false, nil
+		}
+	}
+	return false, nil
 }
 
 // pieceIndexed reports whether any PDP ref for the v1 piece CID has been indexed.

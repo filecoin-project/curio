@@ -63,7 +63,9 @@ func adEqual(a, b Ad) bool {
 // When the recorded plan differs, it bumps ipni_epoch / ipni_plan_epoch and sets needs_ipni.
 // When the plan matches but ipni_plan_epoch is still 0, it stamps the epoch and sets needs_ipni
 // so the publisher can reconcile live ads. needIndex is OR'd into needs_indexing.
-func ReplaceAds(ctx context.Context, db *harmonydb.DB, pieceCID string, pieceSize int64, proposed []Ad, needIndex bool) (unchanged bool, err error) {
+// Only indexed refs are stamped, unless includeUnindexed is set for a plan that
+// needs no index, such as one that names the piece CID only.
+func ReplaceAds(ctx context.Context, db *harmonydb.DB, pieceCID string, pieceSize int64, proposed []Ad, needIndex, includeUnindexed bool) (unchanged bool, err error) {
 	recorded, err := LoadAds(ctx, db, pieceCID, pieceSize)
 	if err != nil {
 		return false, err
@@ -92,7 +94,7 @@ func ReplaceAds(ctx context.Context, db *harmonydb.DB, pieceCID string, pieceSiz
 				SET ipni_plan_epoch = CASE WHEN ipni_plan_epoch = 0 THEN GREATEST(ipni_epoch, 1) ELSE ipni_plan_epoch END,
 				    needs_ipni = needs_ipni OR (ipni_plan_epoch = 0),
 				    needs_indexing = needs_indexing OR $2
-				WHERE piece_cid = $1 AND indexed_at IS NOT NULL`, pieceCID, needIndex); err != nil {
+				WHERE piece_cid = $1 AND (indexed_at IS NOT NULL OR $3)`, pieceCID, needIndex, includeUnindexed); err != nil {
 				return false, xerrors.Errorf("stamping IPNI plan epoch for %s: %w", pieceCID, err)
 			}
 			return true, nil
@@ -104,7 +106,7 @@ func ReplaceAds(ctx context.Context, db *harmonydb.DB, pieceCID string, pieceSiz
 			    ipni_plan_epoch = ipni_epoch + 1,
 			    needs_indexing = needs_indexing OR $2
 			WHERE piece_cid = $1
-			  AND indexed_at IS NOT NULL`, pieceCID, needIndex); err != nil {
+			  AND (indexed_at IS NOT NULL OR $3)`, pieceCID, needIndex, includeUnindexed); err != nil {
 			return false, xerrors.Errorf("requeueing IPNI after plan change of %s: %w", pieceCID, err)
 		}
 		return true, nil
