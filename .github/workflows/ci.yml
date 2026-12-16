@@ -251,6 +251,8 @@ jobs:
             target: "./itests/pdp_message_size_test.go"
           - name: test-itest-pdp-prove
             target: "./itests/pdp_prove_test.go"
+          - name: test-itest-fvm-anvil-pdp
+            target: "./itests/fvm_anvil_pdp_test.go"
           - name: test-itest-pieces-unseal
             target: "./itests/pieces_unseal_test.go"
           - name: test-itest-retrievals-test
