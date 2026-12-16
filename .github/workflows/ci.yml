@@ -286,7 +286,7 @@ jobs:
 
       # prepare emits cache keys from the pinned checkouts. Restore runs before
       # the build, and save runs after, because a single actions/cache step
-      # stores its path when that step finishes.
+      # stores its path when that step finishes. The key ignores this file.
       - name: Prepare fvm-anvil PDP checkouts
         if: matrix.test-suite.name == 'test-itest-fvm-anvil-pdp'
         id: anvil-prep
