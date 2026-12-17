@@ -288,7 +288,8 @@ jobs:
       # actor bundle. Restore runs before the build, and save runs after,
       # because a single actions/cache step stores its path when that step
       # finishes. The key ignores this file. A snapshot hit skips Foundry and
-      # the filecoin-services clone.
+      # the filecoin-services clone. Pull-request caches are scoped to this
+      # branch, so the first run on main after merge is a miss.
       - name: Prepare fvm-anvil PDP checkouts
         if: matrix.test-suite.name == 'test-itest-fvm-anvil-pdp'
         id: anvil-prep
