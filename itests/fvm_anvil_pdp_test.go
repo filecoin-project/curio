@@ -78,8 +78,9 @@ import (
 //
 // The scenario always runs. A missing tool or checkout fails the test.
 // scripts/ci/install-fvm-anvil-pdp.sh installs the pinned binaries and checkouts.
-// It also points forge at a stamped out/ and cache directory so a later run
-// does not recompile unchanged FWSS sources.
+// When CURIO_FWSS_SNAPSHOT_DIR holds a snapshot whose STAMP matches
+// CURIO_FWSS_SNAPSHOT_STAMP, the test boots fvm-anvil from that checkpoint
+// and skips the Foundry deploy. Otherwise it deploys FWSS and exports one.
 //
 //	FVM_ANVIL=/path/to/fvm-anvil \
 //	FVM_ANVIL_SRC=/path/to/fvm-anvil \
@@ -90,9 +91,10 @@ import (
 //
 // FVM_ANVIL_SRC is the fvm-anvil checkout (tests/curio/deploy_fwss.py).
 // FILECOIN_SERVICES_CONTRACTS is the service_contracts directory deploy_fwss.py
-// builds. Both must be git checkouts. forge, cast, evm, python3, make, and git
-// must be on PATH. The itest database is the shared template on 127.0.0.1:5432
-// (database, user, and password yugabyte).
+// builds. Both must be git checkouts on a cache miss. forge, cast, evm,
+// python3, make, and git must be on PATH for that deploy. A snapshot hit needs
+// only fvm-anvil and the actor bundle. The itest database is the shared
+// template on 127.0.0.1:5432 (database, user, and password yugabyte).
 func TestFVMAnvilPDP(t *testing.T) {
 	started := time.Now()
 	phase := started
@@ -110,32 +112,47 @@ func TestFVMAnvilPDP(t *testing.T) {
 	t.Cleanup(cancel)
 
 	bin := anvilBinary(t)
-	src := requireDirEnv(t, "FVM_ANVIL_SRC")
-	contracts := requireDirEnv(t, "FILECOIN_SERVICES_CONTRACTS")
-	script := filepath.Join(src, "tests", "curio", "deploy_fwss.py")
-	if _, err := os.Stat(script); err != nil {
-		t.Fatalf("FVM_ANVIL_SRC %s has no tests/curio/deploy_fwss.py", src)
-	}
-	if _, err := os.Stat(filepath.Join(contracts, "foundry.toml")); err != nil {
-		t.Fatalf("FILECOIN_SERVICES_CONTRACTS %s has no foundry.toml", contracts)
-	}
-	for _, tool := range []string{"python3", "forge", "cast", "evm", "make", "git"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Fatalf("%s is not on PATH", tool)
-		}
-	}
-
 	work := t.TempDir()
-	rpcBase, priv := startAnvil(t, ctx, bin, work)
-	logPhase("anvil")
+	var manifest fwssManifest
+	var rpcBase, priv string
+	if snapshot, manifestPath, ok := fwssSnapshot(); ok {
+		rpcBase, priv = startAnvil(t, ctx, bin, work, snapshot)
+		logPhase("anvil")
+		manifest = readFWSSManifest(t, manifestPath)
+		info, err := os.Stat(snapshot)
+		require.NoError(t, err)
+		t.Logf("loaded FWSS snapshot %s (%d bytes)", snapshot, info.Size())
+		logPhase("deploy")
+	} else {
+		src := requireDirEnv(t, "FVM_ANVIL_SRC")
+		contracts := requireDirEnv(t, "FILECOIN_SERVICES_CONTRACTS")
+		script := filepath.Join(src, "tests", "curio", "deploy_fwss.py")
+		if _, err := os.Stat(script); err != nil {
+			t.Fatalf("FVM_ANVIL_SRC %s has no tests/curio/deploy_fwss.py", src)
+		}
+		if _, err := os.Stat(filepath.Join(contracts, "foundry.toml")); err != nil {
+			t.Fatalf("FILECOIN_SERVICES_CONTRACTS %s has no foundry.toml", contracts)
+		}
+		for _, tool := range []string{"python3", "forge", "cast", "evm", "make", "git"} {
+			if _, err := exec.LookPath(tool); err != nil {
+				t.Fatalf("%s is not on PATH", tool)
+			}
+		}
+		if dir := os.Getenv("CURIO_FWSS_SNAPSHOT_DIR"); dir != "" {
+			t.Logf("FWSS snapshot miss in %s; deploying", dir)
+		}
+		rpcBase, priv = startAnvil(t, ctx, bin, work, "")
+		logPhase("anvil")
+		manifest = deployFWSS(t, ctx, script, withRPCV1(rpcBase), priv, contracts, work)
+		exportFWSSSnapshot(t, ctx, bin, rpcBase, filepath.Join(work, "manifest.json"))
+		logPhase("deploy")
+	}
 	rpc := withRPCV1(rpcBase)
 	eth, err := ethclient.Dial(rpc)
 	require.NoError(t, err)
 	t.Cleanup(eth.Close)
 	wrapped := &ethchain.ChainErrorWrap{EthClient: eth}
 
-	manifest := deployFWSS(t, ctx, script, rpc, priv, contracts, work)
-	logPhase("deploy")
 	contract.SetAddresses(contract.Addresses{
 		PDPVerifier:     common.HexToAddress(manifest.Contracts.PDP),
 		FWSService:      common.HexToAddress(manifest.Contracts.FWSS),
@@ -278,7 +295,77 @@ func requireDirEnv(t *testing.T, name string) string {
 	return p
 }
 
-func startAnvil(t *testing.T, ctx context.Context, bin, work string) (rpcURL, privateKey string) {
+// fvmAnvilDefaultMnemonic is the mnemonic fvm-anvil uses when --mnemonic is
+// omitted on a fresh chain. A checkpoint writes private keys only when
+// --mnemonic is set, and the derived accounts must match the archive.
+const fvmAnvilDefaultMnemonic = "test test test test test test test test test test test junk"
+
+func fwssSnapshot() (snapshot, manifest string, ok bool) {
+	dir := os.Getenv("CURIO_FWSS_SNAPSHOT_DIR")
+	stamp := os.Getenv("CURIO_FWSS_SNAPSHOT_STAMP")
+	if dir == "" || stamp == "" {
+		return "", "", false
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "STAMP"))
+	if err != nil || strings.TrimSpace(string(body)) != stamp {
+		return "", "", false
+	}
+	snapshot = filepath.Join(dir, "fwss.car")
+	manifest = filepath.Join(dir, "manifest.json")
+	if _, err := os.Stat(snapshot); err != nil {
+		return "", "", false
+	}
+	if _, err := os.Stat(manifest); err != nil {
+		return "", "", false
+	}
+	return snapshot, manifest, true
+}
+
+func readFWSSManifest(t *testing.T, path string) fwssManifest {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var manifest fwssManifest
+	require.NoError(t, json.Unmarshal(body, &manifest))
+	if manifest.Contracts.PDP == "" || manifest.Contracts.FWSS == "" || manifest.Contracts.Registry == "" || manifest.Contracts.Payments == "" || manifest.Contracts.Token == "" {
+		t.Fatalf("snapshot manifest is missing contract addresses: %s", body)
+	}
+	t.Logf("FWSS snapshot contracts %s PDP %s registry %s", manifest.Contracts.FWSS, manifest.Contracts.PDP, manifest.Contracts.Registry)
+	return manifest
+}
+
+func exportFWSSSnapshot(t *testing.T, ctx context.Context, bin, rpcBase, manifestPath string) {
+	t.Helper()
+	dir := os.Getenv("CURIO_FWSS_SNAPSHOT_DIR")
+	stamp := os.Getenv("CURIO_FWSS_SNAPSHOT_STAMP")
+	if dir == "" || stamp == "" {
+		t.Log("CURIO_FWSS_SNAPSHOT_DIR is unset; not exporting an FWSS snapshot")
+		return
+	}
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	partial := filepath.Join(dir, "fwss.car.partial")
+	require.NoError(t, os.RemoveAll(partial))
+	ectx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ectx, bin, "export-state", "--rpc-url", rpcBase, "--output", partial)
+	var stderr bytes.Buffer
+	cmd.Stdout = &stderr
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("fvm-anvil export-state: %v\n%s", err, stderr.String())
+	}
+	require.NoError(t, os.Rename(partial, filepath.Join(dir, "fwss.car")))
+	body, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest.json"), body, 0o644))
+	// STAMP is last so a reader never treats a partial export as a hit.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "STAMP"), []byte(stamp+"\n"), 0o644))
+	info, err := os.Stat(filepath.Join(dir, "fwss.car"))
+	require.NoError(t, err)
+	t.Logf("exported FWSS snapshot %s (%d bytes)", filepath.Join(dir, "fwss.car"), info.Size())
+}
+
+func startAnvil(t *testing.T, ctx context.Context, bin, work, snapshot string) (rpcURL, privateKey string) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -295,11 +382,17 @@ func startAnvil(t *testing.T, ctx context.Context, bin, work string) (rpcURL, pr
 		"--host", "127.0.0.1",
 		"--port", fmt.Sprint(port),
 		"--chain-id", "31415926",
-		"--balance", "10000",
-		"--timestamp", fmt.Sprint(time.Now().Unix()),
 		"--block-time", "1",
 		"--mixed-mining",
 		"--config-out", cfgPath,
+	}
+	if snapshot != "" {
+		// --timestamp, --number, and --block-base-fee-per-gas conflict with
+		// --state. The checkpoint keeps those values. --mnemonic is required
+		// or the restored config has no private keys.
+		args = append(args, "--state", snapshot, "--mnemonic", fvmAnvilDefaultMnemonic)
+	} else {
+		args = append(args, "--balance", "10000", "--timestamp", fmt.Sprint(time.Now().Unix()))
 	}
 	if bundle := os.Getenv("FVM_ANVIL_ACTOR_BUNDLE"); bundle != "" {
 		args = append(args, "--actor-bundle", bundle)
