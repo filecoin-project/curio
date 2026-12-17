@@ -2,12 +2,17 @@ package indexing
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
+	"os"
 	"runtime"
 	"sort"
 	"sync"
+	"syscall"
 
 	"github.com/ipfs/go-cid"
 	carv2 "github.com/ipld/go-car/v2"
@@ -157,7 +162,7 @@ func IndexCAR(r IndexReader, buffSize int, recs chan<- indexstore.Record, addFai
 func indexCAR(r IndexReader, buffSize int, recs chan<- indexstore.Record, addFail <-chan struct{}, recordOffset uint64) (uint64, int64, bool, error) {
 	blockReader, err := carv2.NewBlockReader(bufio.NewReaderSize(r, buffSize), carv2.ZeroLengthSectionAsEOF(true))
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("getting block reader over piece: %w: %w", ErrPieceNotIndexable, err)
+		return 0, 0, false, carIndexErr("getting block reader over piece", err)
 	}
 
 	var blocks int64
@@ -170,7 +175,7 @@ func indexCAR(r IndexReader, buffSize int, recs chan<- indexstore.Record, addFai
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return 0, blocks, interrupted, fmt.Errorf("generating index for piece: %w: %w", ErrPieceNotIndexable, err)
+			return 0, blocks, interrupted, carIndexErr("generating index for piece", err)
 		}
 		if !head {
 			// Read the first block to know the header size
@@ -316,9 +321,43 @@ func IndexPDPv0(pieceCid cid.Cid,
 var errNoDataSegmentIndex = errors.New("no data segment index")
 
 // ErrPieceNotIndexable marks a piece whose bytes are not an error-free CAR, either
-// as a whole or in an aggregate segment. Opening the piece, writing the index
+// as a whole or in an aggregate segment. A reader I/O error is returned without
+// this sentinel so the task retries it. Opening the piece, writing the index
 // store, and locating the data segment index fail with other errors.
 var ErrPieceNotIndexable = errors.New("piece is not an error-free CAR")
+
+// carIndexErr classifies an error from NewBlockReader or SkipNext. A reader I/O
+// failure stays retryable. The caller has already treated a clean io.EOF as the
+// end of the CAR; a short or unparsable section is not indexable.
+func carIndexErr(what string, err error) error {
+	if readerIO(err) {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	return fmt.Errorf("%s: %w: %w", what, ErrPieceNotIndexable, err)
+}
+
+// readerIO reports whether err, or an error it wraps, is a failure of the
+// underlying reader. EOF and ErrUnexpectedEOF are a CAR that ended or was
+// truncated. The caller passes the error returned by the CAR library.
+func readerIO(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, fs.ErrClosed)
+}
 
 // segmentIndexer contains the format-specific work for a validated data
 // segment. It returns the child piece CID to store in the aggregate index, the

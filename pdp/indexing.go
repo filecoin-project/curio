@@ -155,9 +155,9 @@ func PersistDatasetIPFSIndexing(ctx context.Context, db *harmonydb.DB, dataSetId
 }
 
 // PlanOptedOutPieces advertises the piece CIDs of a data set that has no
-// withIPFSIndexing. Nothing indexes those pieces, so nothing else would plan
-// them once their data set is known. A failure is logged and not returned: the
-// data set is already stored, and the caller cannot retry the step that stored it.
+// withIPFSIndexing. Nothing indexes those pieces, so this plans them once their
+// data set is known. A failure is logged. The pieces stay at ipni_plan_epoch 0
+// for the migration sweep, while that sweep is still running.
 func PlanOptedOutPieces(ctx context.Context, db *harmonydb.DB, dataSetId uint64) {
 	if err := ipniplan.PlanOptedOutDataSet(ctx, db, int64(dataSetId)); err != nil {
 		log.Warnw("planning IPNI ads for the pieces of a data set without withIPFSIndexing failed", "dataSetId", dataSetId, "error", err)

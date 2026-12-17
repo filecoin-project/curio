@@ -268,12 +268,17 @@ func (P *PDPIndexingV0Task) skipNotIndexable(ctx context.Context, taskID harmony
 	return true, nil
 }
 
-// finishIndexed clears the indexing claim and writes the IPNI ad plan from hash-space membership.
+// finishIndexed stamps the index, writes the IPNI ad plan, then releases the
+// indexing claim. The claim stays until the plan is stored, so a failed plan
+// write is retried by this task. The caller owns taskID for that piecerefs row.
 func (P *PDPIndexingV0Task) finishIndexed(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string, rawSize uint64, padded abi.PaddedPieceSize, needsIPNI bool) error {
-	if err := P.recordCompletion(ctx, taskID, id, needsIPNI); err != nil {
+	if err := P.markIndexed(ctx, taskID, id, needsIPNI); err != nil {
 		return err
 	}
-	return ipniplan.SyncFromCluster(ctx, P.db, P.hs, pieceCID, int64(rawSize), int64(padded))
+	if err := ipniplan.SyncFromCluster(ctx, P.db, P.hs, pieceCID, int64(rawSize), int64(padded)); err != nil {
+		return err
+	}
+	return P.releaseIndexingClaim(ctx, taskID, id)
 }
 
 // skipSubpieceIndex omits child piece CID records when the piece is restricted and not in open-pieces.
@@ -288,19 +293,36 @@ func skipSubpieceIndex(inOpen, inACL, unplacedRestricted bool) bool {
 	return unplacedRestricted
 }
 
-// recordCompletion clears the indexing claim on id. needsIPNI is combined
-// with needs_ipni already stored, so an earlier requeue stays set. The caller
-// owns taskID for that piecerefs row.
-func (P *PDPIndexingV0Task) recordCompletion(ctx context.Context, taskID harmonytask.TaskID, id int64, needsIPNI bool) error {
-	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs SET needs_indexing = FALSE, indexed_at = NOW(), needs_ipni = (needs_ipni OR $3), indexing_task_id = NULL 
-									WHERE id = $1 AND indexing_task_id = $2`, id, taskID, needsIPNI)
+// markIndexed records that id is indexed. needsIPNI is combined with needs_ipni
+// already stored, so an earlier requeue stays set. The indexing claim stays, so
+// a later plan failure retries this task. The caller owns taskID for that row.
+func (P *PDPIndexingV0Task) markIndexed(ctx context.Context, taskID harmonytask.TaskID, id int64, needsIPNI bool) error {
+	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs
+		SET indexed_at = COALESCE(indexed_at, NOW()),
+		    needs_ipni = (needs_ipni OR $3)
+		WHERE id = $1 AND indexing_task_id = $2`, id, taskID, needsIPNI)
 	if err != nil {
 		return xerrors.Errorf("store indexing success: updating pipeline: %w", err)
 	}
 	if n != 1 {
 		return xerrors.Errorf("store indexing success: updated %d rows", n)
 	}
+	return nil
+}
 
+// releaseIndexingClaim clears the indexing claim on id. The IPNI plan for the
+// piece is already stored. The caller owns taskID for that piecerefs row.
+func (P *PDPIndexingV0Task) releaseIndexingClaim(ctx context.Context, taskID harmonytask.TaskID, id int64) error {
+	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs
+		SET needs_indexing = FALSE,
+		    indexing_task_id = NULL
+		WHERE id = $1 AND indexing_task_id = $2`, id, taskID)
+	if err != nil {
+		return xerrors.Errorf("store indexing success: releasing claim: %w", err)
+	}
+	if n != 1 {
+		return xerrors.Errorf("store indexing success: released %d rows", n)
+	}
 	return nil
 }
 

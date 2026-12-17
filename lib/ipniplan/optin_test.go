@@ -104,6 +104,20 @@ func (f *optInFixture) link(dataSetID int64, pieceCID string, pdpRef int64) {
 	require.NoError(f.t, err)
 }
 
+// pieceAdd inserts one add row. dataSet 0 leaves data_set null. A nil messageOK leaves
+// add_message_ok unset. piecesAdded false with a nil or true messageOK is still in flight.
+func (f *optInFixture) pieceAdd(dataSet int64, pieceCID string, pdpRef int64, hash string, piecesAdded bool, messageOK *bool) {
+	f.t.Helper()
+	var ds any
+	if dataSet != 0 {
+		ds = dataSet
+	}
+	_, err := f.db.Exec(f.ctx, `INSERT INTO pdp_data_set_piece_adds
+		(data_set, piece, add_message_hash, add_message_index, sub_piece, sub_piece_offset, sub_piece_size, pdp_pieceref, pieces_added, add_message_ok)
+		VALUES ($1, $2, $3, 0, $2, 0, 128, $4, $5, $6)`, ds, pieceCID, hash, pdpRef, piecesAdded, messageOK)
+	require.NoError(f.t, err)
+}
+
 // ads returns the slots and entries kinds of the recorded plan, by slot.
 func (f *optInFixture) ads(pieceCID string) map[int]int16 {
 	f.t.Helper()
@@ -185,13 +199,42 @@ func TestIntegration_PieceIndexOptIn(t *testing.T) {
 	pending := pieceCID(t, 7)
 	ref := f.ref(pending, true, true)
 	f.link(1, pending, ref)
-	_, err := f.db.Exec(f.ctx, `INSERT INTO pdp_data_set_piece_adds
-		(data_set, piece, add_message_hash, add_message_index, sub_piece, sub_piece_offset, sub_piece_size, pdp_pieceref)
-		VALUES (NULL, $1, 'pending-create', 0, $1, 0, 128, $2)`, pending, ref)
-	require.NoError(t, err)
+	f.pieceAdd(0, pending, ref, "pending-create", false, nil)
 	got, err := pieceIndexOptIn(f.ctx, f.db, pending)
 	require.NoError(t, err)
 	require.Equal(t, OPT_IN_UNRESOLVED, got)
+}
+
+func TestIntegration_FinishedAddsDoNotChangeOptInOrPlacement(t *testing.T) {
+	f := newOptInFixture(t)
+	f.dataSet(1, ptr(false))
+	f.dataSet(2, ptr(true))
+	f.secure(2)
+
+	// Held only by the public opted-out set. The other rows are a completed add
+	// and a failed add into the secured opted-in set, plus a failed create-and-add.
+	piece := pieceCID(t, 1)
+	ref := f.ref(piece, false, false)
+	f.link(1, piece, ref)
+	f.pieceAdd(2, piece, ref, "done-add", true, ptr(true))
+	f.pieceAdd(2, piece, ref, "failed-add", false, ptr(false))
+	f.pieceAdd(0, piece, ref, "failed-create", false, ptr(false))
+
+	got, err := pieceIndexOptIn(f.ctx, f.db, piece)
+	require.NoError(t, err)
+	require.Equal(t, OPT_IN_NO, got)
+
+	sets, err := pieceDataSets(f.ctx, f.db, piece)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), sets.Links)
+	require.Equal(t, int64(0), sets.Secured)
+	inOpen, inACL := sets.placement()
+	require.True(t, inOpen)
+	require.False(t, inACL)
+
+	f.backfill()
+	require.Equal(t, pieceOnlySlots, f.ads(piece))
+	require.False(t, f.state(ref).NeedsIndexing)
 }
 
 func TestIntegration_SyncOptedOutAdvertisesPieceCIDOnly(t *testing.T) {
@@ -214,6 +257,26 @@ func TestIntegration_SyncOptedOutAdvertisesPieceCIDOnly(t *testing.T) {
 	// A second sync changes nothing.
 	f.sync(piece)
 	require.Equal(t, got, f.state(ref))
+}
+
+func TestIntegration_GuardedPieceOnlyLeavesOptedInQueue(t *testing.T) {
+	f := newOptInFixture(t)
+	f.dataSet(1, ptr(true))
+
+	// The outer check can have seen an opt-out. By the write, AddPieces has opted in
+	// and queued indexing. The guarded write must leave both the plan and the queue.
+	piece := pieceCID(t, 1)
+	ref := f.ref(piece, false, true)
+	f.link(1, piece, ref)
+
+	wrote, err := writePieceOnly(f.ctx, f.db, piece, f.v2(piece), testPaddedSize, true, false, true)
+	require.NoError(t, err)
+	require.False(t, wrote)
+
+	got := f.state(ref)
+	require.Zero(t, got.PlanEpoch)
+	require.True(t, got.NeedsIndexing)
+	require.Empty(t, f.ads(piece))
 }
 
 func TestIntegration_SyncOptedInWaitsForIndex(t *testing.T) {

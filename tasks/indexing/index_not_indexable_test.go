@@ -3,6 +3,10 @@ package indexing
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"io"
+	"os"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -73,6 +77,87 @@ func TestIntegration_SkipNotIndexableAdvertisesPieceCID(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestIntegration_FinishIndexedKeepsClaimWhenPlanFails(t *testing.T) {
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+	hs, err := hashfolder.NewCluster(ctx, db, []hashfolder.LocalDrive{{StorageID: "test-disk", Root: t.TempDir()}}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = hs.Close() })
+
+	const rawSize, paddedSize = 127, 128
+	pieceCID := "not-a-piece-cid"
+	var parkedID, refID, id int64
+	require.NoError(t, db.QueryRow(ctx, `INSERT INTO parked_pieces
+		(piece_cid, piece_padded_size, piece_raw_size, complete, long_term)
+		VALUES ($1, $2, $3, TRUE, TRUE) RETURNING id`, pieceCID, paddedSize, rawSize).Scan(&parkedID))
+	require.NoError(t, db.QueryRow(ctx, `INSERT INTO parked_piece_refs (piece_id, long_term)
+		VALUES ($1, TRUE) RETURNING ref_id`, parkedID).Scan(&refID))
+	require.NoError(t, db.QueryRow(ctx, `INSERT INTO pdp_piecerefs
+		(service, piece_cid, piece_ref, needs_indexing, indexing_task_id)
+		VALUES ('public', $1, $2, TRUE, 77) RETURNING id`, pieceCID, refID).Scan(&id))
+
+	task := &PDPIndexingV0Task{db: db, hs: hs}
+	err = task.finishIndexed(ctx, harmonytask.TaskID(77), id, pieceCID, rawSize, paddedSize, false)
+	require.Error(t, err)
+
+	var epoch int64
+	var needsIndexing bool
+	var indexedAt sql.NullTime
+	var claim *int64
+	require.NoError(t, db.QueryRow(ctx, `SELECT ipni_plan_epoch, needs_indexing, indexed_at, indexing_task_id
+		FROM pdp_piecerefs WHERE id = $1`, id).Scan(&epoch, &needsIndexing, &indexedAt, &claim))
+	require.Zero(t, epoch)
+	require.True(t, needsIndexing)
+	require.True(t, indexedAt.Valid)
+	require.NotNil(t, claim)
+	require.Equal(t, int64(77), *claim)
+}
+
+func TestIntegration_FinishIndexedPlansBeforeReleasingClaim(t *testing.T) {
+	ctx := context.Background()
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+	hs, err := hashfolder.NewCluster(ctx, db, []hashfolder.LocalDrive{{StorageID: "test-disk", Root: t.TempDir()}}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = hs.Close() })
+
+	const rawSize, paddedSize = 127, 128
+	v1, err := commcid.DataCommitmentV1ToCID(bytes.Repeat([]byte{9}, 32))
+	require.NoError(t, err)
+	pieceCID := v1.String()
+	v2, err := commcid.PieceCidV2FromV1(v1, rawSize)
+	require.NoError(t, err)
+	digest, err := hashfolder.CIDHash(v2)
+	require.NoError(t, err)
+	target, err := hs.Public.Target(ctx, digest)
+	require.NoError(t, err)
+	_, err = hs.Public.WriteLocal(target, v2, bytes.NewReader(make([]byte, rawSize)))
+	require.NoError(t, err)
+
+	var parkedID, refID, id int64
+	require.NoError(t, db.QueryRow(ctx, `INSERT INTO parked_pieces
+		(piece_cid, piece_padded_size, piece_raw_size, complete, long_term)
+		VALUES ($1, $2, $3, TRUE, TRUE) RETURNING id`, pieceCID, paddedSize, rawSize).Scan(&parkedID))
+	require.NoError(t, db.QueryRow(ctx, `INSERT INTO parked_piece_refs (piece_id, long_term)
+		VALUES ($1, TRUE) RETURNING ref_id`, parkedID).Scan(&refID))
+	require.NoError(t, db.QueryRow(ctx, `INSERT INTO pdp_piecerefs
+		(service, piece_cid, piece_ref, needs_indexing, indexing_task_id)
+		VALUES ('public', $1, $2, TRUE, 77) RETURNING id`, pieceCID, refID).Scan(&id))
+
+	task := &PDPIndexingV0Task{db: db, hs: hs}
+	require.NoError(t, task.finishIndexed(ctx, harmonytask.TaskID(77), id, pieceCID, rawSize, paddedSize, false))
+
+	var epoch int64
+	var needsIndexing bool
+	var claim *int64
+	require.NoError(t, db.QueryRow(ctx, `SELECT ipni_plan_epoch, needs_indexing, indexing_task_id
+		FROM pdp_piecerefs WHERE id = $1`, id).Scan(&epoch, &needsIndexing, &claim))
+	require.NotZero(t, epoch)
+	require.False(t, needsIndexing)
+	require.Nil(t, claim)
+}
+
 func TestIndexPDPv0ErrPieceNotIndexable(t *testing.T) {
 	run := func(t *testing.T, piece testPiece) error {
 		t.Helper()
@@ -109,4 +194,77 @@ func TestIndexCARTruncatedSectionIsNotIndexable(t *testing.T) {
 	close(recs)
 
 	require.ErrorIs(t, err, ErrPieceNotIndexable)
+}
+
+func TestIndexCARReaderErrorIsRetryable(t *testing.T) {
+	piece := makeCARPiece(t, 512)
+	ioErr := &os.PathError{Op: "read", Path: "piece", Err: syscall.EIO}
+
+	// The first read is opening the block reader.
+	open := &failReader{data: piece.raw, failAt: 0, err: ioErr}
+	recs := make(chan indexstore.Record, 8)
+	_, _, _, err := IndexCAR(open, 4<<20, recs, make(chan struct{}))
+	close(recs)
+	require.ErrorIs(t, err, ioErr)
+	require.NotErrorIs(t, err, ErrPieceNotIndexable)
+
+	// Past the header, the next read is SkipNext walking a block.
+	skip := &failReader{data: piece.raw, failAt: 256, err: ioErr}
+	recs = make(chan indexstore.Record, 8)
+	_, _, _, err = IndexCAR(skip, 32, recs, make(chan struct{}))
+	close(recs)
+	require.ErrorIs(t, err, ioErr)
+	require.NotErrorIs(t, err, ErrPieceNotIndexable)
+}
+
+// failReader returns err once off reaches failAt. It is an IndexReader.
+type failReader struct {
+	data   []byte
+	off    int
+	failAt int
+	err    error
+}
+
+func (r *failReader) Read(p []byte) (int, error) {
+	if r.off >= r.failAt {
+		return 0, r.err
+	}
+	n := copy(p, r.data[r.off:])
+	if n == 0 {
+		return 0, io.EOF
+	}
+	if r.off+n > r.failAt {
+		n = r.failAt - r.off
+	}
+	r.off += n
+	return n, nil
+}
+
+func (r *failReader) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(r.failAt) {
+		return 0, r.err
+	}
+	if off < 0 || off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	return copy(p, r.data[off:]), nil
+}
+
+func (r *failReader) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = int64(r.off) + offset
+	case io.SeekEnd:
+		next = int64(len(r.data)) + offset
+	default:
+		return 0, os.ErrInvalid
+	}
+	if next < 0 {
+		return 0, os.ErrInvalid
+	}
+	r.off = int(next)
+	return next, nil
 }

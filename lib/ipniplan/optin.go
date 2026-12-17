@@ -13,7 +13,9 @@ import (
 )
 
 // dataSetSummary counts the data sets that hold a v1 piece CID or have a pending
-// add for it. A pending add whose data set row does not exist yet counts as a
+// add for it. Pending is the in-flight predicate piece GC uses: pieces_added is
+// false and add_message_ok is null or true. Completed and failed rows are kept
+// and ignored. A pending add whose data set row does not exist yet counts as a
 // link with no flags. Pulls are not counted.
 type dataSetSummary struct {
 	Links int64 `db:"links"`
@@ -24,27 +26,45 @@ type dataSetSummary struct {
 	Secured int64 `db:"secured"`
 }
 
+// dataSetSummarySQL counts live data-set links of one v1 piece CID.
+// Pending adds use the same in-flight predicate as piece GC.
+const dataSetSummarySQL = `WITH links AS (
+		SELECT ds.ipfs_indexing, ds.acl
+		FROM pdp_piecerefs pr
+		JOIN pdp_data_set_pieces dsp ON dsp.pdp_pieceref = pr.id
+		JOIN pdp_data_sets ds ON ds.id = dsp.data_set
+		WHERE pr.piece_cid = $1
+		UNION ALL
+		SELECT ds.ipfs_indexing, ds.acl
+		FROM pdp_piecerefs pr
+		JOIN pdp_data_set_piece_adds dspa ON dspa.pdp_pieceref = pr.id
+		LEFT JOIN pdp_data_sets ds ON ds.id = dspa.data_set OR ds.create_message_hash = dspa.add_message_hash
+		WHERE pr.piece_cid = $1
+		  AND dspa.pieces_added = FALSE
+		  AND (dspa.add_message_ok IS NULL OR dspa.add_message_ok = TRUE)
+	)
+	SELECT count(*) AS links,
+	       count(*) FILTER (WHERE ipfs_indexing IS TRUE) AS opted,
+	       count(*) FILTER (WHERE ipfs_indexing IS FALSE) AS declined,
+	       count(*) FILTER (WHERE acl = $2) AS secured
+	FROM links`
+
 // pieceDataSets summarizes the data sets of every ref of the piece.
 func pieceDataSets(ctx context.Context, db *harmonydb.DB, pieceCID string) (dataSetSummary, error) {
 	var s dataSetSummary
-	err := db.QueryRow(ctx, `WITH links AS (
-			SELECT ds.ipfs_indexing, ds.acl
-			FROM pdp_piecerefs pr
-			JOIN pdp_data_set_pieces dsp ON dsp.pdp_pieceref = pr.id
-			JOIN pdp_data_sets ds ON ds.id = dsp.data_set
-			WHERE pr.piece_cid = $1
-			UNION ALL
-			SELECT ds.ipfs_indexing, ds.acl
-			FROM pdp_piecerefs pr
-			JOIN pdp_data_set_piece_adds dspa ON dspa.pdp_pieceref = pr.id
-			LEFT JOIN pdp_data_sets ds ON ds.id = dspa.data_set OR ds.create_message_hash = dspa.add_message_hash
-			WHERE pr.piece_cid = $1
-		)
-		SELECT count(*) AS links,
-		       count(*) FILTER (WHERE ipfs_indexing IS TRUE) AS opted,
-		       count(*) FILTER (WHERE ipfs_indexing IS FALSE) AS declined,
-		       count(*) FILTER (WHERE acl = $2) AS secured
-		FROM links`, pieceCID, pieceacl.Secured).Scan(&s.Links, &s.Opted, &s.Declined, &s.Secured)
+	err := db.QueryRow(ctx, dataSetSummarySQL, pieceCID, pieceacl.Secured).Scan(&s.Links, &s.Opted, &s.Declined, &s.Secured)
+	if err != nil {
+		return s, xerrors.Errorf("reading data sets of %s: %w", pieceCID, err)
+	}
+	return s, nil
+}
+
+// pieceDataSetsTx is pieceDataSets on an open transaction. The caller has locked
+// the piece's pdp_piecerefs rows, so an AddPieces that opts the piece in cannot
+// commit until this transaction ends.
+func pieceDataSetsTx(tx *harmonydb.Tx, pieceCID string) (dataSetSummary, error) {
+	var s dataSetSummary
+	err := tx.QueryRow(dataSetSummarySQL, pieceCID, pieceacl.Secured).Scan(&s.Links, &s.Opted, &s.Declined, &s.Secured)
 	if err != nil {
 		return s, xerrors.Errorf("reading data sets of %s: %w", pieceCID, err)
 	}
@@ -133,8 +153,12 @@ func releaseOptedOutIndexing(ctx context.Context, db *harmonydb.DB, limit int) (
 			return released, err
 		}
 		inOpen, inACL := sets.placement()
-		if err := writePieceOnly(ctx, db, q.PieceCID, pc, q.PaddedSize, inOpen, inACL); err != nil {
+		wrote, err := writePieceOnly(ctx, db, q.PieceCID, pc, q.PaddedSize, inOpen, inACL, true)
+		if err != nil {
 			return released, err
+		}
+		if !wrote {
+			continue
 		}
 		released++
 	}

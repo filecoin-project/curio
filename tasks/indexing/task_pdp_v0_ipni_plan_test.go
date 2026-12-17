@@ -65,7 +65,7 @@ func TestIntegration_IPNIPlanTaskDisablesItselfWhenDone(t *testing.T) {
 	run()
 	require.False(t, disabled(), "a piece still owes a plan")
 
-	// Once the failing piece is gone there is nothing left, so the task retires.
+	// Once the failing piece is gone there is nothing left to migrate.
 	_, err = db.Exec(ctx, `DELETE FROM pdp_data_set_pieces WHERE pdp_pieceref = $1`, badRef)
 	require.NoError(t, err)
 	run()

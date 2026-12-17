@@ -29,11 +29,14 @@ func SyncPieceOnly(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster
 	return syncFromCluster(ctx, db, hs, pieceCID, rawSize, paddedSize, true)
 }
 
-// syncFromCluster is SyncFromCluster. pieceOnly forces the piece-CID-only plan.
-func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize int64, pieceOnly bool) error {
+// syncFromCluster is SyncFromCluster. forcePieceOnly forces the piece-CID-only plan
+// for bytes that cannot be indexed. An opted-out piece is checked again in the
+// transaction that writes that plan.
+func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize int64, forcePieceOnly bool) error {
 	if hs == nil || db == nil {
 		return nil
 	}
+	pieceOnly := forcePieceOnly
 	if !pieceOnly {
 		optIn, err := pieceIndexOptIn(ctx, db, pieceCID)
 		if err != nil {
@@ -64,7 +67,19 @@ func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 		return xerrors.Errorf("checking acl-pieces for IPNI plan of %s: %w", pc, err)
 	}
 	if pieceOnly {
-		return writePieceOnly(ctx, db, pieceCID, pc, paddedSize, inOpen, inACL)
+		wrote, err := writePieceOnly(ctx, db, pieceCID, pc, paddedSize, inOpen, inACL, !forcePieceOnly)
+		if err != nil {
+			return err
+		}
+		if wrote || forcePieceOnly {
+			return nil
+		}
+		// Opted in since the first check. An indexed piece gets its full plan;
+		// one still queued is left for the indexing task.
+		indexed, err := pieceIndexed(ctx, db, pieceCID)
+		if err != nil || !indexed {
+			return err
+		}
 	}
 
 	recorded, err := LoadAds(ctx, db, pieceCID, paddedSize)
@@ -88,22 +103,58 @@ func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 }
 
 // writePieceOnly records the piece-CID-only plan for a placement and drops indexing
-// that no task has claimed. It reads no hash-space file.
-func writePieceOnly(ctx context.Context, db *harmonydb.DB, pieceCID string, pc cid.Cid, paddedSize int64, inOpen, inACL bool) error {
+// that no task has claimed. It reads no hash-space file. The caller has chosen
+// inOpen and inACL. When guardOptOut is set, the opt-in check, the plan write, and
+// the queue clear are one transaction: the piece's refs are locked first, and a
+// piece that is no longer opted out is left unchanged. wrote is then false.
+// guardOptOut is false for bytes that cannot be indexed.
+func writePieceOnly(ctx context.Context, db *harmonydb.DB, pieceCID string, pc cid.Cid, paddedSize int64, inOpen, inACL, guardOptOut bool) (wrote bool, err error) {
 	proposed, err := PlanPieceOnly(pc, inOpen, inACL)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if _, err := ReplaceAds(ctx, db, pieceCID, paddedSize, proposed, false, true); err != nil {
-		return err
+	_, err = db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+		wrote = false
+		if guardOptOut {
+			var ids []struct {
+				ID int64 `db:"id"`
+			}
+			if err := tx.Select(&ids, `SELECT id FROM pdp_piecerefs WHERE piece_cid = $1 ORDER BY id FOR UPDATE`, pieceCID); err != nil {
+				return false, xerrors.Errorf("locking piecerefs of %s: %w", pieceCID, err)
+			}
+			sets, err := pieceDataSetsTx(tx, pieceCID)
+			if err != nil {
+				return false, err
+			}
+			if sets.optIn() != OPT_IN_NO {
+				return true, nil
+			}
+		}
+		recorded, err := loadAdsTx(tx, pieceCID, paddedSize)
+		if err != nil {
+			return false, err
+		}
+		if err := applyAds(tx, pieceCID, paddedSize, proposed, false, true, recorded); err != nil {
+			return false, err
+		}
+		if err := dropQueuedIndexingTx(tx, pieceCID); err != nil {
+			return false, err
+		}
+		wrote = true
+		return true, nil
+	}, harmonydb.OptionRetry())
+	if err != nil {
+		return false, err
 	}
-	return dropQueuedIndexing(ctx, db, pieceCID)
+	return wrote, nil
 }
 
-// dropQueuedIndexing clears indexing that no task has claimed for the piece.
-// A claimed ref keeps running; the plan no longer waits on it.
-func dropQueuedIndexing(ctx context.Context, db *harmonydb.DB, pieceCID string) error {
-	_, err := db.Exec(ctx, `UPDATE pdp_piecerefs SET needs_indexing = FALSE
+// dropQueuedIndexingTx clears indexing that no task has claimed for the piece.
+// A claimed ref keeps running. The caller is in the transaction that decided the
+// piece should not be indexed, and has locked its piecerefs when that decision
+// depends on opt-in.
+func dropQueuedIndexingTx(tx *harmonydb.Tx, pieceCID string) error {
+	_, err := tx.Exec(`UPDATE pdp_piecerefs SET needs_indexing = FALSE
 		WHERE piece_cid = $1 AND needs_indexing = TRUE AND indexing_task_id IS NULL`, pieceCID)
 	if err != nil {
 		return xerrors.Errorf("dropping queued indexing of %s: %w", pieceCID, err)
@@ -164,10 +215,10 @@ const (
 // Most pieces are planned from the database alone; see backfillPiece.
 // It first reconciles opted-out pieces an earlier backfill queued for indexing, then
 // writes plans until BACKFILL_BUDGET is spent. A piece that fails is logged and left
-// for the next call.
+// at ipni_plan_epoch 0 for the next call.
 //
-// complete is true when nothing is left to plan or reconcile. The caller can then
-// stop calling: placement and indexing plan every piece from here on.
+// complete is true when nothing is left to plan or reconcile. The caller can
+// stop: a piece placed or indexed after that is planned as it arrives.
 func RecordMissingIPNIPlans(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster) (complete bool, err error) {
 	if hs == nil || db == nil {
 		return false, nil
@@ -195,6 +246,7 @@ func RecordMissingIPNIPlans(ctx context.Context, db *harmonydb.DB, hs *hashfolde
 		// A data set that opted out never indexes, unless another data set holding
 		// the piece did opt in. That piece waits for its index like any opted-in one.
 		// So does a piece with a pending add, whose data set is not known yet.
+		// Completed and failed adds are kept and do not count.
 		err := db.Select(ctx, &pieces, `SELECT DISTINCT pr.piece_cid, pp.piece_raw_size, pp.piece_padded_size
 			FROM pdp_piecerefs pr
 			JOIN pdp_data_set_pieces dsp ON dsp.pdp_pieceref = pr.id
@@ -213,7 +265,10 @@ func RecordMissingIPNIPlans(ctx context.Context, db *harmonydb.DB, hs *hashfolde
 			               SELECT 1 FROM pdp_piecerefs r3
 			               JOIN pdp_data_set_piece_adds a3 ON a3.pdp_pieceref = r3.id
 			               LEFT JOIN pdp_data_sets s3 ON s3.id = a3.data_set OR s3.create_message_hash = a3.add_message_hash
-			               WHERE r3.piece_cid = pr.piece_cid AND s3.ipfs_indexing IS NOT FALSE)))
+			               WHERE r3.piece_cid = pr.piece_cid
+			                 AND a3.pieces_added = FALSE
+			                 AND (a3.add_message_ok IS NULL OR a3.add_message_ok = TRUE)
+			                 AND s3.ipfs_indexing IS NOT FALSE)))
 			ORDER BY pr.piece_cid
 			LIMIT $1`, BACKFILL_BATCH)
 		if err != nil {

@@ -15,19 +15,18 @@ import (
 	"github.com/filecoin-project/curio/tasks/tasknames"
 )
 
-// ipniPlanInterval is the pause between runs while pieces remain to be planned.
-const ipniPlanInterval = 10 * time.Second
+// ipniPlanInterval is the pause between sweeps while pieces that predate the
+// plan table remain. A failed write leaves ipni_plan_epoch at 0 for the next one.
+const ipniPlanInterval = 10 * time.Minute
 
 // PDPV0IPNIPlanTask writes the IPNI ad plan for pieces that predate the plan
-// table. It runs from start-up until none are left, then disables itself in the
-// database, so a cluster that has finished stops checking. Pieces placed or
-// indexed after that are planned as they arrive.
+// table. It keeps sweeping until none are left, then disables itself. A piece
+// placed or indexed after that is planned as it arrives.
 type PDPV0IPNIPlanTask struct {
 	db *harmonydb.DB
 	hs *hashfolder.Cluster
 }
 
-// FUTURE: This is a "run once" migration task. Remove it once every deployment has run it.
 func NewPDPV0IPNIPlanTask(db *harmonydb.DB, hs *hashfolder.Cluster) *PDPV0IPNIPlanTask {
 	return &PDPV0IPNIPlanTask{db: db, hs: hs}
 }
@@ -41,7 +40,7 @@ func (T *PDPV0IPNIPlanTask) Do(ctx context.Context, taskID harmonytask.TaskID, s
 		return false, err
 	}
 	if !complete {
-		// The singleton adder schedules the next run.
+		// A piece that fails stays unplanned. The adder schedules the next sweep.
 		return true, nil
 	}
 	if err := harmonytask.DisableSingleton(ctx, T.db, tasknames.PDPv0_IPNIPlan, "every piece has an IPNI ad plan"); err != nil {

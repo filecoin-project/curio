@@ -44,7 +44,8 @@ func backfillPiece(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster
 
 // planOptedOut writes the piece-CID-only plan when every data set holding the
 // piece lacks withIPFSIndexing, placing it by what those data sets say, and
-// reports whether it did. It reads the database only.
+// reports whether it did. The write rechecks that opt-in in the same transaction
+// as the plan and the indexing-queue clear. It reads the database only.
 func planOptedOut(ctx context.Context, db *harmonydb.DB, pieceCID string, pc cid.Cid, paddedSize int64) (bool, error) {
 	sets, err := pieceDataSets(ctx, db, pieceCID)
 	if err != nil {
@@ -54,14 +55,15 @@ func planOptedOut(ctx context.Context, db *harmonydb.DB, pieceCID string, pc cid
 		return false, nil
 	}
 	inOpen, inACL := sets.placement()
-	return true, writePieceOnly(ctx, db, pieceCID, pc, paddedSize, inOpen, inACL)
+	return writePieceOnly(ctx, db, pieceCID, pc, paddedSize, inOpen, inACL, true)
 }
 
 // PlanOptedOutDataSet plans the pieces of a data set that has just resolved to no
 // withIPFSIndexing, so they are advertised without waiting for a sweep. Placement
 // plans a piece when its data set is already known; a create-and-add piece, or one
 // of a data set whose intent is read from the chain later, is not. It reads the
-// database only, and skips pieces another data set holds with indexing.
+// database only. Held pieces and in-flight adds count; completed and failed adds
+// do not. Pieces another data set holds with indexing are skipped.
 func PlanOptedOutDataSet(ctx context.Context, db *harmonydb.DB, dataSetID int64) error {
 	var pieces []struct {
 		PieceCID   string `db:"piece_cid"`
@@ -76,12 +78,17 @@ func PlanOptedOutDataSet(ctx context.Context, db *harmonydb.DB, dataSetID int64)
 		  AND pr.id IN (
 			SELECT pdp_pieceref FROM pdp_data_set_pieces WHERE data_set = $1 AND pdp_pieceref IS NOT NULL
 			UNION
-			SELECT pdp_pieceref FROM pdp_data_set_piece_adds WHERE data_set = $1 AND pdp_pieceref IS NOT NULL
+			SELECT pdp_pieceref FROM pdp_data_set_piece_adds
+			WHERE data_set = $1 AND pdp_pieceref IS NOT NULL
+			  AND pieces_added = FALSE
+			  AND (add_message_ok IS NULL OR add_message_ok = TRUE)
 			UNION
 			SELECT a.pdp_pieceref
 			FROM pdp_data_set_piece_adds a
 			JOIN pdp_data_sets ds ON ds.create_message_hash = a.add_message_hash
-			WHERE ds.id = $1 AND a.pdp_pieceref IS NOT NULL)`, dataSetID)
+			WHERE ds.id = $1 AND a.pdp_pieceref IS NOT NULL
+			  AND a.pieces_added = FALSE
+			  AND (a.add_message_ok IS NULL OR a.add_message_ok = TRUE))`, dataSetID)
 	if err != nil {
 		return xerrors.Errorf("listing unplanned pieces of data set %d: %w", dataSetID, err)
 	}

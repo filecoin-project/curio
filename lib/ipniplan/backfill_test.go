@@ -200,10 +200,7 @@ func TestIntegration_BackfillLeavesOptedInAndPendingPiecesAlone(t *testing.T) {
 	pending := pieceCID(t, 2)
 	pendingRef := f.ref(pending, false, false)
 	f.link(1, pending, pendingRef)
-	_, err := f.db.Exec(f.ctx, `INSERT INTO pdp_data_set_piece_adds
-		(data_set, piece, add_message_hash, add_message_index, sub_piece, sub_piece_offset, sub_piece_size, pdp_pieceref)
-		VALUES (NULL, $1, 'pending-create', 0, $1, 0, 128, $2)`, pending, pendingRef)
-	require.NoError(t, err)
+	f.pieceAdd(0, pending, pendingRef, "pending-create", false, nil)
 
 	complete, err := RecordMissingIPNIPlans(f.ctx, f.db, f.hs)
 	require.NoError(t, err)
@@ -220,10 +217,7 @@ func TestIntegration_PlanOptedOutDataSetPlansCreateAndAddPieces(t *testing.T) {
 	// Create-and-add rows name no data set until it is created, then match on the create hash.
 	add := func(piece string, createHash string) int64 {
 		ref := f.ref(piece, false, false)
-		_, err := f.db.Exec(f.ctx, `INSERT INTO pdp_data_set_piece_adds
-			(data_set, piece, add_message_hash, add_message_index, sub_piece, sub_piece_offset, sub_piece_size, pdp_pieceref)
-			VALUES (NULL, $1, $2, 0, $1, 0, 128, $3)`, piece, createHash, ref)
-		require.NoError(t, err)
+		f.pieceAdd(0, piece, ref, createHash, false, nil)
 		return ref
 	}
 	optedOut := add(pieceCID(t, 1), "create-b")
@@ -237,4 +231,34 @@ func TestIntegration_PlanOptedOutDataSetPlansCreateAndAddPieces(t *testing.T) {
 	require.True(t, got.NeedsIPNI)
 	require.Equal(t, pieceOnlySlots, f.ads(pieceCID(t, 1)))
 	require.Zero(t, f.state(optedIn).PlanEpoch, "an opted-in piece waits for its index")
+}
+
+func TestIntegration_PlanOptedOutDataSetIgnoresFinishedAdds(t *testing.T) {
+	f := newOptInFixture(t)
+	f.dataSet(1, ptr(false))
+
+	done := pieceCID(t, 1)
+	doneRef := f.ref(done, false, false)
+	f.pieceAdd(1, done, doneRef, "done-add", true, ptr(true))
+
+	failed := pieceCID(t, 2)
+	failedRef := f.ref(failed, false, false)
+	f.pieceAdd(1, failed, failedRef, "failed-add", false, ptr(false))
+
+	// A finished create-and-add still names this data set's create hash.
+	created := pieceCID(t, 3)
+	createdRef := f.ref(created, false, false)
+	f.pieceAdd(0, created, createdRef, "create-b", true, ptr(true))
+
+	live := pieceCID(t, 4)
+	liveRef := f.ref(live, false, false)
+	f.pieceAdd(1, live, liveRef, "live-add", false, ptr(true))
+
+	require.NoError(t, PlanOptedOutDataSet(f.ctx, f.db, 1))
+
+	require.Zero(t, f.state(doneRef).PlanEpoch)
+	require.Zero(t, f.state(failedRef).PlanEpoch)
+	require.Zero(t, f.state(createdRef).PlanEpoch)
+	require.NotZero(t, f.state(liveRef).PlanEpoch)
+	require.Equal(t, pieceOnlySlots, f.ads(live))
 }
