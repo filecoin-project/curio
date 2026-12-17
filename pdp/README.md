@@ -886,7 +886,9 @@ A credential is also refused when the MSP is disabled, the key is revoked, or th
 
 **Revocation**
 
-The verifier checks the allowlist on each key lookup. Revoking a key or disabling an MSP takes effect on the next lookup on every node and persists across restarts. A revoked key and its key ID cannot be registered again for the same MSP.
+The verifier checks the allowlist on each key lookup. Revoking or restoring a key, or disabling an MSP, takes effect on the next lookup on every node and persists across restarts.
+
+A revoked key and its key ID cannot be registered again for the same MSP. Restoring the key means trusting it again, so previously issued credentials may become valid again.
 
 ---
 

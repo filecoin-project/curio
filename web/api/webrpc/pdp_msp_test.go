@@ -79,12 +79,12 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.Equal(t, "https://sp.example.com", list.Audience)
 	require.Equal(t, []PDPMSP{}, list.MSPs)
 	verifier := pdp.NewMSPVerifier(db, list.Audience)
-	refused := func(k pdpMSPTestKey) error {
-		_, err := verifier.VerifyWitness(k.request(t, issuer, list.Audience), pdpMSPTestPiece)
+	refused := func(r *http.Request) error {
+		_, err := verifier.VerifyWitness(r, pdpMSPTestPiece)
 		return err
 	}
-	accepted := func(k pdpMSPTestKey) pdp.MSPGrant {
-		grant, err := verifier.VerifyWitness(k.request(t, issuer, list.Audience), pdpMSPTestPiece)
+	accepted := func(r *http.Request) pdp.MSPGrant {
+		grant, err := verifier.VerifyWitness(r, pdpMSPTestPiece)
 		require.NoError(t, err)
 		return grant
 	}
@@ -104,11 +104,12 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.Equal(t, []PDPMSPKey{}, msp.Keys)
 
 	oldKey := newPDPMSPTestKey(t, "key-old")
-	require.ErrorIs(t, refused(oldKey), pdp.ErrMSPUnauthenticated)
+	oldReq := oldKey.request(t, issuer, list.Audience)
+	require.ErrorIs(t, refused(oldReq), pdp.ErrMSPUnauthenticated)
 	const invalidJWK = `{"kty":"OKP","crv":"Ed25519","kid":"key-old","x":"7________________________________________38"}`
 	require.EqualError(t, rpc.PDPMSPAddKey(ctx, msp.ID, invalidJWK), "invalid Ed25519 public key")
 	require.NoError(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk))
-	require.Equal(t, pdp.MSPGrant{MSPID: msp.ID, Issuer: issuer, RestrictedPieces: false}, accepted(oldKey))
+	require.Equal(t, pdp.MSPGrant{MSPID: msp.ID, Issuer: issuer, RestrictedPieces: false}, accepted(oldReq))
 
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "key ID cannot be registered twice")
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID+1000, newPDPMSPTestKey(t, "key-x").jwk), "MSP not found")
@@ -121,9 +122,10 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, string(private)), "private key")
 
 	newKey := newPDPMSPTestKey(t, "key-new")
+	newReq := newKey.request(t, issuer, list.Audience)
 	require.NoError(t, rpc.PDPMSPAddKey(ctx, msp.ID, newKey.jwk))
-	accepted(oldKey)
-	accepted(newKey)
+	accepted(oldReq)
+	accepted(newReq)
 
 	list, err = rpc.PDPMSPList(ctx)
 	require.NoError(t, err)
@@ -137,16 +139,24 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.NotContains(t, fields, "key_id")
 	require.NotContains(t, fields, "msp_id")
 
-	require.NoError(t, rpc.PDPMSPRevokeKey(ctx, list.MSPs[0].Keys[0].ID))
-	require.ErrorContains(t, rpc.PDPMSPRevokeKey(ctx, list.MSPs[0].Keys[0].ID), "already revoked")
-	require.ErrorIs(t, refused(oldKey), pdp.ErrMSPUnauthenticated)
-	accepted(newKey)
+	oldKeyID := list.MSPs[0].Keys[0].ID
+	require.NoError(t, rpc.PDPMSPRevokeKey(ctx, oldKeyID))
+	require.ErrorContains(t, rpc.PDPMSPRevokeKey(ctx, oldKeyID), "already revoked")
+	require.ErrorIs(t, refused(oldReq), pdp.ErrMSPUnauthenticated)
+	accepted(newReq)
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, oldKey.jwk), "key ID cannot be registered twice")
 	replacement := newPDPMSPTestKey(t, oldKey.kid)
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, replacement.jwk), "key ID cannot be registered twice")
 	relabelled := oldKey.withKID(t, "key-old-again")
 	require.ErrorContains(t, rpc.PDPMSPAddKey(ctx, msp.ID, relabelled.jwk), "public key cannot be registered twice")
-	require.ErrorIs(t, refused(relabelled), pdp.ErrMSPUnauthenticated)
+	require.ErrorIs(t, refused(relabelled.request(t, issuer, list.Audience)), pdp.ErrMSPUnauthenticated)
+
+	require.EqualError(t, rpc.PDPMSPRestoreKey(ctx, oldKeyID+1000), "key not found or already active")
+	require.NoError(t, rpc.PDPMSPRestoreKey(ctx, oldKeyID))
+	accepted(oldReq)
+	require.EqualError(t, rpc.PDPMSPRestoreKey(ctx, oldKeyID), "key not found or already active")
+	require.NoError(t, rpc.PDPMSPRevokeKey(ctx, oldKeyID))
+	require.ErrorIs(t, refused(oldReq), pdp.ErrMSPUnauthenticated)
 
 	require.NoError(t, rpc.PDPMSPAdd(ctx, "https://other.example", false, true))
 	list, err = rpc.PDPMSPList(ctx)
@@ -177,21 +187,36 @@ func TestIntegration_PDPMSPOperatorFlow(t *testing.T) {
 	require.NotEqual(t, keys[1].ID, otherKeys[0].ID)
 
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, true, true))
-	require.True(t, accepted(newKey).RestrictedPieces)
+	require.True(t, accepted(newReq).RestrictedPieces)
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, false, true))
 	list, err = rpc.PDPMSPList(ctx)
 	require.NoError(t, err)
 	require.Equal(t, msp.ID, list.MSPs[0].ID)
 	require.False(t, list.MSPs[0].WitnessRead)
 	require.False(t, list.MSPs[0].WitnessRestrictedPieces)
-	require.ErrorIs(t, refused(newKey), pdp.ErrMSPForbidden)
+	require.ErrorIs(t, refused(newReq), pdp.ErrMSPForbidden)
 	require.NoError(t, rpc.PDPMSPSetPermissions(ctx, msp.ID, true, false))
-	require.False(t, accepted(newKey).RestrictedPieces)
+	require.False(t, accepted(newReq).RestrictedPieces)
 	require.ErrorContains(t, rpc.PDPMSPSetPermissions(ctx, msp.ID+1000, true, true), "MSP not found")
 
 	require.NoError(t, rpc.PDPMSPSetEnabled(ctx, msp.ID, false))
-	require.ErrorIs(t, refused(newKey), pdp.ErrMSPUnauthenticated)
+	require.ErrorIs(t, refused(newReq), pdp.ErrMSPUnauthenticated)
+	require.NoError(t, rpc.PDPMSPRevokeKey(ctx, keys[1].ID))
+	require.NoError(t, rpc.PDPMSPRevokeKey(ctx, otherKeys[0].ID))
+	require.NoError(t, rpc.PDPMSPRestoreKey(ctx, keys[1].ID))
+	list, err = rpc.PDPMSPList(ctx)
+	require.NoError(t, err)
+	require.Len(t, list.MSPs, 2)
+	require.False(t, list.MSPs[0].Enabled)
+	require.Len(t, list.MSPs[0].Keys, 2)
+	require.NotNil(t, list.MSPs[0].Keys[0].RevokedAt)
+	require.Equal(t, keys[1].ID, list.MSPs[0].Keys[1].ID)
+	require.Nil(t, list.MSPs[0].Keys[1].RevokedAt)
+	require.Len(t, list.MSPs[1].Keys, 1)
+	require.Equal(t, otherKeys[0].ID, list.MSPs[1].Keys[0].ID)
+	require.NotNil(t, list.MSPs[1].Keys[0].RevokedAt)
+	require.ErrorIs(t, refused(newReq), pdp.ErrMSPUnauthenticated)
 	require.NoError(t, rpc.PDPMSPSetEnabled(ctx, msp.ID, true))
-	accepted(newKey)
+	accepted(newReq)
 	require.ErrorContains(t, rpc.PDPMSPSetEnabled(ctx, msp.ID+1000, false), "MSP not found")
 }
