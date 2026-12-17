@@ -173,7 +173,7 @@ func (a *WebRPC) PDPMSPAddKey(ctx context.Context, mspID int64, jwk string) erro
 	return fmt.Errorf("this MSP already has this public key under another key ID; a public key cannot be registered twice")
 }
 
-// PDPMSPRevokeKey revokes a key. Revocation is permanent.
+// PDPMSPRevokeKey revokes an active key.
 func (a *WebRPC) PDPMSPRevokeKey(ctx context.Context, keyID int64) error {
 	n, err := a.Deps.DB.Exec(ctx, `
 		UPDATE pdp_msp_keys SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL`, keyID)
@@ -183,6 +183,20 @@ func (a *WebRPC) PDPMSPRevokeKey(ctx context.Context, keyID int64) error {
 	}
 	if n == 0 {
 		return fmt.Errorf("key not found or already revoked")
+	}
+	return nil
+}
+
+// PDPMSPRestoreKey restores trust in a revoked key.
+func (a *WebRPC) PDPMSPRestoreKey(ctx context.Context, keyID int64) error {
+	n, err := a.Deps.DB.Exec(ctx, `
+		UPDATE pdp_msp_keys SET revoked_at = NULL WHERE id = $1 AND revoked_at IS NOT NULL`, keyID)
+	if err != nil {
+		log.Errorf("PDPMSPRestoreKey: restoring key %d: %v", keyID, err)
+		return fmt.Errorf("failed to restore the key")
+	}
+	if n == 0 {
+		return fmt.Errorf("key not found or already active")
 	}
 	return nil
 }

@@ -47,6 +47,10 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         .close-btn { background: transparent; border: 0; color: #aaa; font-size: 1.5rem; line-height: 1; }
         .badge { font-size: .85rem; }
         .key-row { display: flex; align-items: center; gap: .5rem; margin-bottom: .35rem; }
+        button.btn-outline-success {
+          --bs-btn-color: var(--color-success-fg);
+          --bs-btn-border-color: var(--color-success-fg);
+        }
         textarea.form-control { font-family: monospace; min-height: 9rem; }
     `;
 
@@ -118,6 +122,8 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
             const message = inputErrors.get(e?.message);
             if (this.dialog && message) {
                 this.dialogError = message;
+            } else if (method === 'PDPMSPRestoreKey' && e?.message === 'key not found or already active') {
+                this.error = "The key's status has changed. Reload the list and try again.";
             } else {
                 this.error = 'Could not confirm whether the changes were saved. Reload the list before trying again.';
             }
@@ -191,10 +197,17 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
     }
 
     revokeKey(msp, key) {
-        if (!confirm(`Revoke key "${key.kid}" of ${msp.issuer}? This cannot be undone. The key and its key ID cannot be registered for this MSP again.`)) {
+        if (!confirm(`Revoke key "${key.kid}" for ${msp.issuer}?\n\nCredentials signed with this key will be rejected until you restore it.`)) {
             return;
         }
         this.call('PDPMSPRevokeKey', [key.id]);
+    }
+
+    restoreKey(msp, key) {
+        if (!confirm(`Restore key "${key.kid}" for ${msp.issuer}?\n\nThis will trust the key again. Previously issued credentials may become valid again.`)) {
+            return;
+        }
+        this.call('PDPMSPRestoreKey', [key.id]);
     }
 
     render() {
@@ -316,7 +329,9 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                 <code class="text-nowrap"><cu-wallet-display .wallet_id=${key.kid}></cu-wallet-display></code>
                 <span class="text-muted">${key.alg}</span>
                 ${key.revoked_at
-                    ? html`<span class="badge bg-secondary">Revoked</span>`
+                    ? html`
+                        <span class="badge bg-secondary">Revoked</span>
+                        <button class="btn btn-outline-success btn-sm" ?disabled=${this.busy} @click=${() => this.restoreKey(msp, key)}>Restore</button>`
                     : html`
                         <span class="badge bg-success">Active</span>
                         <button class="btn btn-danger btn-sm" ?disabled=${this.busy} @click=${() => this.revokeKey(msp, key)}>Revoke</button>`}
