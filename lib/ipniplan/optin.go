@@ -153,7 +153,7 @@ func releaseOptedOutIndexing(ctx context.Context, db *harmonydb.DB, limit int) (
 			return released, err
 		}
 		inOpen, inACL := sets.placement()
-		wrote, err := writePieceOnly(ctx, db, q.PieceCID, pc, q.PaddedSize, inOpen, inACL, true)
+		wrote, err := writePieceOnly(ctx, db, q.PieceCID, pc, q.PaddedSize, inOpen, inACL, true, false, indexClaim{})
 		if err != nil {
 			return released, err
 		}

@@ -19,20 +19,37 @@ import (
 // the piece CID and no payload or root ads, so nothing is indexed for it. Any
 // other piece gets its full plan once it is indexed, and is a no-op before that.
 func SyncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize int64) error {
-	return syncFromCluster(ctx, db, hs, pieceCID, rawSize, paddedSize, false)
+	return syncFromCluster(ctx, db, hs, pieceCID, rawSize, paddedSize, false, indexClaim{})
 }
 
 // SyncPieceOnly writes the piece-CID-only plan for a piece whose bytes cannot be
 // indexed, such as an opted-in piece that is not an error-free CAR, and drops any
 // indexing still queued for it.
 func SyncPieceOnly(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize int64) error {
-	return syncFromCluster(ctx, db, hs, pieceCID, rawSize, paddedSize, true)
+	return syncFromCluster(ctx, db, hs, pieceCID, rawSize, paddedSize, true, indexClaim{})
 }
+
+// SyncPieceOnlyClaimed is SyncPieceOnly for the indexing task that owns refID.
+// The claim check and the plan write are one transaction. A claim that no longer
+// owns the row writes nothing.
+func SyncPieceOnlyClaimed(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize, refID, taskID int64) error {
+	return syncFromCluster(ctx, db, hs, pieceCID, rawSize, paddedSize, true, indexClaim{refID: refID, taskID: taskID})
+}
+
+// indexClaim is an indexing task's ownership of one pdp_piecerefs row.
+// A zero refID means the caller is not holding a claim.
+type indexClaim struct {
+	refID  int64
+	taskID int64
+}
+
+func (c indexClaim) held() bool { return c.refID != 0 }
 
 // syncFromCluster is SyncFromCluster. forcePieceOnly forces the piece-CID-only plan
 // for bytes that cannot be indexed. An opted-out piece is checked again in the
-// transaction that writes that plan.
-func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize int64, forcePieceOnly bool) error {
+// transaction that writes that plan. claim, when held, is checked in that same
+// transaction, and a miss writes nothing.
+func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, rawSize, paddedSize int64, forcePieceOnly bool, claim indexClaim) error {
 	if hs == nil || db == nil {
 		return nil
 	}
@@ -67,7 +84,7 @@ func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 		return xerrors.Errorf("checking acl-pieces for IPNI plan of %s: %w", pc, err)
 	}
 	if pieceOnly {
-		wrote, err := writePieceOnly(ctx, db, pieceCID, pc, paddedSize, inOpen, inACL, !forcePieceOnly)
+		wrote, err := writePieceOnly(ctx, db, pieceCID, pc, paddedSize, inOpen, inACL, !forcePieceOnly, false, claim)
 		if err != nil {
 			return err
 		}
@@ -107,27 +124,64 @@ func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 // inOpen and inACL. When guardOptOut is set, the opt-in check, the plan write, and
 // the queue clear are one transaction: the piece's refs are locked first, and a
 // piece that is no longer opted out is left unchanged. wrote is then false.
-// guardOptOut is false for bytes that cannot be indexed.
-func writePieceOnly(ctx context.Context, db *harmonydb.DB, pieceCID string, pc cid.Cid, paddedSize int64, inOpen, inACL, guardOptOut bool) (wrote bool, err error) {
+// When keepPlanned is also set, a ref that already has a plan keeps it. That plan
+// may be for a different placement, so its ads are not replaced; refs with no plan
+// take its epoch and wrote is true. guardOptOut is false for bytes that cannot be
+// indexed. keepPlanned is false when the caller is replacing a plan.
+// claim, when held, is released in this transaction before the ads are written.
+// A claim that no longer owns its row leaves the plan unchanged.
+func writePieceOnly(ctx context.Context, db *harmonydb.DB, pieceCID string, pc cid.Cid, paddedSize int64, inOpen, inACL, guardOptOut, keepPlanned bool, claim indexClaim) (wrote bool, err error) {
 	proposed, err := PlanPieceOnly(pc, inOpen, inACL)
 	if err != nil {
 		return false, err
 	}
 	_, err = db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
 		wrote = false
-		if guardOptOut {
-			var ids []struct {
-				ID int64 `db:"id"`
+		if guardOptOut || claim.held() {
+			var refs []struct {
+				ID        int64 `db:"id"`
+				PlanEpoch int64 `db:"ipni_plan_epoch"`
 			}
-			if err := tx.Select(&ids, `SELECT id FROM pdp_piecerefs WHERE piece_cid = $1 ORDER BY id FOR UPDATE`, pieceCID); err != nil {
+			if err := tx.Select(&refs, `SELECT id, ipni_plan_epoch FROM pdp_piecerefs WHERE piece_cid = $1 ORDER BY id FOR UPDATE`, pieceCID); err != nil {
 				return false, xerrors.Errorf("locking piecerefs of %s: %w", pieceCID, err)
 			}
-			sets, err := pieceDataSetsTx(tx, pieceCID)
-			if err != nil {
-				return false, err
+			if claim.held() {
+				n, err := tx.Exec(`UPDATE pdp_piecerefs
+					SET needs_indexing = FALSE,
+					    indexing_task_id = NULL
+					WHERE id = $1 AND indexing_task_id = $2`, claim.refID, claim.taskID)
+				if err != nil {
+					return false, xerrors.Errorf("releasing indexing claim %d on piecerefs %d: %w", claim.taskID, claim.refID, err)
+				}
+				if n != 1 {
+					return false, xerrors.Errorf("indexing claim %d does not own piecerefs %d", claim.taskID, claim.refID)
+				}
 			}
-			if sets.optIn() != OPT_IN_NO {
-				return true, nil
+			if guardOptOut {
+				if keepPlanned {
+					var planned int64
+					for _, ref := range refs {
+						if ref.PlanEpoch > planned {
+							planned = ref.PlanEpoch
+						}
+					}
+					if planned != 0 {
+						if _, err := tx.Exec(`UPDATE pdp_piecerefs
+							SET ipni_plan_epoch = $2
+							WHERE piece_cid = $1 AND ipni_plan_epoch = 0`, pieceCID, planned); err != nil {
+							return false, xerrors.Errorf("stamping IPNI plan epoch of %s: %w", pieceCID, err)
+						}
+						wrote = true
+						return true, nil
+					}
+				}
+				sets, err := pieceDataSetsTx(tx, pieceCID)
+				if err != nil {
+					return false, err
+				}
+				if sets.optIn() != OPT_IN_NO {
+					return true, nil
+				}
 			}
 		}
 		recorded, err := loadAdsTx(tx, pieceCID, paddedSize)

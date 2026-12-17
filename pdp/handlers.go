@@ -301,6 +301,7 @@ func (p *PDPService) handleGetPieceStatus(w http.ResponseWriter, r *http.Request
 		PieceRawSize           uint64         `db:"piece_raw_size"`
 		CreatedAt              time.Time      `db:"created_at"`
 		Indexed                bool           `db:"indexed"`
+		CarIndexed             bool           `db:"car_indexed"`
 		IndexedAt              sql.NullTime   `db:"indexed_at"`
 		AdvertisementCreated   bool           `db:"advertisement_created"`
 		AdvertisementCreatedAt sql.NullTime   `db:"advertisement_created_at"`
@@ -315,8 +316,9 @@ func (p *PDPService) handleGetPieceStatus(w http.ResponseWriter, r *http.Request
 			pp.piece_raw_size,
 			pr.created_at,
 
-			-- Indexing status (true when CAR indexing completed and ready for/in IPNI)
+			-- Ready for IPNI: a plan is queued, an ad is being created, or one is already stored.
 			(pr.needs_ipni OR pr.ipni_task_id IS NOT NULL OR ia.ad_cid IS NOT NULL) as indexed,
+			pr.indexed_at IS NOT NULL as car_indexed,
 			pr.indexed_at,
 
 			-- Advertisement status
@@ -373,6 +375,7 @@ func (p *PDPService) handleGetPieceStatus(w http.ResponseWriter, r *http.Request
 		PieceCID     string     `json:"pieceCid"`
 		Status       string     `json:"status"`
 		Indexed      bool       `json:"indexed"`
+		CarIndexed   bool       `json:"carIndexed"`
 		IndexedAt    *time.Time `json:"indexedAt,omitempty"`
 		AdCreated    bool       `json:"adCreated"`
 		AdCreatedAt  *time.Time `json:"adCreatedAt,omitempty"`
@@ -382,10 +385,11 @@ func (p *PDPService) handleGetPieceStatus(w http.ResponseWriter, r *http.Request
 		Synced       bool       `json:"synced"`
 		SyncedAt     *time.Time `json:"syncedAt,omitempty"`
 	}{
-		PieceCID:  pieceInfo.CidV2.String(),
-		Status:    result.Status,
-		Indexed:   result.Indexed,
-		AdCreated: result.AdvertisementCreated,
+		PieceCID:   pieceInfo.CidV2.String(),
+		Status:     result.Status,
+		Indexed:    result.Indexed,
+		CarIndexed: result.CarIndexed,
+		AdCreated:  result.AdvertisementCreated,
 	}
 
 	if !result.IndexedAt.Valid {

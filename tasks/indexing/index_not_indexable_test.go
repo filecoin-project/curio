@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/require"
 
 	commcid "github.com/filecoin-project/go-fil-commcid"
@@ -72,9 +73,22 @@ func TestIntegration_SkipNotIndexableAdvertisesPieceCID(t *testing.T) {
 	require.Equal(t, ipniplan.SLOT_PUBLIC_PIECE, ads[0].Slot)
 	require.Equal(t, ipniplan.ENTRIES_EXPLICIT, ads[0].EntriesKind)
 
-	// Without the claim the row is not updated.
+	// A later plan, with the claim already released. A stale worker must not replace it.
+	full, err := ipniplan.Plan(v2, true, false, cid.Undef)
+	require.NoError(t, err)
+	_, err = ipniplan.ReplaceAds(ctx, db, pieceCID, paddedSize, full, false, true)
+	require.NoError(t, err)
+	var kept int64
+	require.NoError(t, db.QueryRow(ctx, `SELECT ipni_plan_epoch FROM pdp_piecerefs WHERE id = $1`, id).Scan(&kept))
+
 	_, err = task.skipNotIndexable(ctx, harmonytask.TaskID(78), id, pieceCID, rawSize, paddedSize, ErrPieceNotIndexable)
 	require.Error(t, err)
+	var still int64
+	require.NoError(t, db.QueryRow(ctx, `SELECT ipni_plan_epoch FROM pdp_piecerefs WHERE id = $1`, id).Scan(&still))
+	require.Equal(t, kept, still)
+	ads, err = ipniplan.LoadAds(ctx, db, pieceCID, paddedSize)
+	require.NoError(t, err)
+	require.Len(t, ads, 2)
 }
 
 func TestIntegration_FinishIndexedKeepsClaimWhenPlanFails(t *testing.T) {

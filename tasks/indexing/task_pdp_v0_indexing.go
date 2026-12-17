@@ -247,23 +247,14 @@ func (P *PDPIndexingV0Task) ensurePrivateIndex(ctx context.Context, pcid2 cid.Ci
 // skipNotIndexable ends the indexing claim on a piece whose bytes are not an
 // error-free CAR and reports the task done. The piece still gets the IPNI ads
 // that name its piece CID, but no payload or root ads, which need the index.
-// It does not run the full plan sync, which would queue indexing a second time.
+// The claim check and that plan are one transaction, so a stale worker does not
+// replace a plan after its claim is gone. It does not run the full plan sync,
+// which would queue indexing a second time.
 // The caller owns taskID for that piecerefs row.
 func (P *PDPIndexingV0Task) skipNotIndexable(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string, rawSize uint64, padded abi.PaddedPieceSize, cause error) (bool, error) {
 	log.Debugw("Piece is not an error-free CAR, advertising its piece CID only", "piece_cid", pieceCID, "id", id, "error", cause)
-	// Plan first: a failure here retries this task with its claim intact.
-	if err := ipniplan.SyncPieceOnly(ctx, P.db, P.hs, pieceCID, int64(rawSize), int64(padded)); err != nil {
+	if err := ipniplan.SyncPieceOnlyClaimed(ctx, P.db, P.hs, pieceCID, int64(rawSize), int64(padded), id, int64(taskID)); err != nil {
 		return false, xerrors.Errorf("skipping non-CAR piece: writing piece-only IPNI plan: %w", err)
-	}
-	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs
-		SET needs_indexing = FALSE,
-		    indexing_task_id = NULL
-		WHERE id = $1 AND indexing_task_id = $2`, id, taskID)
-	if err != nil {
-		return false, xerrors.Errorf("skipping non-CAR piece: updating pipeline: %w", err)
-	}
-	if n != 1 {
-		return false, xerrors.Errorf("skipping non-CAR piece: updated %d rows", n)
 	}
 	return true, nil
 }

@@ -269,7 +269,7 @@ func TestIntegration_GuardedPieceOnlyLeavesOptedInQueue(t *testing.T) {
 	ref := f.ref(piece, false, true)
 	f.link(1, piece, ref)
 
-	wrote, err := writePieceOnly(f.ctx, f.db, piece, f.v2(piece), testPaddedSize, true, false, true)
+	wrote, err := writePieceOnly(f.ctx, f.db, piece, f.v2(piece), testPaddedSize, true, false, true, false, indexClaim{})
 	require.NoError(t, err)
 	require.False(t, wrote)
 
@@ -315,6 +315,41 @@ func TestIntegration_SyncPieceOnlyDropsQueuedIndexing(t *testing.T) {
 	require.NotZero(t, got.PlanEpoch)
 	require.True(t, got.NeedsIPNI)
 	require.False(t, got.NeedsIndexing)
+	require.Equal(t, pieceOnlySlots, f.ads(piece))
+}
+
+func TestIntegration_SyncPieceOnlyClaimedLeavesPlanWhenClaimIsGone(t *testing.T) {
+	f := newOptInFixture(t)
+	f.dataSet(1, ptr(true))
+
+	piece := pieceCID(t, 1)
+	f.placeOpen(piece)
+	ref := f.ref(piece, false, true)
+	f.link(1, piece, ref)
+	_, err := f.db.Exec(f.ctx, `UPDATE pdp_piecerefs SET indexing_task_id = 77 WHERE id = $1`, ref)
+	require.NoError(t, err)
+
+	// A full plan is already stored. The indexing task 77 still owns the ref.
+	full, err := Plan(f.v2(piece), true, false, cid.Undef)
+	require.NoError(t, err)
+	_, err = ReplaceAds(f.ctx, f.db, piece, testPaddedSize, full, false, true)
+	require.NoError(t, err)
+	before := f.state(ref)
+	require.NotZero(t, before.PlanEpoch)
+	require.True(t, before.IndexingTask.Valid)
+	payload := map[int]int16{0: ENTRIES_PAYLOAD, SLOT_PUBLIC_PIECE: ENTRIES_EXPLICIT}
+	require.Equal(t, payload, f.ads(piece))
+
+	err = SyncPieceOnlyClaimed(f.ctx, f.db, f.hs, piece, testRawSize, testPaddedSize, ref, 78)
+	require.Error(t, err)
+	require.Equal(t, before, f.state(ref), "a stale claim does not replace the plan or release the owner")
+	require.Equal(t, payload, f.ads(piece))
+
+	require.NoError(t, SyncPieceOnlyClaimed(f.ctx, f.db, f.hs, piece, testRawSize, testPaddedSize, ref, 77))
+	got := f.state(ref)
+	require.False(t, got.NeedsIndexing)
+	require.False(t, got.IndexingTask.Valid)
+	require.True(t, got.NeedsIPNI)
 	require.Equal(t, pieceOnlySlots, f.ads(piece))
 }
 
