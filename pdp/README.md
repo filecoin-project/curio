@@ -934,7 +934,7 @@ The MSP verifier expects a short-lived JWT in the `Authorization: Bearer <JWT>` 
 **Claims**
 
 - `iss`: the MSP's issuer, as registered.
-- `aud`: this provider's external address with its port, if any, and no path, for example `https://sp.example.com`. The UI shows the value. It must be a single string; a list is refused.
+- `aud`: the public URL configured on the node serving PDP requests, as a single string with the scheme, host, and any explicit port but no path (for example, `https://sp.example.com:8443`). The management UI shows its own node's value, which may differ.
 - `exp`: required Unix timestamp in seconds. Fractional seconds are discarded. The credential expires at `exp` + 30 seconds. For `witness.read`, `exp` may be at most 5 minutes 30 seconds ahead.
 - `nbf`: optional start time in seconds since the Unix epoch. Fractional seconds are allowed. Curio accepts a credential up to 30 seconds before this time to allow for clock skew.
 - `iat`: ignored.

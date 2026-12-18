@@ -132,7 +132,7 @@ func (p *PDPService) handlePieceInclusionProofs(w http.ResponseWriter, r *http.R
 		case errors.Is(err, ErrMSPForbidden):
 			writeInclusionProofsError(w, http.StatusForbidden, INCLUSION_PROOF_FORBIDDEN, "this MSP cannot request inclusion proofs")
 		default:
-			writeInclusionProofsError(w, http.StatusServiceUnavailable, INCLUSION_PROOF_AUTH_UNAVAILABLE, "authorization is temporarily unavailable")
+			writeInclusionProofsError(w, http.StatusServiceUnavailable, INCLUSION_PROOF_AUTH_UNAVAILABLE, "authorization is unavailable")
 		}
 		return
 	}
