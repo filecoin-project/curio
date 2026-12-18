@@ -29,8 +29,8 @@ type snapshotSection struct {
 
 // SnapshotProofs returns one inclusion proof per entry of leaves, in order, for the
 // piece whose commitment is root. layer is the full snapshot layer at layerIdx as
-// concatenated nodes, and data is the raw piece of rawSize bytes. Each section that
-// holds a requested leaf is read once, at most parallelism sections at a time.
+// concatenated nodes, and data is the raw piece of rawSize bytes. Each requested
+// section is processed once, with up to max(1, parallelism) sections in flight.
 func SnapshotProofs(ctx context.Context, data io.ReaderAt, rawSize uint64, root [NODE_SIZE]byte, layerIdx int, layer []byte, leaves []int64, parallelism int) ([]*RawMerkleProof, error) {
 	nodes := int64(len(layer)) / NODE_SIZE
 	if len(layer) == 0 || len(layer)%NODE_SIZE != 0 || nodes&(nodes-1) != 0 {

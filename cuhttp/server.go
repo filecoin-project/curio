@@ -107,6 +107,7 @@ func attachRouters(ctx context.Context, r *chi.Mux, d *deps.Deps, sd *ServiceDep
 			HashSpaces: d.HashSpaces,
 			Local:      d.LocalStore,
 
+			MSPAudience:  pdp.MSPAudience(&d.Cfg.HTTP),
 			WitnessCache: d.IndexStore,
 			Denylist:     df,
 		}, ipp); err != nil {

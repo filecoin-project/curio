@@ -33,12 +33,14 @@ const (
 	INCLUSION_PROOF_MAX_BODY      = 4 << 10
 	INCLUSION_PROOF_MAX_REQUESTS  = 8
 	INCLUSION_PROOF_SECTION_READS = 8
-	// Must equal pdpv0.PaddedReadSize, which the save-cache task builds the layer with.
-	INCLUSION_PROOF_SECTION_SIZE = 4 << 20
+	INCLUSION_PROOF_SECTION_SIZE  = proof.PADDED_CACHE_SECTION_SIZE
 )
 
 const (
 	INCLUSION_PROOF_INVALID_REQUEST    = "invalid_request"
+	INCLUSION_PROOF_UNAUTHENTICATED    = "unauthenticated"
+	INCLUSION_PROOF_FORBIDDEN          = "forbidden"
+	INCLUSION_PROOF_AUTH_UNAVAILABLE   = "auth_unavailable"
 	INCLUSION_PROOF_NOT_FOUND          = "not_found"
 	INCLUSION_PROOF_BLOCKED            = "blocked"
 	INCLUSION_PROOF_NOT_READY          = "witness_not_ready"
@@ -47,7 +49,11 @@ const (
 	INCLUSION_PROOF_TOO_MANY_REQUESTS  = "too_many_requests"
 )
 
-var errWitnessNotReady = errors.New("witness cache is not ready")
+var (
+	errWitnessNotReady     = errors.New("witness cache is not ready")
+	errWitnessCopyMissing  = errors.New("piece not found in this hash space")
+	errWitnessUnreferenced = errors.New("no PDP reference matches the piece")
+)
 
 type WitnessPieceReader interface {
 	HasPiece(ctx context.Context, pc cid.Cid) (bool, error)
@@ -82,7 +88,7 @@ type inclusionProofsError struct {
 	Message string `json:"message"`
 }
 
-// handlePieceInclusionProofs returns Merkle inclusion proofs for leaves of a public piece.
+// handlePieceInclusionProofs returns Merkle inclusion proofs for a piece authorized by an MSP credential.
 func (p *PDPService) handlePieceInclusionProofs(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	w.Header().Set("Cache-Control", "no-store")
@@ -117,6 +123,20 @@ func (p *PDPService) handlePieceInclusionProofs(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	grant, err := p.verifyWitness(r, piece.CidV2.String())
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrMSPUnauthenticated):
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeInclusionProofsError(w, http.StatusUnauthorized, INCLUSION_PROOF_UNAUTHENTICATED, "a valid MSP credential is required")
+		case errors.Is(err, ErrMSPForbidden):
+			writeInclusionProofsError(w, http.StatusForbidden, INCLUSION_PROOF_FORBIDDEN, "this MSP cannot request inclusion proofs")
+		default:
+			writeInclusionProofsError(w, http.StatusServiceUnavailable, INCLUSION_PROOF_AUTH_UNAVAILABLE, "authorization is temporarily unavailable")
+		}
+		return
+	}
+
 	if p.witnessDenylist != nil {
 		denied, ready := p.witnessDenylist.IsDenied(piece.CidV2)
 		if !ready {
@@ -137,14 +157,14 @@ func (p *PDPService) handlePieceInclusionProofs(w http.ResponseWriter, r *http.R
 	}
 	proofs, err := func() ([]*proof.RawMerkleProof, error) {
 		defer func() { <-p.witnessSlots }()
-		return p.inclusionProofs(ctx, piece, paddedSize, root, leaves)
+		return p.inclusionProofs(ctx, piece, paddedSize, root, leaves, grant.RestrictedPieces)
 	}()
 	switch {
 	case err == nil:
 	case errors.Is(err, errWitnessNotReady):
 		writeInclusionProofsError(w, http.StatusServiceUnavailable, INCLUSION_PROOF_NOT_READY, "inclusion proofs are not ready yet")
 		return
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, errWitnessCopyMissing), errors.Is(err, errWitnessUnreferenced):
 		writeInclusionProofsError(w, http.StatusNotFound, INCLUSION_PROOF_NOT_FOUND, "piece not found")
 		return
 	case ctx.Err() != nil:
@@ -196,19 +216,21 @@ func validateLeafIndices(indices []*uint64, leafCount uint64) ([]uint64, error) 
 	return leaves, nil
 }
 
-// inclusionProofs returns proofs for leaves, each checked against root.
-func (p *PDPService) inclusionProofs(ctx context.Context, piece *PieceCidInfo, paddedSize abi.PaddedPieceSize, root [proof.NODE_SIZE]byte, leaves []uint64) ([]*proof.RawMerkleProof, error) {
+// inclusionProofs verifies each proof against root and only tries ACL storage for an authorized request.
+func (p *PDPService) inclusionProofs(ctx context.Context, piece *PieceCidInfo, paddedSize abi.PaddedPieceSize, root [proof.NODE_SIZE]byte, leaves []uint64, allowRestricted bool) ([]*proof.RawMerkleProof, error) {
 	indices := make([]int64, len(leaves))
 	for i, leaf := range leaves {
 		indices[i] = int64(leaf)
 	}
 
-	var proofs []*proof.RawMerkleProof
-	var err error
-	if paddedSize <= proof.MIN_PADDED_PIECE_SIZE_FOR_CACHE {
-		proofs, err = p.memtreeWitnesses(ctx, piece, paddedSize, root, indices)
-	} else {
-		proofs, err = p.snapshotWitnesses(ctx, piece, paddedSize, root, indices)
+	prove := p.memtreeWitnesses
+	if paddedSize > proof.MIN_PADDED_PIECE_SIZE_FOR_CACHE {
+		prove = p.snapshotWitnesses
+	}
+	proofs, err := prove(ctx, p.witnessPieces, piece, paddedSize, root, indices)
+	// Placement can remove the public copy between section reads.
+	if allowRestricted && errors.Is(err, errWitnessCopyMissing) {
+		proofs, err = prove(ctx, p.witnessACLPieces, piece, paddedSize, root, indices)
 	}
 	if err != nil {
 		return nil, err
@@ -221,19 +243,29 @@ func (p *PDPService) inclusionProofs(ctx context.Context, piece *PieceCidInfo, p
 	return proofs, nil
 }
 
-func (p *PDPService) openWitnessPiece(ctx context.Context, piece *PieceCidInfo) (storiface.Reader, error) {
-	data, err := p.witnessPieces.ReadPiece(ctx, piece.CidV2, int64(piece.RawSize))
+// witnessReadError classifies a missing copy only for errors from the piece reader.
+func witnessReadError(err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return errWitnessCopyMissing
+	}
+	return err
+}
+
+// openWitnessPiece opens the piece in a hash space authorized for this request.
+func openWitnessPiece(ctx context.Context, pieces WitnessPieceReader, piece *PieceCidInfo) (storiface.Reader, error) {
+	data, err := pieces.ReadPiece(ctx, piece.CidV2, int64(piece.RawSize))
 	if err != nil {
-		return nil, xerrors.Errorf("opening piece: %w", err)
+		return nil, xerrors.Errorf("opening piece: %w", witnessReadError(err))
 	}
 	if data == nil {
-		return nil, os.ErrNotExist
+		return nil, errWitnessCopyMissing
 	}
 	return data, nil
 }
 
-func (p *PDPService) memtreeWitnesses(ctx context.Context, piece *PieceCidInfo, paddedSize abi.PaddedPieceSize, root [proof.NODE_SIZE]byte, leaves []int64) ([]*proof.RawMerkleProof, error) {
-	data, err := p.openWitnessPiece(ctx, piece)
+// memtreeWitnesses builds the full tree for an authorized piece within the memory threshold.
+func (p *PDPService) memtreeWitnesses(ctx context.Context, pieces WitnessPieceReader, piece *PieceCidInfo, paddedSize abi.PaddedPieceSize, root [proof.NODE_SIZE]byte, leaves []int64) ([]*proof.RawMerkleProof, error) {
+	data, err := openWitnessPiece(ctx, pieces, piece)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +278,7 @@ func (p *PDPService) memtreeWitnesses(ctx context.Context, piece *PieceCidInfo, 
 	// The piece file is found by root, so a CID with another raw size opens it too.
 	memtree, err := proof.BuildSha254Memtree(padded, unpadded)
 	if err != nil {
-		err = xerrors.Errorf("building piece tree: %w", err)
+		err = xerrors.Errorf("building piece tree: %w", witnessReadError(err))
 		if errors.Is(err, io.ErrUnexpectedEOF) {
 			return nil, p.unreferencedOr(ctx, piece, err)
 		}
@@ -268,13 +300,13 @@ func (p *PDPService) memtreeWitnesses(ctx context.Context, piece *PieceCidInfo, 
 }
 
 // snapshotWitnesses proves leaves from the cached layer and queues a rebuild if it is unusable.
-func (p *PDPService) snapshotWitnesses(ctx context.Context, piece *PieceCidInfo, paddedSize abi.PaddedPieceSize, root [proof.NODE_SIZE]byte, leaves []int64) ([]*proof.RawMerkleProof, error) {
-	has, err := p.witnessPieces.HasPiece(ctx, piece.CidV2)
+func (p *PDPService) snapshotWitnesses(ctx context.Context, pieces WitnessPieceReader, piece *PieceCidInfo, paddedSize abi.PaddedPieceSize, root [proof.NODE_SIZE]byte, leaves []int64) ([]*proof.RawMerkleProof, error) {
+	has, err := pieces.HasPiece(ctx, piece.CidV2)
 	if err != nil {
-		return nil, xerrors.Errorf("finding piece: %w", err)
+		return nil, xerrors.Errorf("finding piece: %w", witnessReadError(err))
 	}
 	if !has {
-		return nil, os.ErrNotExist
+		return nil, errWitnessCopyMissing
 	}
 	if p.witnessCache == nil {
 		return nil, errWitnessNotReady
@@ -290,7 +322,7 @@ func (p *PDPService) snapshotWitnesses(ctx context.Context, piece *PieceCidInfo,
 		return nil, p.requestWitnessCache(ctx, piece)
 	}
 
-	data, err := p.openWitnessPiece(ctx, piece)
+	data, err := openWitnessPiece(ctx, pieces, piece)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +333,7 @@ func (p *PDPService) snapshotWitnesses(ctx context.Context, piece *PieceCidInfo,
 	if errors.Is(err, proof.ErrSnapshotRoot) {
 		return nil, p.requestWitnessCache(ctx, piece)
 	}
-	return proofs, err
+	return proofs, witnessReadError(err)
 }
 
 // witnessLayerBytes concatenates nodes if they are the piece's complete layer.
@@ -339,7 +371,7 @@ func (p *PDPService) requestWitnessCache(ctx context.Context, piece *PieceCidInf
 	return p.unreferencedOr(ctx, piece, errWitnessNotReady)
 }
 
-// unreferencedOr returns cause, or os.ErrNotExist if no PDP reference matches the piece.
+// unreferencedOr returns cause if a PDP reference matches the CID and raw size, or errWitnessUnreferenced otherwise.
 func (p *PDPService) unreferencedOr(ctx context.Context, piece *PieceCidInfo, cause error) error {
 	var referenced bool
 	err := p.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pdp_piecerefs pr WHERE `+witnessPieceRefs+`)`,
@@ -348,7 +380,7 @@ func (p *PDPService) unreferencedOr(ctx context.Context, piece *PieceCidInfo, ca
 		return xerrors.Errorf("finding PDP references of piece: %w", err)
 	}
 	if !referenced {
-		return os.ErrNotExist
+		return errWitnessUnreferenced
 	}
 	return cause
 }

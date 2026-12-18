@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,6 +110,8 @@ func TestUploadThenProve(t *testing.T) {
 type uploadProveHarness struct {
 	ctx     context.Context
 	db      *harmonydb.DB
+	root    string
+	stop    func()
 	hs      *hashfolder.Cluster
 	cpr     *cachedreader.CachedPieceReader
 	pieceIO piecestore.PieceIO
@@ -118,9 +121,6 @@ type uploadProveHarness struct {
 
 func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
 	db, err := harmonydb.NewFromConfigWithITestID(t)
 	require.NoError(t, err)
 
@@ -139,11 +139,19 @@ func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(storageDir, "sectorstore.json"), mb, 0o644))
 
+	return startUploadProveHarness(t, db, root)
+}
+
+func startUploadProveHarness(t *testing.T, db *harmonydb.DB, root string) *uploadProveHarness {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
 	bls := &paths.BasicLocalStorage{PathToJSON: filepath.Join(root, "storage.json")}
 	index := paths.NewDBIndex(nil, db)
 	localStore, err := paths.NewLocal(ctx, bls, index, "")
 	require.NoError(t, err)
-	require.NoError(t, localStore.OpenPath(ctx, storageDir))
+	require.NoError(t, localStore.OpenPath(ctx, filepath.Join(root, "storage")))
 
 	remote, err := paths.NewRemote(localStore, index, nil, 20, &paths.DefaultPartialFileHandler{})
 	require.NoError(t, err)
@@ -160,7 +168,8 @@ func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	hs, err := hashfolder.NewCluster(ctx, db, drives, nil)
 	require.NoError(t, err)
 	require.NotNil(t, hs)
-	t.Cleanup(func() { require.NoError(t, hs.Close()) })
+	closeCluster := sync.OnceFunc(func() { require.NoError(t, hs.Close()) })
+	t.Cleanup(closeCluster)
 
 	cpr := cachedreader.NewCachedPieceReader(
 		db,
@@ -208,11 +217,9 @@ func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	mux := chi.NewMux()
 	_ = cuhttp.MountRetrievalPublicRoutes(ctx, mux, deps)
 
-	svcCtx, svcCancel := context.WithCancel(ctx)
-	t.Cleanup(svcCancel)
 	pieceIO := piecestore.New(remote, localStore, index)
 	cache := &saveCacheTestStore{}
-	require.NoError(t, pdp.MountRoutes(svcCtx, mux, pdp.MountDeps{
+	require.NoError(t, pdp.MountRoutes(ctx, mux, pdp.MountDeps{
 		DB:         db,
 		PieceIO:    pieceIO,
 		EthClient:  uploadProveEthClient{},
@@ -221,6 +228,7 @@ func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 		Local:      localStore,
 
 		WitnessCache: cache,
+		MSPAudience:  witnessTestAudience,
 	}, nil))
 
 	srv := httptest.NewServer(mux)
@@ -229,11 +237,17 @@ func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	return &uploadProveHarness{
 		ctx:     ctx,
 		db:      db,
+		root:    root,
 		hs:      hs,
 		cpr:     cpr,
 		pieceIO: pieceIO,
 		cache:   cache,
 		srv:     srv,
+		stop: func() {
+			srv.Close()
+			cancel()
+			closeCluster()
+		},
 	}
 }
 
