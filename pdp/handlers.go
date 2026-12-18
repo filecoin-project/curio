@@ -100,10 +100,12 @@ type PDPService struct {
 
 	ipOffenseThrottle *IPOffenseThrottle
 
-	witnessPieces   WitnessPieceReader
-	witnessCache    WitnessCache
-	witnessDenylist WitnessDenylist
-	witnessSlots    chan struct{}
+	verifyWitness    func(*http.Request, string) (MSPGrant, error)
+	witnessPieces    WitnessPieceReader
+	witnessACLPieces WitnessPieceReader
+	witnessCache     WitnessCache
+	witnessDenylist  WitnessDenylist
+	witnessSlots     chan struct{}
 }
 
 type PDPServiceNodeApi interface {
@@ -111,46 +113,36 @@ type PDPServiceNodeApi interface {
 }
 
 // NewPDPService creates a new instance of PDPService with the provided stores.
-func NewPDPService(
-	ctx context.Context,
-	db *harmonydb.DB,
-	pieceIO piecestore.PieceIO,
-	ec ethchain.EthClient,
-	fc PDPServiceNodeApi,
-	sn ETHTxSender,
-	alertTask *alertmanager.AlertTask,
-	ipp *ipni_provider.Provider,
-	hashSpaces *hashfolder.Cluster,
-	local *paths.Local,
-	witnessCache WitnessCache,
-	witnessDenylist WitnessDenylist) *PDPService {
+func NewPDPService(ctx context.Context, d MountDeps, ipp *ipni_provider.Provider) *PDPService {
 	auth := &NullAuth{}
-	pullStore := NewDBPullStore(db)
-	pullValidator := NewEthCallValidator(ec, db)
+	pullStore := NewDBPullStore(d.DB)
+	pullValidator := NewEthCallValidator(d.EthClient, d.DB)
 
 	p := &PDPService{
 		Auth:       auth,
-		db:         db,
-		pieceIO:    pieceIO,
-		hashSpaces: hashSpaces,
-		local:      local,
+		db:         d.DB,
+		pieceIO:    d.PieceIO,
+		hashSpaces: d.HashSpaces,
+		local:      d.Local,
 
-		sender:    sn,
-		ethClient: ec,
-		filClient: fc,
+		sender:    d.EthSender,
+		ethClient: d.EthClient,
+		filClient: d.Chain,
 
-		alertTask: alertTask,
+		alertTask: d.AlertTask,
 
-		pullHandler: NewPullHandler(auth, pullStore, pullValidator, db, ec),
+		pullHandler: NewPullHandler(auth, pullStore, pullValidator, d.DB, d.EthClient),
 
 		ipp: ipp,
 
 		ipOffenseThrottle: NewIPOffenseThrottle(defaultIPOffensePolicies()),
 
-		witnessPieces:   pieceprovider.NewOpenPieceReader(hashSpaces),
-		witnessCache:    witnessCache,
-		witnessDenylist: witnessDenylist,
-		witnessSlots:    make(chan struct{}, INCLUSION_PROOF_MAX_REQUESTS),
+		verifyWitness:    NewMSPVerifier(d.DB, d.MSPAudience).VerifyWitness,
+		witnessPieces:    pieceprovider.NewOpenPieceReader(d.HashSpaces),
+		witnessACLPieces: pieceprovider.NewACLPieceReader(d.HashSpaces),
+		witnessCache:     d.WitnessCache,
+		witnessDenylist:  d.Denylist,
+		witnessSlots:     make(chan struct{}, INCLUSION_PROOF_MAX_REQUESTS),
 	}
 
 	go p.ipOffenseThrottle.RunCleanup(ctx)
@@ -227,7 +219,7 @@ func Routes(r chi.Router, p *PDPService) {
 		// GET /pdp/piece/{pieceCid}/status - Get indexing/IPNI status for a piece
 		r.Get("/piece/{pieceCid}/status", p.handleGetPieceStatus)
 
-		// POST /pdp/piece/{pieceCid}/inclusion-proofs - Get Merkle inclusion proofs for leaves of a public piece
+		// POST /pdp/piece/{pieceCid}/inclusion-proofs - Get Merkle inclusion proofs for an authorized MSP
 		r.Post("/piece/{pieceCid}/inclusion-proofs", p.handlePieceInclusionProofs)
 
 		// Routes for piece storage and retrieval

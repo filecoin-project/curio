@@ -3,16 +3,21 @@ package pdpv0
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math/rand"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/require"
 
@@ -25,6 +30,45 @@ import (
 	"github.com/filecoin-project/curio/lib/storiface"
 	"github.com/filecoin-project/curio/pdp"
 )
+
+const witnessTestAudience = "https://sp.example.com"
+
+type witnessMSP struct {
+	id     int64
+	issuer string
+	key    ed25519.PrivateKey
+}
+
+func newWitnessMSP(t *testing.T, h *uploadProveHarness, issuer string, restricted bool) witnessMSP {
+	t.Helper()
+	pub, key, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	m := witnessMSP{issuer: issuer, key: key}
+	err = h.db.QueryRow(h.ctx, `
+		INSERT INTO pdp_msps (issuer, witness_read, witness_restricted_pieces)
+		VALUES ($1, TRUE, $2) RETURNING id`, issuer, restricted).Scan(&m.id)
+	require.NoError(t, err)
+	_, err = h.db.Exec(h.ctx, `
+		INSERT INTO pdp_msp_keys (msp_id, key_id, alg, public_key)
+		VALUES ($1, 'test-key', $2, $3)`, m.id, pdp.MSP_ALG_EDDSA, []byte(pub))
+	require.NoError(t, err)
+	return m
+}
+
+func (m witnessMSP) token(t *testing.T, piece cid.Cid) string {
+	t.Helper()
+	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+		"iss":      m.issuer,
+		"aud":      witnessTestAudience,
+		"exp":      time.Now().Add(pdp.MSP_WITNESS_READ_MAX_TTL).Unix(),
+		"op":       pdp.MSP_OP_WITNESS_READ,
+		"pieceCid": piece.String(),
+	})
+	token.Header["kid"] = "test-key"
+	signed, err := token.SignedString(m.key)
+	require.NoError(t, err)
+	return signed
+}
 
 type testWitness struct {
 	LeafIndex uint64   `json:"leafIndex"`
@@ -68,11 +112,17 @@ func uploadWitnessPiece(t *testing.T, h *uploadProveHarness, raw []byte, read st
 	return v1, v2
 }
 
-func requestWitnesses(t *testing.T, h *uploadProveHarness, piece cid.Cid, leaves []uint64) (int, []testWitness, string) {
+func requestWitnesses(t *testing.T, h *uploadProveHarness, piece cid.Cid, leaves []uint64, token string) (int, []testWitness, string) {
 	t.Helper()
 	body, err := json.Marshal(map[string][]uint64{"leafIndices": leaves})
 	require.NoError(t, err)
-	res, err := http.Post(h.srv.URL+"/pdp/piece/"+piece.String()+"/inclusion-proofs", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.srv.URL+"/pdp/piece/"+piece.String()+"/inclusion-proofs", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	text := uploadProveHTTPBody(t, res)
 	var decoded struct {
@@ -83,9 +133,9 @@ func requestWitnesses(t *testing.T, h *uploadProveHarness, piece cid.Cid, leaves
 	return res.StatusCode, decoded.Witnesses, decoded.Code
 }
 
-func requireWitnesses(t *testing.T, h *uploadProveHarness, v1, v2 cid.Cid, leaves []uint64) []testWitness {
+func requireWitnesses(t *testing.T, h *uploadProveHarness, v1, v2 cid.Cid, leaves []uint64, token string) []testWitness {
 	t.Helper()
-	status, witnesses, code := requestWitnesses(t, h, v2, leaves)
+	status, witnesses, code := requestWitnesses(t, h, v2, leaves, token)
 	require.Equal(t, http.StatusOK, status, code)
 	require.Len(t, witnesses, len(leaves))
 
@@ -138,33 +188,46 @@ func (r *interruptedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func runSaveCache(t *testing.T, h *uploadProveHarness, v1 cid.Cid, reader PieceReader) error {
+func claimSaveCache(t *testing.T, h *uploadProveHarness, v1 cid.Cid) harmonytask.TaskID {
 	t.Helper()
 	const taskID = harmonytask.TaskID(9001)
-	n, err := h.db.Exec(h.ctx, `UPDATE pdp_piecerefs SET save_cache_task_id = $1 WHERE piece_cid = $2 AND needs_save_cache = TRUE`, taskID, v1.String())
+	n, err := h.db.Exec(h.ctx, `
+		UPDATE pdp_piecerefs SET save_cache_task_id = $1
+		WHERE piece_cid = $2 AND needs_save_cache = TRUE AND save_cache_task_id IS NULL`, taskID, v1.String())
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
-	_, err = NewTaskPDPSaveCache(h.db, reader, h.cache).Do(h.ctx, taskID, func() bool { return true })
-	return err
+	return taskID
+}
+
+func runSaveCache(t *testing.T, h *uploadProveHarness, taskID harmonytask.TaskID) {
+	t.Helper()
+	done, err := NewTaskPDPSaveCache(h.db, h.cpr, h.cache).Do(h.ctx, taskID, func() bool { return true })
+	require.NoError(t, err)
+	require.True(t, done)
 }
 
 func TestInclusionProofsSmallPieces(t *testing.T) {
 	h := newUploadProveHarness(t)
+	public := newWitnessMSP(t, h, "https://public.example.com", false)
 
 	t.Run("public piece", func(t *testing.T) {
 		raw := bytes.Repeat([]byte{0xab}, 1024)
 		v1, v2 := uploadWitnessPiece(t, h, raw, "")
 		lastLeaf := uint64(padreader.PaddedSize(uint64(len(raw))).Padded())/proof.NODE_SIZE - 1
-		requireWitnesses(t, h, v1, v2, []uint64{5, 0, lastLeaf})
+		status, _, _ := requestWitnesses(t, h, v2, []uint64{0}, "")
+		require.Equal(t, http.StatusUnauthorized, status)
+		requireWitnesses(t, h, v1, v2, []uint64{5, 0, lastLeaf}, public.token(t, v2))
 	})
 
 	t.Run("CID with another raw size", func(t *testing.T) {
 		raw := bytes.Repeat([]byte{0xcd}, 1024)
-		v1, _ := uploadWitnessPiece(t, h, raw, "")
+		v1, v2 := uploadWitnessPiece(t, h, raw, "")
 		for _, size := range []uint64{1023, 1025} {
 			other, err := commcid.PieceCidV2FromV1(v1, size)
 			require.NoError(t, err)
-			status, _, code := requestWitnesses(t, h, other, []uint64{0})
+			status, _, _ := requestWitnesses(t, h, v2, []uint64{0}, public.token(t, other))
+			require.Equal(t, http.StatusUnauthorized, status, "token bound to a different raw size")
+			status, _, code := requestWitnesses(t, h, other, []uint64{0}, public.token(t, other))
 			require.Equal(t, http.StatusNotFound, status, "raw size %d", size)
 			require.Equal(t, pdp.INCLUSION_PROOF_NOT_FOUND, code)
 		}
@@ -182,22 +245,33 @@ func TestInclusionProofsSmallPieces(t *testing.T) {
 			require.NoError(t, h.hs.Public.DeleteCID(h.ctx, v2.String()))
 			_, err = h.hs.Public.WriteLocal(locations[0].StorageID, v2, bytes.NewReader(data))
 			require.NoError(t, err)
-			status, _, code := requestWitnesses(t, h, v2, []uint64{0})
+			status, _, code := requestWitnesses(t, h, v2, []uint64{0}, public.token(t, v2))
 			require.Equal(t, http.StatusServiceUnavailable, status, name)
 			require.Equal(t, pdp.INCLUSION_PROOF_READ_FAILED, code, name)
 		}
 	})
 
 	t.Run("restricted piece", func(t *testing.T) {
-		_, v2 := uploadWitnessPiece(t, h, feeCAR(t), pdp.DATASET_READ_RESTRICTED)
-		status, _, code := requestWitnesses(t, h, v2, []uint64{0})
+		v1, v2 := uploadWitnessPiece(t, h, feeCAR(t), pdp.DATASET_READ_RESTRICTED)
+		status, _, code := requestWitnesses(t, h, v2, []uint64{0}, public.token(t, v2))
 		require.Equal(t, http.StatusNotFound, status)
 		require.Equal(t, pdp.INCLUSION_PROOF_NOT_FOUND, code)
+
+		restricted := newWitnessMSP(t, h, "https://restricted.example.com", true)
+		token := restricted.token(t, v2)
+		requireWitnesses(t, h, v1, v2, []uint64{0}, token)
+
+		req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, h.srv.URL+"/piece/"+v2.String(), nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		res, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusNotFound, res.StatusCode, uploadProveHTTPBody(t, res))
 	})
 
 	t.Run("unknown piece", func(t *testing.T) {
 		_, v2 := witnessPieceCIDs(t, bytes.Repeat([]byte{0x17}, 2000))
-		status, _, code := requestWitnesses(t, h, v2, []uint64{0})
+		status, _, code := requestWitnesses(t, h, v2, []uint64{0}, public.token(t, v2))
 		require.Equal(t, http.StatusNotFound, status)
 		require.Equal(t, pdp.INCLUSION_PROOF_NOT_FOUND, code)
 	})
@@ -207,12 +281,14 @@ func TestInclusionProofsSmallPieces(t *testing.T) {
 // through a data set add and a lost or damaged cache, to being held only by acl-pieces.
 func TestInclusionProofsLargePiece(t *testing.T) {
 	h := newUploadProveHarness(t)
-	ctx := h.ctx
+	ctx := t.Context()
+	msp := newWitnessMSP(t, h, "https://msp.example.com", false)
 
 	raw := make([]byte, 34<<20+12345)
 	_, err := rand.New(rand.NewSource(7)).Read(raw)
 	require.NoError(t, err)
 	v1, v2 := uploadWitnessPiece(t, h, raw, "")
+	token := msp.token(t, v2)
 
 	paddedSize := padreader.PaddedSize(uint64(len(raw))).Padded()
 	sectionLeaves := uint64(PaddedReadSize) / proof.NODE_SIZE
@@ -223,7 +299,7 @@ func TestInclusionProofsLargePiece(t *testing.T) {
 	}
 	requireNotReady := func(msg string) {
 		t.Helper()
-		status, _, code := requestWitnesses(t, h, v2, leaves)
+		status, _, code := requestWitnesses(t, h, v2, leaves, token)
 		require.Equal(t, http.StatusServiceUnavailable, status, msg)
 		require.Equal(t, pdp.INCLUSION_PROOF_NOT_READY, code, msg)
 	}
@@ -236,15 +312,20 @@ func TestInclusionProofsLargePiece(t *testing.T) {
 
 	sameRoot, err := commcid.PieceCidV2FromV1(v1, uint64(len(raw))+1)
 	require.NoError(t, err)
-	status, _, code := requestWitnesses(t, h, sameRoot, []uint64{0})
+	status, _, code := requestWitnesses(t, h, sameRoot, []uint64{0}, msp.token(t, sameRoot))
 	require.Equal(t, http.StatusNotFound, status, "a CID that no PDP reference matches")
 	require.Equal(t, pdp.INCLUSION_PROOF_NOT_FOUND, code)
 
 	requireNotReady("before the cache is built")
-	require.Error(t, runSaveCache(t, h, v1, interruptedProofReader{inner: h.cpr}))
+	taskID := claimSaveCache(t, h, v1)
+	task := NewTaskPDPSaveCache(h.db, interruptedProofReader{inner: h.cpr}, h.cache)
+	_, err = task.Do(ctx, taskID, func() bool { return true })
+	require.ErrorContains(t, err, "read interrupted")
+	h.stop()
+	h = startUploadProveHarness(t, h.db, h.root)
 	requireNotReady("after an interrupted cache build")
-	require.NoError(t, runSaveCache(t, h, v1, h.cpr))
-	staged := requireWitnesses(t, h, v1, v2, leaves)
+	runSaveCache(t, h, taskID)
+	staged := requireWitnesses(t, h, v1, v2, leaves, token)
 
 	recordKeeper := common.HexToAddress("0x2222222222222222222222222222222222222222")
 	createBody, err := json.Marshal(map[string]string{"recordKeeper": recordKeeper.Hex()})
@@ -252,12 +333,16 @@ func TestInclusionProofsLargePiece(t *testing.T) {
 	createRes, err := http.Post(h.srv.URL+"/pdp/data-sets", "application/json", bytes.NewReader(createBody))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusCreated, createRes.StatusCode, uploadProveHTTPBody(t, createRes))
-	createTxHash := strings.TrimPrefix(createRes.Header.Get("Location"), "/pdp/data-sets/created/")
+	createTxHash := path.Base(createRes.Header.Get("Location"))
 	const dataSetID int64 = 4242
 	_, err = h.db.Exec(ctx, `
 		INSERT INTO pdp_data_sets (id, create_message_hash, service, proving_period, challenge_window, init_ready, ipfs_indexing, acl)
 		VALUES ($1, $2, 'public', 100, 10, FALSE, FALSE, 0)`, dataSetID, createTxHash)
 	require.NoError(t, err)
+	dataSet := sql.NullInt64{Int64: dataSetID, Valid: true}
+	require.NoError(t, materializeLandedReceipt(ctx, h.db, OutstandingReceipt{
+		TxHash: createTxHash, DataSet: dataSet, HasCreate: true,
+	}, nil))
 
 	addBody, err := json.Marshal(map[string]any{
 		"pieces": []map[string]any{{
@@ -269,20 +354,30 @@ func TestInclusionProofsLargePiece(t *testing.T) {
 	addRes, err := http.Post(h.srv.URL+"/pdp/data-sets/"+strconv.FormatInt(dataSetID, 10)+"/pieces", "application/json", bytes.NewReader(addBody))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusCreated, addRes.StatusCode, uploadProveHTTPBody(t, addRes))
-	addLoc := addRes.Header.Get("Location")
-	require.Equal(t, staged, requireWitnesses(t, h, v1, v2, leaves), "while the add is unconfirmed")
+	addTxHash := path.Base(addRes.Header.Get("Location"))
+	require.Equal(t, staged, requireWitnesses(t, h, v1, v2, leaves, token), "while the add is unconfirmed")
 
-	var pieceRefID int64
-	require.NoError(t, h.db.QueryRow(ctx, `SELECT id FROM pdp_piecerefs WHERE piece_cid = $1`, v1.String()).Scan(&pieceRefID))
-	_, err = h.db.Exec(ctx, `
-		INSERT INTO pdp_data_set_pieces (
-			data_set, piece, add_message_hash, add_message_index, piece_id,
-			sub_piece, sub_piece_offset, sub_piece_size, pdp_pieceref
-		) VALUES ($1, $2, $3, 0, 7, $4, 0, $5, $6)`,
-		dataSetID, v1.String(), addLoc[strings.LastIndex(addLoc, "/")+1:], v1.String(), int64(paddedSize), pieceRefID)
-	require.NoError(t, err)
-	require.Equal(t, staged, requireWitnesses(t, h, v1, v2, leaves), "after the add is confirmed")
+	require.NoError(t, materializeLandedReceipt(ctx, h.db, OutstandingReceipt{
+		TxHash: addTxHash, DataSet: dataSet, HasAddPiece: true,
+	}, map[uint64]int64{0: 7}))
+	var confirmed bool
+	require.NoError(t, h.db.QueryRow(ctx, `
+		SELECT a.pieces_added AND a.add_message_ok AND w.tx_status = 'confirmed' AND w.tx_success
+		FROM pdp_data_set_piece_adds a
+		JOIN message_waits_eth w ON w.signed_tx_hash = a.add_message_hash
+		JOIN pdp_data_set_pieces p ON p.add_message_hash = a.add_message_hash AND p.pdp_pieceref = a.pdp_pieceref
+		WHERE a.add_message_hash = $1`, addTxHash).Scan(&confirmed))
+	require.True(t, confirmed)
+	require.Equal(t, staged, requireWitnesses(t, h, v1, v2, leaves, token), "after the add is confirmed")
 
+	requireRebuild := func(name string) {
+		t.Helper()
+		require.False(t, needsSaveCache(), name)
+		requireNotReady("with a " + name + " cache")
+		require.True(t, needsSaveCache(), name)
+		runSaveCache(t, h, claimSaveCache(t, h, v1))
+		require.Equal(t, staged, requireWitnesses(t, h, v1, v2, leaves, token), "after rebuilding a "+name+" cache")
+	}
 	for _, damage := range []struct {
 		name  string
 		apply func()
@@ -291,12 +386,8 @@ func TestInclusionProofsLargePiece(t *testing.T) {
 		{"truncated", func() { h.cache.nodes = h.cache.nodes[:len(h.cache.nodes)/2] }},
 		{"corrupted", func() { h.cache.nodes[3].Hash[0] ^= 1 }},
 	} {
-		require.False(t, needsSaveCache(), damage.name)
 		damage.apply()
-		requireNotReady("with a " + damage.name + " cache")
-		require.True(t, needsSaveCache(), damage.name)
-		require.NoError(t, runSaveCache(t, h, v1, h.cpr))
-		require.Equal(t, staged, requireWitnesses(t, h, v1, v2, leaves), "after rebuilding a "+damage.name+" cache")
+		requireRebuild(damage.name)
 	}
 
 	locations, err := h.hs.Public.Locations(ctx, v2.String())
@@ -313,13 +404,41 @@ func TestInclusionProofsLargePiece(t *testing.T) {
 	require.True(t, inACL)
 	require.NotEmpty(t, h.cache.nodes)
 
-	status, _, code = requestWitnesses(t, h, v2, leaves)
-	require.Equal(t, http.StatusNotFound, status)
-	require.Equal(t, pdp.INCLUSION_PROOF_NOT_FOUND, code)
-
+	requireDenied := func(want int) {
+		t.Helper()
+		reads := h.cache.layerReads
+		status, _, _ := requestWitnesses(t, h, v2, leaves, token)
+		require.Equal(t, want, status)
+		require.Equal(t, reads, h.cache.layerReads)
+		require.False(t, needsSaveCache())
+	}
+	setRestricted := func(allowed bool) {
+		t.Helper()
+		_, err := h.db.Exec(ctx, `UPDATE pdp_msps SET witness_restricted_pieces = $1 WHERE id = $2`, allowed, msp.id)
+		require.NoError(t, err)
+	}
+	requireDenied(http.StatusNotFound)
+	setRestricted(true)
+	require.Equal(t, staged, requireWitnesses(t, h, v1, v2, leaves, token))
+	setRestricted(false)
+	requireDenied(http.StatusNotFound)
 	h.cache.nodes = nil
-	status, _, code = requestWitnesses(t, h, v2, leaves)
-	require.Equal(t, http.StatusNotFound, status, "without a cache")
-	require.Equal(t, pdp.INCLUSION_PROOF_NOT_FOUND, code)
-	require.False(t, needsSaveCache(), "a piece outside open-pieces is not queued for a rebuild")
+	requireDenied(http.StatusNotFound)
+	setRestricted(true)
+	requireRebuild("missing restricted")
+	h.cache.nodes[3].Hash[0] ^= 1
+	requireRebuild("corrupt restricted")
+
+	_, err = h.db.Exec(ctx, `UPDATE pdp_msps SET witness_read = FALSE WHERE id = $1`, msp.id)
+	require.NoError(t, err)
+	requireDenied(http.StatusForbidden)
+	_, err = h.db.Exec(ctx, `UPDATE pdp_msps SET witness_read = TRUE, enabled = FALSE WHERE id = $1`, msp.id)
+	require.NoError(t, err)
+	requireDenied(http.StatusUnauthorized)
+	_, err = h.db.Exec(ctx, `UPDATE pdp_msps SET enabled = TRUE WHERE id = $1`, msp.id)
+	require.NoError(t, err)
+	require.Equal(t, staged, requireWitnesses(t, h, v1, v2, leaves, token))
+	_, err = h.db.Exec(ctx, `UPDATE pdp_msp_keys SET revoked_at = NOW() WHERE msp_id = $1`, msp.id)
+	require.NoError(t, err)
+	requireDenied(http.StatusUnauthorized)
 }

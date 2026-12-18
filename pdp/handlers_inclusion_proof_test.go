@@ -6,11 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -89,11 +92,15 @@ func examplePieces() witnessTestPieces {
 }
 
 type witnessTestCache struct {
-	nodes []indexstore.NodeDigest
-	err   error
+	nodes  []indexstore.NodeDigest
+	err    error
+	onRead func()
 }
 
 func (c witnessTestCache) GetPDPLayer(context.Context, cid.Cid, int) ([]indexstore.NodeDigest, error) {
+	if c.onRead != nil {
+		c.onRead()
+	}
 	return c.nodes, c.err
 }
 
@@ -125,14 +132,27 @@ func zeroWitnessPiece(t *testing.T) (cid.Cid, [proof.NODE_SIZE]byte, []indexstor
 }
 
 func newWitnessTestService(pieces WitnessPieceReader, cache WitnessCache) *PDPService {
-	return &PDPService{witnessPieces: pieces, witnessCache: cache, witnessSlots: make(chan struct{}, 1)}
+	return &PDPService{
+		witnessPieces: pieces,
+		witnessCache:  cache,
+		witnessSlots:  make(chan struct{}, 1),
+		verifyWitness: func(r *http.Request, _ string) (MSPGrant, error) {
+			return MSPGrant{RestrictedPieces: r.Header.Get("Authorization") == "Bearer restricted"}, nil
+		},
+	}
 }
 
 func postInclusionProofs(p *PDPService, pieceCid, body string) *httptest.ResponseRecorder {
+	return postInclusionProofsAs(p, pieceCid, body, "public")
+}
+
+func postInclusionProofsAs(p *PDPService, pieceCid, body, token string) *httptest.ResponseRecorder {
 	r := chi.NewRouter()
 	r.Post("/pdp/piece/{pieceCid}/inclusion-proofs", p.handlePieceInclusionProofs)
 	rec := httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/pdp/piece/"+pieceCid+"/inclusion-proofs", strings.NewReader(body)))
+	req := httptest.NewRequest(http.MethodPost, "/pdp/piece/"+pieceCid+"/inclusion-proofs", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	r.ServeHTTP(rec, req)
 	return rec
 }
 
@@ -153,6 +173,72 @@ func witnessTestNode(t *testing.T, s string) [proof.NODE_SIZE]byte {
 	b, err := hex.DecodeString(s[2:])
 	require.NoError(t, err)
 	return [proof.NODE_SIZE]byte(b)
+}
+
+func TestInclusionProofsAuthorizationErrors(t *testing.T) {
+	pcid, _, nodes := zeroWitnessPiece(t)
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{ErrMSPUnauthenticated, http.StatusUnauthorized, INCLUSION_PROOF_UNAUTHENTICATED},
+		{ErrMSPForbidden, http.StatusForbidden, INCLUSION_PROOF_FORBIDDEN},
+		{errors.New("database unavailable"), http.StatusServiceUnavailable, INCLUSION_PROOF_AUTH_UNAVAILABLE},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			pieces := witnessTestPieces{open: func() storiface.Reader {
+				t.Fatal("unexpected piece access")
+				return nil
+			}}
+			p := newWitnessTestService(pieces, witnessTestCache{nodes: nodes, onRead: func() { t.Fatal("unexpected cache access") }})
+			p.witnessACLPieces = pieces
+			p.witnessDenylist = witnessTestDenylist{ready: true, denied: true}
+			p.verifyWitness = func(_ *http.Request, pieceCID string) (MSPGrant, error) {
+				require.Equal(t, pcid.String(), pieceCID)
+				return MSPGrant{}, fmt.Errorf("private detail: %w", tc.err)
+			}
+
+			rec := postInclusionProofs(p, strings.ToUpper(pcid.String()), `{"leafIndices":[1]}`)
+			requireInclusionProofsError(t, rec, tc.status, tc.code)
+			require.NotContains(t, rec.Body.String(), "private detail")
+			if tc.status == http.StatusUnauthorized {
+				require.Equal(t, "Bearer", rec.Header().Get("WWW-Authenticate"))
+			}
+		})
+	}
+}
+
+func TestInclusionProofsConcurrentGrants(t *testing.T) {
+	p := newWitnessTestService(witnessTestPieces{open: func() storiface.Reader { return nil }}, nil)
+	p.witnessSlots = make(chan struct{}, 2)
+
+	// Keep the authorized request inside the ACL reader while the public-only request runs.
+	opened, resume := make(chan struct{}), make(chan struct{})
+	var opens atomic.Int32
+	p.witnessACLPieces = witnessTestPieces{open: func() storiface.Reader {
+		if opens.Add(1) == 1 {
+			close(opened)
+			<-resume
+		}
+		return examplePieces().open()
+	}}
+	const body = `{"leafIndices":[1]}`
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postInclusionProofsAs(p, inclusionProofExamplePiece, body, "restricted")
+	}()
+	select {
+	case <-opened:
+	case rec := <-done:
+		t.Fatalf("expected ACL read, got %d: %s", rec.Code, rec.Body.String())
+	}
+	denied := postInclusionProofs(p, inclusionProofExamplePiece, body)
+	close(resume)
+	allowed := <-done
+	require.Equal(t, http.StatusOK, allowed.Code, allowed.Body.String())
+	requireInclusionProofsError(t, denied, http.StatusNotFound, INCLUSION_PROOF_NOT_FOUND)
+	require.Equal(t, int32(1), opens.Load())
 }
 
 func TestInclusionProofsIssueExample(t *testing.T) {
@@ -199,6 +285,26 @@ func TestInclusionProofsFromCachedLayer(t *testing.T) {
 		}
 	})
 
+	t.Run("public-only miss skips ACL and cache", func(t *testing.T) {
+		p := newWitnessTestService(witnessTestPieces{open: func() storiface.Reader { return nil }},
+			witnessTestCache{nodes: nodes, onRead: func() { t.Fatal("unexpected cache access") }})
+		p.witnessACLPieces = witnessTestPieces{open: func() storiface.Reader {
+			t.Fatal("unexpected ACL probe")
+			return nil
+		}}
+		requireInclusionProofsError(t, postInclusionProofs(p, pcid.String(), body), http.StatusNotFound, INCLUSION_PROOF_NOT_FOUND)
+	})
+
+	t.Run("public copy disappears during section read", func(t *testing.T) {
+		p := newWitnessTestService(witnessTestPieces{open: func() storiface.Reader {
+			return &witnessTestZeros{err: os.ErrNotExist}
+		}}, witnessTestCache{nodes: nodes})
+		p.witnessACLPieces = zeroPieces()
+		requireInclusionProofsError(t, postInclusionProofs(p, pcid.String(), body), http.StatusNotFound, INCLUSION_PROOF_NOT_FOUND)
+		rec := postInclusionProofsAs(p, pcid.String(), body, "restricted")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	})
+
 	t.Run("data that does not match the layer", func(t *testing.T) {
 		flipped := witnessTestPieces{open: func() storiface.Reader {
 			return &witnessTestZeros{flipAt: int64(abi.PaddedPieceSize(INCLUSION_PROOF_SECTION_SIZE).Unpadded()) + 10}
@@ -209,9 +315,14 @@ func TestInclusionProofsFromCachedLayer(t *testing.T) {
 	})
 
 	t.Run("layer read fails", func(t *testing.T) {
-		p := newWitnessTestService(zeroPieces(), witnessTestCache{nodes: nodes, err: errors.New("store down")})
+		p := newWitnessTestService(zeroPieces(), witnessTestCache{err: os.ErrNotExist})
+		p.witnessACLPieces = witnessTestPieces{open: func() storiface.Reader {
+			t.Fatal("a cache error must not trigger an ACL read")
+			return nil
+		}}
 
-		requireInclusionProofsError(t, postInclusionProofs(p, pcid.String(), body), http.StatusServiceUnavailable, INCLUSION_PROOF_READ_FAILED)
+		rec := postInclusionProofsAs(p, pcid.String(), body, "restricted")
+		requireInclusionProofsError(t, rec, http.StatusServiceUnavailable, INCLUSION_PROOF_READ_FAILED)
 	})
 }
 
@@ -220,7 +331,9 @@ func TestInclusionProofsReadFailure(t *testing.T) {
 		return &witnessTestZeros{flipAt: -1, err: io.ErrClosedPipe}
 	}}, nil)
 
-	requireInclusionProofsError(t, postInclusionProofs(p, inclusionProofExamplePiece, `{"leafIndices":[1]}`), http.StatusServiceUnavailable, INCLUSION_PROOF_READ_FAILED)
+	p.witnessACLPieces = examplePieces()
+	rec := postInclusionProofsAs(p, inclusionProofExamplePiece, `{"leafIndices":[1]}`, "restricted")
+	requireInclusionProofsError(t, rec, http.StatusServiceUnavailable, INCLUSION_PROOF_READ_FAILED)
 }
 
 // Each case runs with the only slot taken: an invalid request must be refused before it takes one.

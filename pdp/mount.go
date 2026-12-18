@@ -26,7 +26,9 @@ type MountDeps struct {
 	AlertTask  *alertmanager.AlertTask
 	HashSpaces *hashfolder.Cluster
 	Local      *paths.Local
-	// WitnessCache and Denylist are optional and used only for inclusion proofs.
+
+	// An empty MSPAudience disables inclusion proofs without affecting other routes.
+	MSPAudience  string
 	WitnessCache WitnessCache
 	Denylist     WitnessDenylist
 }
@@ -40,7 +42,7 @@ func MountRoutes(ctx context.Context, r chi.Router, d MountDeps, ipp *ipni_provi
 		return xerrors.Errorf("piece IO required for PDP routes")
 	}
 
-	pdsvc := NewPDPService(ctx, d.DB, d.PieceIO, d.EthClient, d.Chain, d.EthSender, d.AlertTask, ipp, d.HashSpaces, d.Local, d.WitnessCache, d.Denylist)
+	pdsvc := NewPDPService(ctx, d, ipp)
 	Routes(r, pdsvc)
 	return nil
 }

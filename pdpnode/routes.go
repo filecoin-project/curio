@@ -25,6 +25,7 @@ func MountPDPRoutes(ctx context.Context, r chi.Router, d *Deps, sd *servicedeps.
 		HashSpaces: d.HashSpaces,
 		Local:      d.LocalStore,
 
+		MSPAudience:  pdp.MSPAudience(&d.Cfg.HTTP),
 		WitnessCache: d.IndexStore,
 		Denylist:     denylist,
 	}, ipp)
