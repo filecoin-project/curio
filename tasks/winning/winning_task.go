@@ -735,6 +735,14 @@ func (t *WinPostTask) mineBasic(ctx context.Context) {
 				continue
 			}
 
+			// Drop missed rounds before enqueueing so oldest-first scheduling
+			// cannot put a dead epoch ahead of the live one.
+			if n, err := dropStaleWinPost(ctx, t.db, spID, workBase.epoch()); err != nil {
+				log.Errorw("dropping stale WinPost tasks", "spID", spID, "nextEpoch", workBase.epoch(), "error", err)
+			} else if n > 0 {
+				log.Infow("dropped stale WinPost tasks", "spID", spID, "nextEpoch", workBase.epoch(), "count", n)
+			}
+
 			taskFn(func(id harmonytask.TaskID, tx *harmonydb.Tx) (shouldCommit bool, seriousError error) {
 				// First we check if the mining base includes blocks we may have mined previously to avoid getting slashed
 				// select mining_tasks where epoch==base_epoch if win=true to maybe get base block cid which has to be included in our tipset
@@ -779,6 +787,22 @@ func (t *WinPostTask) mineBasic(ctx context.Context) {
 			})
 		}
 	}
+}
+
+// dropStaleWinPost deletes unowned WinPost rows for spID with epoch < nextEpoch.
+// nextEpoch is the epoch about to be inserted; every smaller epoch has already
+// missed its block time. Owned rows are left so in-flight Do() keeps its task.
+// mining_tasks rows are not deleted (win history).
+func dropStaleWinPost(ctx context.Context, db *harmonydb.DB, spID uint64, nextEpoch abi.ChainEpoch) (int, error) {
+	return db.Exec(ctx, `
+		DELETE FROM harmony_task ht
+		USING mining_tasks mt
+		WHERE ht.id = mt.task_id
+		  AND ht.name = $1
+		  AND ht.owner_id IS NULL
+		  AND mt.sp_id = $2
+		  AND mt.epoch < $3
+	`, tasknames.WinPost, spID, nextEpoch)
 }
 
 func (t *WinPostTask) computeTicket(ctx context.Context, maddr address.Address, brand *types.BeaconEntry, round abi.ChainEpoch, chainRand *types.Ticket, mbi *api.MiningBaseInfo) (*types.Ticket, error) {
