@@ -104,6 +104,7 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 	// A piece in both open-pieces and acl-pieces still needs the private CAR index.
 	// Publishing the private root ad before that index exists 404s /download/{root}.
 	var wrotePrivate bool
+	privateReady := false
 	if inACL || unplacedRestricted {
 		wrotePrivate, err = P.ensurePrivateIndex(ctx, pcid2, task.ID)
 		if errors.Is(err, ErrPieceNotIndexable) {
@@ -112,9 +113,10 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 		if err != nil {
 			return false, err
 		}
+		privateReady = true
 	}
 	if skipSubpieceIndex(inOpen, inACL, unplacedRestricted) {
-		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate); err != nil {
+		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate, privateReady); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -133,7 +135,7 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 	if hasIndex {
 		// The payload index is already stored. needs_ipni already set is kept.
 		// wrotePrivate sets it when this run just built the private index.
-		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate); err != nil {
+		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate, privateReady); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -194,7 +196,7 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 
 	log.Infof("Indexing piece %d took %0.3f seconds", task.ID, time.Since(startTime).Seconds())
 
-	if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, true); err != nil {
+	if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, true, privateReady); err != nil {
 		return false, err
 	}
 
@@ -261,15 +263,16 @@ func (P *PDPIndexingV0Task) skipNotIndexable(ctx context.Context, taskID harmony
 
 // finishIndexed stamps the index, writes the IPNI ad plan, then releases the
 // indexing claim. The claim stays until the plan is stored, so a failed plan
-// write is retried by this task. The caller owns taskID for that piecerefs row.
-func (P *PDPIndexingV0Task) finishIndexed(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string, rawSize uint64, padded abi.PaddedPieceSize, needsIPNI bool) error {
+// write is retried by this task. privateReady means this run built or confirmed
+// the private CAR index. The caller owns taskID for that piecerefs row.
+func (P *PDPIndexingV0Task) finishIndexed(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string, rawSize uint64, padded abi.PaddedPieceSize, needsIPNI, privateReady bool) error {
 	if err := P.markIndexed(ctx, taskID, id, needsIPNI); err != nil {
 		return err
 	}
 	if err := ipniplan.SyncFromCluster(ctx, P.db, P.hs, pieceCID, int64(rawSize), int64(padded)); err != nil {
 		return err
 	}
-	return P.releaseIndexingClaim(ctx, taskID, id)
+	return ipniplan.ReleaseIndexedClaim(ctx, P.db, pieceCID, id, int64(taskID), privateReady)
 }
 
 // skipSubpieceIndex omits child piece CID records when the piece is restricted and not in open-pieces.
@@ -297,22 +300,6 @@ func (P *PDPIndexingV0Task) markIndexed(ctx context.Context, taskID harmonytask.
 	}
 	if n != 1 {
 		return xerrors.Errorf("store indexing success: updated %d rows", n)
-	}
-	return nil
-}
-
-// releaseIndexingClaim clears the indexing claim on id. The IPNI plan for the
-// piece is already stored. The caller owns taskID for that piecerefs row.
-func (P *PDPIndexingV0Task) releaseIndexingClaim(ctx context.Context, taskID harmonytask.TaskID, id int64) error {
-	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs
-		SET needs_indexing = FALSE,
-		    indexing_task_id = NULL
-		WHERE id = $1 AND indexing_task_id = $2`, id, taskID)
-	if err != nil {
-		return xerrors.Errorf("store indexing success: releasing claim: %w", err)
-	}
-	if n != 1 {
-		return xerrors.Errorf("store indexing success: released %d rows", n)
 	}
 	return nil
 }

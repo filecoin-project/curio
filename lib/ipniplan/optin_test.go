@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ipfs/go-cid"
+	car "github.com/ipld/go-car"
 	"github.com/stretchr/testify/require"
 
 	commcid "github.com/filecoin-project/go-fil-commcid"
@@ -446,4 +447,68 @@ func TestPlanPieceOnlyMatchesPlan(t *testing.T) {
 	none, err := PlanPieceOnly(piece, false, false)
 	require.NoError(t, err)
 	require.Empty(t, none)
+}
+
+func TestIntegration_ReleaseIndexedClaimKeepsPrivateIndexRequest(t *testing.T) {
+	f := newOptInFixture(t)
+	f.dataSet(1, ptr(true))
+
+	root, err := cid.Decode("bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy")
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	require.NoError(t, car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{root}, Version: 1}, &buf))
+	raw := buf.Bytes()
+	rawSize := int64(len(raw))
+	paddedSize := rawSize
+
+	piece := pieceCID(t, 1)
+	v1, err := cid.Parse(piece)
+	require.NoError(t, err)
+	pc, err := commcid.PieceCidV2FromV1(v1, uint64(rawSize))
+	require.NoError(t, err)
+	digest, err := hashfolder.CIDHash(pc)
+	require.NoError(t, err)
+	openTarget, err := f.hs.Public.Target(f.ctx, digest)
+	require.NoError(t, err)
+	_, err = f.hs.Public.WriteLocal(openTarget, pc, bytes.NewReader(raw))
+	require.NoError(t, err)
+	aclTarget, err := f.hs.ACL.Target(f.ctx, digest)
+	require.NoError(t, err)
+	_, err = f.hs.ACL.WriteLocal(aclTarget, pc, bytes.NewReader(raw))
+	require.NoError(t, err)
+
+	var parkedID, pieceRef, ref int64
+	require.NoError(t, f.db.QueryRow(f.ctx, `INSERT INTO parked_pieces
+		(piece_cid, piece_padded_size, piece_raw_size, complete, long_term)
+		VALUES ($1, $2, $3, TRUE, TRUE) RETURNING id`, piece, paddedSize, rawSize).Scan(&parkedID))
+	require.NoError(t, f.db.QueryRow(f.ctx, `INSERT INTO parked_piece_refs (piece_id, long_term)
+		VALUES ($1, TRUE) RETURNING ref_id`, parkedID).Scan(&pieceRef))
+	require.NoError(t, f.db.QueryRow(f.ctx, `INSERT INTO pdp_piecerefs
+		(service, piece_cid, piece_ref, indexed_at, needs_indexing, indexing_task_id)
+		VALUES ('public', $1, $2, NOW(), TRUE, 77) RETURNING id`, piece, pieceRef).Scan(&ref))
+	f.link(1, piece, ref)
+	f.secure(1)
+
+	require.NoError(t, SyncFromCluster(f.ctx, f.db, f.hs, piece, rawSize, paddedSize))
+	require.NoError(t, ReleaseIndexedClaim(f.ctx, f.db, piece, ref, 77, false))
+
+	got := f.state(ref)
+	require.True(t, got.NeedsIndexing, "an ACL copy placed during the public index still needs the private index")
+	require.False(t, got.IndexingTask.Valid)
+	ads, err := LoadAds(f.ctx, f.db, piece, paddedSize)
+	require.NoError(t, err)
+	var sawRoot bool
+	for _, ad := range ads {
+		if ad.Slot == SLOT_PRIVATE_ROOT {
+			sawRoot = true
+		}
+	}
+	require.True(t, sawRoot)
+
+	_, err = f.db.Exec(f.ctx, `UPDATE pdp_piecerefs SET indexing_task_id = 78 WHERE id = $1`, ref)
+	require.NoError(t, err)
+	require.NoError(t, ReleaseIndexedClaim(f.ctx, f.db, piece, ref, 78, true))
+	got = f.state(ref)
+	require.False(t, got.NeedsIndexing)
+	require.False(t, got.IndexingTask.Valid)
 }

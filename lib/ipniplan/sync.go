@@ -75,13 +75,9 @@ func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 	if err != nil {
 		return err
 	}
-	inOpen, err := hs.Public.HasFile(ctx, pc)
+	inOpen, inACL, err := pieceSpaces(ctx, hs, pc)
 	if err != nil {
-		return xerrors.Errorf("checking open-pieces for IPNI plan of %s: %w", pc, err)
-	}
-	inACL, err := hs.ACL.HasFile(ctx, pc)
-	if err != nil {
-		return xerrors.Errorf("checking acl-pieces for IPNI plan of %s: %w", pc, err)
+		return err
 	}
 	if pieceOnly {
 		wrote, err := writePieceOnly(ctx, db, pieceCID, pc, paddedSize, inOpen, inACL, !forcePieceOnly, false, claim)
@@ -99,25 +95,217 @@ func syncFromCluster(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Clust
 		}
 	}
 
-	recorded, err := LoadAds(ctx, db, pieceCID, paddedSize)
+	return writeFullPlan(ctx, db, hs, pieceCID, pc, paddedSize)
+}
+
+// pieceSpaces reports whether pc is in open-pieces and in acl-pieces.
+// The caller passes the piece CID v2.
+func pieceSpaces(ctx context.Context, hs *hashfolder.Cluster, pc cid.Cid) (inOpen, inACL bool, err error) {
+	inOpen, err = hs.Public.HasFile(ctx, pc)
 	if err != nil {
-		return err
+		return false, false, xerrors.Errorf("checking open-pieces for IPNI plan of %s: %w", pc, err)
 	}
-	root := cid.Undef
-	if inACL {
-		root, err = readClusterCarRoot(ctx, hs, pc, inOpen, inACL)
+	inACL, err = hs.ACL.HasFile(ctx, pc)
+	if err != nil {
+		return false, false, xerrors.Errorf("checking acl-pieces for IPNI plan of %s: %w", pc, err)
+	}
+	return inOpen, inACL, nil
+}
+
+// lockPieceRefsTx locks every piecerefs row of pieceCID. The caller writes this
+// piece's plan in the same transaction.
+func lockPieceRefsTx(tx *harmonydb.Tx, pieceCID string) error {
+	var refs []struct {
+		ID int64 `db:"id"`
+	}
+	if err := tx.Select(&refs, `SELECT id FROM pdp_piecerefs WHERE piece_cid = $1 ORDER BY id FOR UPDATE`, pieceCID); err != nil {
+		return xerrors.Errorf("locking piecerefs of %s: %w", pieceCID, err)
+	}
+	return nil
+}
+
+// writeFullPlan records the plan for current hash-space membership. Hash-space
+// reads cannot run inside the plan transaction, so membership is read, the
+// piece's refs are locked and the plan is written, then membership is read
+// again. A copy placed across that write is planned on the next pass. The
+// caller has found the piece indexed.
+func writeFullPlan(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, pieceCID string, pc cid.Cid, paddedSize int64) error {
+	for range 3 {
+		inOpen, inACL, err := pieceSpaces(ctx, hs, pc)
 		if err != nil {
 			return err
 		}
+		root := cid.Undef
+		if inACL {
+			root, err = readClusterCarRoot(ctx, hs, pc, inOpen, inACL)
+			if err != nil {
+				return err
+			}
+		}
+		proposed, err := Plan(pc, inOpen, inACL, root)
+		if err != nil {
+			return err
+		}
+		_, err = db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+			if err := lockPieceRefsTx(tx, pieceCID); err != nil {
+				return false, err
+			}
+			recorded, err := loadAdsTx(tx, pieceCID, paddedSize)
+			if err != nil {
+				return false, err
+			}
+			needIndex := indexNeeded(inOpen, recorded, proposed)
+			if err := applyAds(tx, pieceCID, paddedSize, proposed, needIndex, false, recorded); err != nil {
+				return false, err
+			}
+			return true, nil
+		}, harmonydb.OptionRetry())
+		if err != nil {
+			return err
+		}
+		againOpen, againACL, err := pieceSpaces(ctx, hs, pc)
+		if err != nil {
+			return err
+		}
+		if againOpen == inOpen && againACL == inACL {
+			return nil
+		}
 	}
-	proposed, err := Plan(pc, inOpen, inACL, root)
+	return xerrors.Errorf("hash-space membership of %s changed while writing its IPNI plan", pc)
+}
+
+// ReleaseIndexedClaim clears the indexing claim on refID. The IPNI plan is
+// already stored. privateReady means this run built or confirmed the private
+// CAR index. The caller owns taskID for that piecerefs row.
+//
+// The claim row is locked and the piece's secured links are read in that
+// transaction. A secured data set or restricted pull added while this run was
+// building the public index keeps needs_indexing, so the private root ad is
+// not published before the private index exists. Links are read again after
+// the claim is cleared, because an add that does not update this row can
+// commit beside the lock.
+func ReleaseIndexedClaim(ctx context.Context, db *harmonydb.DB, pieceCID string, refID, taskID int64, privateReady bool) error {
+	keep := false
+	_, err := db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+		keep = false
+		var refs []struct {
+			ID int64 `db:"id"`
+		}
+		if err := tx.Select(&refs, `SELECT id FROM pdp_piecerefs WHERE id = $1 AND indexing_task_id = $2 FOR UPDATE`, refID, taskID); err != nil {
+			return false, xerrors.Errorf("locking indexing claim %d on piecerefs %d: %w", taskID, refID, err)
+		}
+		if len(refs) != 1 {
+			return false, xerrors.Errorf("indexing claim %d does not own piecerefs %d", taskID, refID)
+		}
+		if !privateReady {
+			var err error
+			keep, err = pieceNeedsACLTx(tx, pieceCID)
+			if err != nil {
+				return false, err
+			}
+		}
+		if keep {
+			n, err := tx.Exec(`UPDATE pdp_piecerefs
+				SET needs_indexing = TRUE,
+				    indexing_task_id = NULL
+				WHERE id = $1 AND indexing_task_id = $2`, refID, taskID)
+			if err != nil {
+				return false, xerrors.Errorf("keeping indexing queued for %s: %w", pieceCID, err)
+			}
+			if n != 1 {
+				return false, xerrors.Errorf("indexing claim %d does not own piecerefs %d", taskID, refID)
+			}
+			return true, nil
+		}
+		n, err := tx.Exec(`UPDATE pdp_piecerefs
+			SET needs_indexing = FALSE,
+			    indexing_task_id = NULL
+			WHERE id = $1 AND indexing_task_id = $2`, refID, taskID)
+		if err != nil {
+			return false, xerrors.Errorf("releasing indexing claim %d on piecerefs %d: %w", taskID, refID, err)
+		}
+		if n != 1 {
+			return false, xerrors.Errorf("indexing claim %d does not own piecerefs %d", taskID, refID)
+		}
+		return true, nil
+	}, harmonydb.OptionRetry())
 	if err != nil {
 		return err
 	}
-	needIndex := indexNeeded(inOpen, recorded, proposed)
-	_, err = ReplaceAds(ctx, db, pieceCID, paddedSize, proposed, needIndex, false)
-	return err
+	if privateReady || keep {
+		return nil
+	}
+	needsACL, err := pieceNeedsACL(ctx, db, pieceCID)
+	if err != nil {
+		return err
+	}
+	if !needsACL {
+		return nil
+	}
+	n, err := db.Exec(ctx, `UPDATE pdp_piecerefs
+		SET needs_indexing = TRUE
+		WHERE id = $1 AND indexing_task_id IS NULL`, refID)
+	if err != nil {
+		return xerrors.Errorf("requeueing private indexing of %s: %w", pieceCID, err)
+	}
+	if n != 1 {
+		return xerrors.Errorf("requeueing private indexing of %s updated %d rows", pieceCID, n)
+	}
+	return nil
 }
+
+// pieceNeedsACL reports whether a secured data set or a restricted pull holds
+// the piece. Placement writes the acl-pieces copy from those links.
+func pieceNeedsACL(ctx context.Context, db *harmonydb.DB, pieceCID string) (bool, error) {
+	sets, err := pieceDataSets(ctx, db, pieceCID)
+	if err != nil {
+		return false, err
+	}
+	if sets.Secured > 0 {
+		return true, nil
+	}
+	var pulled bool
+	err = db.QueryRow(ctx, restrictedPullSQL, pieceCID).Scan(&pulled)
+	if err != nil {
+		return false, xerrors.Errorf("checking restricted pulls of %s: %w", pieceCID, err)
+	}
+	return pulled, nil
+}
+
+// pieceNeedsACLTx is pieceNeedsACL on an open transaction. The caller has
+// locked the claimed piecerefs row.
+func pieceNeedsACLTx(tx *harmonydb.Tx, pieceCID string) (bool, error) {
+	sets, err := pieceDataSetsTx(tx, pieceCID)
+	if err != nil {
+		return false, err
+	}
+	if sets.Secured > 0 {
+		return true, nil
+	}
+	var pulled bool
+	err = tx.QueryRow(restrictedPullSQL, pieceCID).Scan(&pulled)
+	if err != nil {
+		return false, xerrors.Errorf("checking restricted pulls of %s: %w", pieceCID, err)
+	}
+	return pulled, nil
+}
+
+// restrictedPullSQL is true when a restricted pull holds this v1 piece CID,
+// including a pull bound to a sibling parked ref of the same raw size.
+const restrictedPullSQL = `SELECT EXISTS (
+		SELECT 1
+		FROM pdp_piecerefs pr
+		JOIN parked_piece_refs me ON me.ref_id = pr.piece_ref
+		JOIN parked_pieces pp ON pp.id = me.piece_id
+		JOIN parked_pieces same
+			ON same.piece_cid = pp.piece_cid
+			AND same.piece_raw_size = pp.piece_raw_size
+			AND same.long_term = TRUE
+		JOIN parked_piece_refs sib ON sib.piece_id = same.id
+		JOIN pdp_piece_pull_items fi ON fi.parked_piece_ref = sib.ref_id
+		JOIN pdp_piece_pulls fp ON fp.id = fi.fetch_id
+		WHERE pr.piece_cid = $1 AND fp.read_restricted
+	)`
 
 // writePieceOnly records the piece-CID-only plan for a placement and drops indexing
 // that no task has claimed. It reads no hash-space file. The caller has chosen

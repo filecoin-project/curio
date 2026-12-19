@@ -113,7 +113,7 @@ func TestIntegration_FinishIndexedKeepsClaimWhenPlanFails(t *testing.T) {
 		VALUES ('public', $1, $2, TRUE, 77) RETURNING id`, pieceCID, refID).Scan(&id))
 
 	task := &PDPIndexingV0Task{db: db, hs: hs}
-	err = task.finishIndexed(ctx, harmonytask.TaskID(77), id, pieceCID, rawSize, paddedSize, false)
+	err = task.finishIndexed(ctx, harmonytask.TaskID(77), id, pieceCID, rawSize, paddedSize, false, false)
 	require.Error(t, err)
 
 	var epoch int64
@@ -161,7 +161,7 @@ func TestIntegration_FinishIndexedPlansBeforeReleasingClaim(t *testing.T) {
 		VALUES ('public', $1, $2, TRUE, 77) RETURNING id`, pieceCID, refID).Scan(&id))
 
 	task := &PDPIndexingV0Task{db: db, hs: hs}
-	require.NoError(t, task.finishIndexed(ctx, harmonytask.TaskID(77), id, pieceCID, rawSize, paddedSize, false))
+	require.NoError(t, task.finishIndexed(ctx, harmonytask.TaskID(77), id, pieceCID, rawSize, paddedSize, false, false))
 
 	var epoch int64
 	var needsIndexing bool
