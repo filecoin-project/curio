@@ -51,6 +51,7 @@ const (
 	PDPIpni        = "PDPIpni"
 	PDPv0_Indexing = "PDPv0_Indexing"
 	PDPv0_IPNI     = "PDPv0_IPNI"
+	PDPv0_IPNIPlan = "PDPv0_IPNIPlan"
 
 	// GC & housekeeping
 	StorageMetaGC  = "StorageMetaGC"

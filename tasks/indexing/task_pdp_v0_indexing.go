@@ -2,6 +2,7 @@ package indexing
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/ipfs/go-cid"
@@ -103,14 +104,19 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 	// A piece in both open-pieces and acl-pieces still needs the private CAR index.
 	// Publishing the private root ad before that index exists 404s /download/{root}.
 	var wrotePrivate bool
+	privateReady := false
 	if inACL || unplacedRestricted {
 		wrotePrivate, err = P.ensurePrivateIndex(ctx, pcid2, task.ID)
+		if errors.Is(err, ErrPieceNotIndexable) {
+			return P.skipNotIndexable(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, err)
+		}
 		if err != nil {
 			return false, err
 		}
+		privateReady = true
 	}
 	if skipSubpieceIndex(inOpen, inACL, unplacedRestricted) {
-		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate); err != nil {
+		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate, privateReady); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -129,7 +135,7 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 	if hasIndex {
 		// The payload index is already stored. needs_ipni already set is kept.
 		// wrotePrivate sets it when this run just built the private index.
-		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate); err != nil {
+		if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, wrotePrivate, privateReady); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -170,6 +176,9 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 		}
 		// wait for AddIndex goroutine to finish cleanly
 		_ = eg.Wait()
+		if errors.Is(err, ErrPieceNotIndexable) {
+			return P.skipNotIndexable(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, err)
+		}
 		return false, xerrors.Errorf("indexing failed: %w", err)
 	}
 
@@ -187,7 +196,7 @@ func (P *PDPIndexingV0Task) Do(ctx context.Context, taskID harmonytask.TaskID, s
 
 	log.Infof("Indexing piece %d took %0.3f seconds", task.ID, time.Since(startTime).Seconds())
 
-	if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, true); err != nil {
+	if err := P.finishIndexed(ctx, taskID, task.ID, task.PieceCID, task.RawSize, task.PieceSize, true, privateReady); err != nil {
 		return false, err
 	}
 
@@ -237,12 +246,33 @@ func (P *PDPIndexingV0Task) ensurePrivateIndex(ctx context.Context, pcid2 cid.Ci
 	return true, nil
 }
 
-// finishIndexed clears the indexing claim and writes the IPNI ad plan from hash-space membership.
-func (P *PDPIndexingV0Task) finishIndexed(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string, rawSize uint64, padded abi.PaddedPieceSize, needsIPNI bool) error {
-	if err := P.recordCompletion(ctx, taskID, id, needsIPNI); err != nil {
+// skipNotIndexable ends the indexing claim on a piece whose bytes are not an
+// error-free CAR and reports the task done. The piece still gets the IPNI ads
+// that name its piece CID, but no payload or root ads, which need the index.
+// The claim check and that plan are one transaction, so a stale worker does not
+// replace a plan after its claim is gone. It does not run the full plan sync,
+// which would queue indexing a second time.
+// The caller owns taskID for that piecerefs row.
+func (P *PDPIndexingV0Task) skipNotIndexable(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string, rawSize uint64, padded abi.PaddedPieceSize, cause error) (bool, error) {
+	log.Debugw("Piece is not an error-free CAR, advertising its piece CID only", "piece_cid", pieceCID, "id", id, "error", cause)
+	if err := ipniplan.SyncPieceOnlyClaimed(ctx, P.db, P.hs, pieceCID, int64(rawSize), int64(padded), id, int64(taskID)); err != nil {
+		return false, xerrors.Errorf("skipping non-CAR piece: writing piece-only IPNI plan: %w", err)
+	}
+	return true, nil
+}
+
+// finishIndexed stamps the index, writes the IPNI ad plan, then releases the
+// indexing claim. The claim stays until the plan is stored, so a failed plan
+// write is retried by this task. privateReady means this run built or confirmed
+// the private CAR index. The caller owns taskID for that piecerefs row.
+func (P *PDPIndexingV0Task) finishIndexed(ctx context.Context, taskID harmonytask.TaskID, id int64, pieceCID string, rawSize uint64, padded abi.PaddedPieceSize, needsIPNI, privateReady bool) error {
+	if err := P.markIndexed(ctx, taskID, id, needsIPNI); err != nil {
 		return err
 	}
-	return ipniplan.SyncFromCluster(ctx, P.db, P.hs, pieceCID, int64(rawSize), int64(padded))
+	if err := ipniplan.SyncFromCluster(ctx, P.db, P.hs, pieceCID, int64(rawSize), int64(padded)); err != nil {
+		return err
+	}
+	return ipniplan.ReleaseIndexedClaim(ctx, P.db, pieceCID, id, int64(taskID), privateReady)
 }
 
 // skipSubpieceIndex omits child piece CID records when the piece is restricted and not in open-pieces.
@@ -257,19 +287,20 @@ func skipSubpieceIndex(inOpen, inACL, unplacedRestricted bool) bool {
 	return unplacedRestricted
 }
 
-// recordCompletion clears the indexing claim on id. needsIPNI is combined
-// with needs_ipni already stored, so an earlier requeue stays set. The caller
-// owns taskID for that piecerefs row.
-func (P *PDPIndexingV0Task) recordCompletion(ctx context.Context, taskID harmonytask.TaskID, id int64, needsIPNI bool) error {
-	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs SET needs_indexing = FALSE, indexed_at = NOW(), needs_ipni = (needs_ipni OR $3), indexing_task_id = NULL 
-									WHERE id = $1 AND indexing_task_id = $2`, id, taskID, needsIPNI)
+// markIndexed records that id is indexed. needsIPNI is combined with needs_ipni
+// already stored, so an earlier requeue stays set. The indexing claim stays, so
+// a later plan failure retries this task. The caller owns taskID for that row.
+func (P *PDPIndexingV0Task) markIndexed(ctx context.Context, taskID harmonytask.TaskID, id int64, needsIPNI bool) error {
+	n, err := P.db.Exec(ctx, `UPDATE pdp_piecerefs
+		SET indexed_at = COALESCE(indexed_at, NOW()),
+		    needs_ipni = (needs_ipni OR $3)
+		WHERE id = $1 AND indexing_task_id = $2`, id, taskID, needsIPNI)
 	if err != nil {
 		return xerrors.Errorf("store indexing success: updating pipeline: %w", err)
 	}
 	if n != 1 {
 		return xerrors.Errorf("store indexing success: updated %d rows", n)
 	}
-
 	return nil
 }
 
@@ -302,7 +333,15 @@ func (P *PDPIndexingV0Task) TypeDetails() harmonytask.TaskTypeDetails {
 	}
 }
 
-func (P *PDPIndexingV0Task) schedule(_ context.Context, taskFunc harmonytask.AddTaskFunc) error {
+func (P *PDPIndexingV0Task) schedule(ctx context.Context, taskFunc harmonytask.AddTaskFunc) error {
+	n, err := ipniplan.ReclaimStaleIndexing(ctx, P.db)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		log.Infow("reclaimed stranded PDP indexing piecerefs", "count", n)
+	}
+
 	// schedule submits
 	for {
 		stop := true
