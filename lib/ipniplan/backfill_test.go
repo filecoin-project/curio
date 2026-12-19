@@ -1,6 +1,7 @@
 package ipniplan
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/ipfs/go-cid"
@@ -280,6 +281,32 @@ func TestAdFromLiveRejectsForeignAndUnknownContexts(t *testing.T) {
 	require.False(t, ok, "a legacy encrypted payload ad")
 	_, ok = adFromLive(pc, []byte{0x01}, nil)
 	require.False(t, ok, "a malformed context")
+}
+
+func TestIntegration_BackfillPagesPastAFullFailureBatch(t *testing.T) {
+	f := newOptInFixture(t)
+	f.dataSet(1, ptr(false))
+
+	for i := 0; i < BACKFILL_BATCH; i++ {
+		bad := fmt.Sprintf("0fail-%04d", i)
+		ref := f.ref(bad, true, false)
+		f.link(1, bad, ref)
+	}
+	good := pieceCID(t, 1)
+	goodRef := f.ref(good, true, false)
+	f.link(1, good, goodRef)
+
+	var sweep PlanSweep
+	complete, err := sweep.Run(f.ctx, f.db, f.hs)
+	require.NoError(t, err)
+	require.False(t, complete, "the unreadable piece CIDs are still owed a plan")
+	require.NotZero(t, f.state(goodRef).PlanEpoch, "a full page of failures does not hide the next piece")
+	require.NotEmpty(t, sweep.failed)
+
+	complete, err = sweep.Run(f.ctx, f.db, f.hs)
+	require.NoError(t, err)
+	require.False(t, complete)
+	require.NotEmpty(t, sweep.failed, "the retry pass does not drop a piece that fails again")
 }
 
 func TestIntegration_BackfillSkipsFailedPiecesAndReportsIncomplete(t *testing.T) {

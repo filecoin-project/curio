@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"io"
 	"os"
 	"syscall"
@@ -228,6 +229,15 @@ func TestIndexCARReaderErrorIsRetryable(t *testing.T) {
 	_, _, _, err = IndexCAR(skip, 32, recs, make(chan struct{}))
 	close(recs)
 	require.ErrorIs(t, err, ioErr)
+	require.NotErrorIs(t, err, ErrPieceNotIndexable)
+
+	// A range GET 503 is a plain error, not a typed I/O error.
+	status := errors.New("range GET returned 503")
+	rangeGet := &failReader{data: piece.raw, failAt: 256, err: status}
+	recs = make(chan indexstore.Record, 8)
+	_, _, _, err = IndexCAR(rangeGet, 32, recs, make(chan struct{}))
+	close(recs)
+	require.ErrorIs(t, err, status)
 	require.NotErrorIs(t, err, ErrPieceNotIndexable)
 }
 

@@ -23,8 +23,9 @@ const ipniPlanInterval = 10 * time.Minute
 // table. It keeps sweeping until none are left, then disables itself. A piece
 // placed or indexed after that is planned as it arrives.
 type PDPV0IPNIPlanTask struct {
-	db *harmonydb.DB
-	hs *hashfolder.Cluster
+	db    *harmonydb.DB
+	hs    *hashfolder.Cluster
+	sweep ipniplan.PlanSweep
 }
 
 func NewPDPV0IPNIPlanTask(db *harmonydb.DB, hs *hashfolder.Cluster) *PDPV0IPNIPlanTask {
@@ -35,7 +36,7 @@ func (T *PDPV0IPNIPlanTask) Do(ctx context.Context, taskID harmonytask.TaskID, s
 	if !stillOwned() {
 		return false, nil
 	}
-	complete, err := ipniplan.RecordMissingIPNIPlans(ctx, T.db, T.hs)
+	complete, err := T.sweep.Run(ctx, T.db, T.hs)
 	if err != nil {
 		return false, err
 	}

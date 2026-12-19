@@ -244,65 +244,23 @@ func SyncPieceRef(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster,
 const (
 	// BACKFILL_BATCH is how many unplanned pieces one backfill select returns.
 	BACKFILL_BATCH = 512
+	// BACKFILL_RETRY_BATCH is how many previously failed pieces one sweep retries
+	// after the forward walk, using whatever budget remains. They are not part
+	// of the forward page, so a full page of failures cannot hide every piece
+	// after it.
+	BACKFILL_RETRY_BATCH = 32
 	// BACKFILL_BUDGET bounds the time one backfill pass spends writing plans.
 	BACKFILL_BUDGET = 20 * time.Second
 	// RELEASE_BATCH bounds how many queued opted-out pieces one pass releases.
 	RELEASE_BATCH = 1000
 )
 
-// OptIn is the withIPFSIndexing state of a piece across the data sets that hold it.
-type OptIn int
-
-const (
-	// OPT_IN_UNRESOLVED means no data set holds the piece, or a holding data set has no ipfs_indexing value yet.
-	OPT_IN_UNRESOLVED OptIn = iota
-	// OPT_IN_YES means at least one holding data set has withIPFSIndexing.
-	OPT_IN_YES
-	// OPT_IN_NO means at least one data set holds the piece and every one lacks withIPFSIndexing.
-	OPT_IN_NO
-)
-
-// RecordMissingIPNIPlans writes IPNI plans for piecerefs that still have
-// ipni_plan_epoch = 0. It works from pieces the database links to a data set: indexed ones,
-// and pieces of data sets without withIPFSIndexing, which are never indexed and only
-// need their piece-CID ads. Pieces that opted in wait for their index, which plans them.
-// Most pieces are planned from the database alone; see backfillPiece.
-// It first reconciles opted-out pieces an earlier backfill queued for indexing, then
-// writes plans until BACKFILL_BUDGET is spent. A piece that fails is logged and left
-// at ipni_plan_epoch 0 for the next call.
-//
-// complete is true when nothing is left to plan or reconcile. The caller can
-// stop: a piece placed or indexed after that is planned as it arrives.
-func RecordMissingIPNIPlans(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster) (complete bool, err error) {
-	if hs == nil || db == nil {
-		return false, nil
-	}
-	deadline := time.Now().Add(BACKFILL_BUDGET)
-
-	for time.Now().Before(deadline) {
-		n, err := releaseOptedOutIndexing(ctx, db, RELEASE_BATCH)
-		if err != nil {
-			return false, err
-		}
-		if n == 0 {
-			break
-		}
-	}
-
-	tried := map[string]struct{}{}
-	failed := false
-	for time.Now().Before(deadline) {
-		var pieces []struct {
-			PieceCID   string `db:"piece_cid"`
-			RawSize    int64  `db:"piece_raw_size"`
-			PaddedSize int64  `db:"piece_padded_size"`
-		}
-		// A data set that opted out never indexes, unless another data set holding
-		// the piece did opt in. That piece waits for its index like any opted-in one.
-		// So does a piece with a pending add, whose data set is not known yet.
-		// Completed and failed adds are kept and do not count.
-		err := db.Select(ctx, &pieces, `SELECT DISTINCT pr.piece_cid, pp.piece_raw_size, pp.piece_padded_size
-			FROM pdp_piecerefs pr
+// missingPlanFrom is the FROM/WHERE shared by the forward walk and the retry.
+// A data set that opted out never indexes, unless another data set holding the
+// piece did opt in. That piece waits for its index like any opted-in one.
+// So does a piece with a pending add, whose data set is not known yet.
+// Completed and failed adds are kept and do not count.
+const missingPlanFrom = `FROM pdp_piecerefs pr
 			JOIN pdp_data_set_pieces dsp ON dsp.pdp_pieceref = pr.id
 			JOIN pdp_data_sets ds ON ds.id = dsp.data_set
 			JOIN parked_piece_refs ppr ON ppr.ref_id = pr.piece_ref
@@ -322,16 +280,174 @@ func RecordMissingIPNIPlans(ctx context.Context, db *harmonydb.DB, hs *hashfolde
 			               WHERE r3.piece_cid = pr.piece_cid
 			                 AND a3.pieces_added = FALSE
 			                 AND (a3.add_message_ok IS NULL OR a3.add_message_ok = TRUE)
-			                 AND s3.ipfs_indexing IS NOT FALSE)))
+			                 AND s3.ipfs_indexing IS NOT FALSE)))`
+
+const missingPlanForwardSQL = `SELECT DISTINCT pr.piece_cid, pp.piece_raw_size, pp.piece_padded_size
+			` + missingPlanFrom + `
+			  AND ($2 = '' OR pr.piece_cid > $2)
+			  AND NOT (pr.piece_cid = ANY($3))
 			ORDER BY pr.piece_cid
-			LIMIT $1`, BACKFILL_BATCH)
+			LIMIT $1`
+
+const missingPlanRetrySQL = `SELECT DISTINCT pr.piece_cid, pp.piece_raw_size, pp.piece_padded_size
+			` + missingPlanFrom + `
+			  AND pr.piece_cid = ANY($2)
+			  AND ($3 = '' OR pr.piece_cid > $3)
+			ORDER BY pr.piece_cid
+			LIMIT $1`
+
+const missingPlanStillFailedSQL = `SELECT DISTINCT pr.piece_cid
+			` + missingPlanFrom + `
+			  AND pr.piece_cid = ANY($1)`
+
+type missingPlanPiece struct {
+	PieceCID   string `db:"piece_cid"`
+	RawSize    int64  `db:"piece_raw_size"`
+	PaddedSize int64  `db:"piece_padded_size"`
+}
+
+// OptIn is the withIPFSIndexing state of a piece across the data sets that hold it.
+type OptIn int
+
+const (
+	// OPT_IN_UNRESOLVED means no data set holds the piece, or a holding data set has no ipfs_indexing value yet.
+	OPT_IN_UNRESOLVED OptIn = iota
+	// OPT_IN_YES means at least one holding data set has withIPFSIndexing.
+	OPT_IN_YES
+	// OPT_IN_NO means at least one data set holds the piece and every one lacks withIPFSIndexing.
+	OPT_IN_NO
+)
+
+// PlanSweep walks pieces that still have ipni_plan_epoch = 0. The caller keeps
+// one across sweeps. after is the forward cursor. A piece that fails is recorded
+// and later retried from retryAfter, so the forward page moves past it.
+type PlanSweep struct {
+	after      string
+	retryAfter string
+	failed     map[string]struct{}
+}
+
+// RecordMissingIPNIPlans writes IPNI plans for piecerefs that still have
+// ipni_plan_epoch = 0. It works from pieces the database links to a data set: indexed ones,
+// and pieces of data sets without withIPFSIndexing, which are never indexed and only
+// need their piece-CID ads. Pieces that opted in wait for their index, which plans them.
+// Most pieces are planned from the database alone; see backfillPiece.
+// It first reconciles opted-out pieces an earlier backfill queued for indexing, then
+// walks forward until BACKFILL_BUDGET is spent, then retries a few failures with
+// whatever time remains. A piece that fails is logged and left at ipni_plan_epoch = 0.
+//
+// This call does not remember its place. A caller that sweeps again keeps a PlanSweep.
+//
+// complete is true when nothing is left to plan or reconcile. The caller can
+// stop: a piece placed or indexed after that is planned as it arrives.
+func RecordMissingIPNIPlans(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster) (complete bool, err error) {
+	var sweep PlanSweep
+	return sweep.Run(ctx, db, hs)
+}
+
+// Run is one sweep of s. s remembers the forward cursor and the pieces that failed.
+func (s *PlanSweep) Run(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster) (complete bool, err error) {
+	if hs == nil || db == nil {
+		return false, nil
+	}
+	if s.failed == nil {
+		s.failed = map[string]struct{}{}
+	}
+	deadline := time.Now().Add(BACKFILL_BUDGET)
+
+	for time.Now().Before(deadline) {
+		n, err := releaseOptedOutIndexing(ctx, db, RELEASE_BATCH)
 		if err != nil {
+			return false, err
+		}
+		if n == 0 {
+			break
+		}
+	}
+
+	wrapped, err := s.walkForward(ctx, db, hs, deadline)
+	if err != nil {
+		return false, err
+	}
+	if !time.Now().Before(deadline) {
+		return false, nil
+	}
+	if err := s.retryFailed(ctx, db, hs, deadline); err != nil {
+		return false, err
+	}
+	return wrapped && len(s.failed) == 0, nil
+}
+
+// retryFailed plans up to BACKFILL_RETRY_BATCH pieces that failed on an earlier
+// page and are still unplanned. Pieces that are no longer selectable are dropped.
+func (s *PlanSweep) retryFailed(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, deadline time.Time) error {
+	if len(s.failed) == 0 {
+		return nil
+	}
+	var still []struct {
+		PieceCID string `db:"piece_cid"`
+	}
+	if err := db.Select(ctx, &still, missingPlanStillFailedSQL, s.failedCIDs()); err != nil {
+		return xerrors.Errorf("listing failed pieces still without an IPNI plan: %w", err)
+	}
+	owed := make(map[string]struct{}, len(still))
+	for _, row := range still {
+		owed[row.PieceCID] = struct{}{}
+	}
+	for cid := range s.failed {
+		if _, ok := owed[cid]; !ok {
+			delete(s.failed, cid)
+		}
+	}
+	if len(s.failed) == 0 {
+		s.retryAfter = ""
+		return nil
+	}
+
+	var pieces []missingPlanPiece
+	if err := db.Select(ctx, &pieces, missingPlanRetrySQL, BACKFILL_RETRY_BATCH, s.failedCIDs(), s.retryAfter); err != nil {
+		return xerrors.Errorf("listing failed pieces to retry: %w", err)
+	}
+	if len(pieces) == 0 {
+		if s.retryAfter == "" {
+			return nil
+		}
+		s.retryAfter = ""
+		if err := db.Select(ctx, &pieces, missingPlanRetrySQL, BACKFILL_RETRY_BATCH, s.failedCIDs(), s.retryAfter); err != nil {
+			return xerrors.Errorf("listing failed pieces to retry: %w", err)
+		}
+	}
+	for _, p := range pieces {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return nil
+		}
+		s.retryAfter = p.PieceCID
+		if err := backfillPiece(ctx, db, hs, p.PieceCID, p.RawSize, p.PaddedSize); err != nil {
+			log.Warnw("planning IPNI ads failed; will retry", "piece_cid", p.PieceCID, "error", err)
+			continue
+		}
+		delete(s.failed, p.PieceCID)
+	}
+	return nil
+}
+
+// walkForward plans pieces after s.after, skipping pieces already recorded as failed.
+// wrapped is true when the page is empty: the walk has reached the end and after
+// is reset. The caller retries failures with any budget left after this returns,
+// and reports the sweep complete only when it wrapped and the retry left nothing owed.
+func (s *PlanSweep) walkForward(ctx context.Context, db *harmonydb.DB, hs *hashfolder.Cluster, deadline time.Time) (wrapped bool, err error) {
+	for time.Now().Before(deadline) {
+		var pieces []missingPlanPiece
+		if err := db.Select(ctx, &pieces, missingPlanForwardSQL, BACKFILL_BATCH, s.after, s.failedCIDs()); err != nil {
 			return false, xerrors.Errorf("listing piecerefs without an IPNI plan: %w", err)
 		}
 		if len(pieces) == 0 {
-			return !failed, nil
+			s.after = ""
+			return true, nil
 		}
-		progressed := false
 		for _, p := range pieces {
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -339,22 +455,22 @@ func RecordMissingIPNIPlans(ctx context.Context, db *harmonydb.DB, hs *hashfolde
 			if !time.Now().Before(deadline) {
 				return false, nil
 			}
-			if _, ok := tried[p.PieceCID]; ok {
-				continue
-			}
-			tried[p.PieceCID] = struct{}{}
-			progressed = true
+			s.after = p.PieceCID
 			if err := backfillPiece(ctx, db, hs, p.PieceCID, p.RawSize, p.PaddedSize); err != nil {
 				log.Warnw("planning IPNI ads failed; will retry", "piece_cid", p.PieceCID, "error", err)
-				failed = true
+				s.failed[p.PieceCID] = struct{}{}
 			}
-		}
-		if !progressed {
-			// Everything selected failed earlier in this call.
-			return false, nil
 		}
 	}
 	return false, nil
+}
+
+func (s *PlanSweep) failedCIDs() []string {
+	out := make([]string, 0, len(s.failed))
+	for cid := range s.failed {
+		out = append(out, cid)
+	}
+	return out
 }
 
 // pieceIndexed reports whether any PDP ref for the v1 piece CID has been indexed.
