@@ -15,6 +15,7 @@ All endpoints are rooted at `/pdp`.
 | PUT | `/pdp/piece/upload/{uploadUUID}` | Upload piece data (classic) |
 | GET | `/pdp/piece/` | Find a piece by pieceCid query param |
 | GET | `/pdp/piece/{pieceCid}/status` | Get piece indexing/IPNI status |
+| POST | `/pdp/piece/{pieceCid}/inclusion-proofs` | Get Merkle inclusion proofs for an authorized MSP |
 | POST | `/pdp/piece/uploads` | Create a streaming upload session |
 | PUT | `/pdp/piece/uploads/{uploadUUID}` | Stream piece data chunks |
 | POST | `/pdp/piece/uploads/{uploadUUID}` | Finalize a streaming upload |
@@ -200,6 +201,64 @@ Pull downloads have a two-hour timeout per attempt and a six-hour item budget, c
 - `400 Bad Request`: Invalid or missing `pieceCid`.
 - `401 Unauthorized`: Missing or invalid JWT token.
 - `404 Not Found`: Piece not found or does not belong to this service.
+
+---
+
+#### 2.5. Get Piece Inclusion Proofs
+
+- **Endpoint:** `POST /pdp/piece/{pieceCid}/inclusion-proofs`
+- **Description:** Return Merkle inclusion proofs for leaves of a piece, against the piece commitment in its CID. The piece does not have to be in a data set.
+- **Authentication:** Send an [MSP credential](#msp-credentials) over HTTPS with `op` set to `witness.read` and `pieceCid` set to the requested PieceCIDv2. This is required even for public pieces.
+- **Restricted pieces:** The operator must also grant the MSP access to restricted pieces. This permission covers all restricted pieces at this provider without a separate `FOC-Grant` and applies only to inclusion proofs.
+- **URL Parameters:**
+    - `pieceCid`: The Piece CID in v2 format.
+- **Request Body:**
+
+```json
+{
+  "leafIndices": [<leaf-index>, ...]
+}
+```
+
+- **Fields:**
+    - `leafIndices`: 1 to 64 distinct indices of 32-byte leaves in the piece's padded (Fr32) tree. A piece of padded size `P` has `P / 32` leaves.
+
+#### Response
+
+- **Status Code:** `200 OK`
+- **Response Body:**
+
+```json
+{
+  "witnesses": [
+    {
+      "leafIndex": <leaf-index>,
+      "leaf": "0x<64-hex-digits>",
+      "siblings": ["0x<64-hex-digits>", ...]
+    }
+  ]
+}
+```
+
+- **Fields:**
+    - `witnesses`: One entry per requested index, in request order.
+    - `siblings`: The sibling at each level from the leaf up, excluding the root. A tree of `2^h` leaves has `h` siblings.
+
+#### Errors
+
+The errors below are JSON with a `code` and a `message`.
+
+- `400 Bad Request` (`invalid_request`): Invalid request body, `pieceCid` is not a v2 Piece CID, or `leafIndices` is empty, has more than 64 entries, repeats an index, or has an index outside the piece.
+- `401 Unauthorized` (`unauthenticated`): Missing or invalid MSP credential.
+- `403 Forbidden` (`forbidden`): The MSP lacks permission to request inclusion proofs.
+- `404 Not Found` (`not_found`): The piece is missing or unavailable to this MSP.
+- `413 Payload Too Large` (`invalid_request`): The request body is larger than 4 KiB.
+- `429 Too Many Requests` (`too_many_requests`): Too many inclusion-proof requests are in progress.
+- `451 Unavailable For Legal Reasons` (`blocked`): The piece is on the denylist.
+- `503 Service Unavailable` (`auth_unavailable`): The provider cannot verify MSP credentials.
+- `503 Service Unavailable` (`witness_not_ready`): Inclusion proofs for a piece larger than 32 MiB (padded) are not ready yet. Retry later.
+- `503 Service Unavailable` (`denylist_not_ready`): The denylist is not loaded yet. Retry later.
+- `503 Service Unavailable` (`read_failed`): The proofs could not be generated.
 
 ---
 
@@ -803,7 +862,7 @@ Returns JSON with an overall status and per-piece status:
 
 ## Authentication
 
-All endpoints require authentication using a JWT (JSON Web Token). The token should be provided in the `Authorization` header as follows:
+Inclusion proof requests use [MSP credentials](#msp-credentials). For endpoints that require a service JWT, send the token in the `Authorization` header.
 
 ```
 Authorization: Bearer <JWT-token>
@@ -875,12 +934,12 @@ The MSP verifier expects a short-lived JWT in the `Authorization: Bearer <JWT>` 
 **Claims**
 
 - `iss`: the MSP's issuer, as registered.
-- `aud`: this provider's external address with its port, if any, and no path, for example `https://sp.example.com`. The UI shows the value. It must be a single string; a list is refused.
+- `aud`: the public URL configured on the node serving PDP requests, as a single string with the scheme, host, and any explicit port but no path (for example, `https://sp.example.com:8443`). The management UI shows its own node's value, which may differ.
 - `exp`: required Unix timestamp in seconds. Fractional seconds are discarded. The credential expires at `exp` + 30 seconds. For `witness.read`, `exp` may be at most 5 minutes 30 seconds ahead.
 - `nbf`: optional start time in seconds since the Unix epoch. Fractional seconds are allowed. Curio accepts a credential up to 30 seconds before this time to allow for clock skew.
 - `iat`: ignored.
 - `op`: the operation. `witness.read` requests inclusion proofs.
-- `pieceCid`: for `witness.read`, the PieceCID v2 the request is for.
+- `pieceCid`: for `witness.read`, the requested PieceCIDv2 in lowercase, unpadded base32 with the `b` prefix, even if the URL uses another encoding.
 
 A credential is also refused when the MSP is disabled, the key is revoked, or the operator has not granted the operation.
 

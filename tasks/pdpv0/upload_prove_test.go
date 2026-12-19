@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -60,23 +61,7 @@ func TestUploadThenProve(t *testing.T) {
 	})
 	t.Run("acl", func(t *testing.T) {
 		h := newUploadProveHarness(t)
-		fee := feePayload(t)
-		sum, err := mh.Sum(fee, mh.SHA2_256, -1)
-		require.NoError(t, err)
-		leafCID := cid.NewCidV1(cid.Raw, sum)
-		fsn := unixfs.NewFSNode(unixfs.TFile)
-		fsn.AddBlockSize(uint64(len(fee)))
-		fsBytes, err := fsn.GetBytes()
-		require.NoError(t, err)
-		nd := new(merkledag.ProtoNode)
-		require.NoError(t, nd.SetCidBuilder(merkledag.V1CidPrefix()))
-		nd.SetData(fsBytes)
-		require.NoError(t, nd.AddRawLink("", &ipldformat.Link{Name: "", Size: uint64(len(fee)), Cid: leafCID}))
-		var buf bytes.Buffer
-		require.NoError(t, car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{nd.Cid()}, Version: 1}, &buf))
-		require.NoError(t, util.LdWrite(&buf, nd.Cid().Bytes(), nd.RawData()))
-		require.NoError(t, util.LdWrite(&buf, leafCID.Bytes(), fee))
-		raw := buf.Bytes()
+		raw := feeCAR(t)
 		runUploadProve(t, h, raw, 1 /* restricted */, false, http.StatusCreated)
 	})
 	t.Run("acl rejects piece without outer CAR", func(t *testing.T) {
@@ -85,26 +70,10 @@ func TestUploadThenProve(t *testing.T) {
 	})
 	t.Run("restricted upload arrives in acl-pieces", func(t *testing.T) {
 		h := newUploadProveHarness(t)
-		fee := feePayload(t)
-		sum, err := mh.Sum(fee, mh.SHA2_256, -1)
-		require.NoError(t, err)
-		leafCID := cid.NewCidV1(cid.Raw, sum)
-		fsn := unixfs.NewFSNode(unixfs.TFile)
-		fsn.AddBlockSize(uint64(len(fee)))
-		fsBytes, err := fsn.GetBytes()
-		require.NoError(t, err)
-		nd := new(merkledag.ProtoNode)
-		require.NoError(t, nd.SetCidBuilder(merkledag.V1CidPrefix()))
-		nd.SetData(fsBytes)
-		require.NoError(t, nd.AddRawLink("", &ipldformat.Link{Name: "", Size: uint64(len(fee)), Cid: leafCID}))
-		var buf bytes.Buffer
-		require.NoError(t, car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{nd.Cid()}, Version: 1}, &buf))
-		require.NoError(t, util.LdWrite(&buf, nd.Cid().Bytes(), nd.RawData()))
-		require.NoError(t, util.LdWrite(&buf, leafCID.Bytes(), fee))
-		raw := buf.Bytes()
+		raw := feeCAR(t)
 
 		cp := &commp.Calc{}
-		_, err = cp.Write(raw)
+		_, err := cp.Write(raw)
 		require.NoError(t, err)
 		digest, _, err := cp.Digest()
 		require.NoError(t, err)
@@ -141,17 +110,17 @@ func TestUploadThenProve(t *testing.T) {
 type uploadProveHarness struct {
 	ctx     context.Context
 	db      *harmonydb.DB
+	root    string
+	stop    func()
 	hs      *hashfolder.Cluster
 	cpr     *cachedreader.CachedPieceReader
 	pieceIO piecestore.PieceIO
+	cache   *saveCacheTestStore
 	srv     *httptest.Server
 }
 
 func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
 	db, err := harmonydb.NewFromConfigWithITestID(t)
 	require.NoError(t, err)
 
@@ -170,11 +139,19 @@ func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(storageDir, "sectorstore.json"), mb, 0o644))
 
+	return startUploadProveHarness(t, db, root)
+}
+
+func startUploadProveHarness(t *testing.T, db *harmonydb.DB, root string) *uploadProveHarness {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
 	bls := &paths.BasicLocalStorage{PathToJSON: filepath.Join(root, "storage.json")}
 	index := paths.NewDBIndex(nil, db)
 	localStore, err := paths.NewLocal(ctx, bls, index, "")
 	require.NoError(t, err)
-	require.NoError(t, localStore.OpenPath(ctx, storageDir))
+	require.NoError(t, localStore.OpenPath(ctx, filepath.Join(root, "storage")))
 
 	remote, err := paths.NewRemote(localStore, index, nil, 20, &paths.DefaultPartialFileHandler{})
 	require.NoError(t, err)
@@ -191,7 +168,8 @@ func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	hs, err := hashfolder.NewCluster(ctx, db, drives, nil)
 	require.NoError(t, err)
 	require.NotNil(t, hs)
-	t.Cleanup(func() { require.NoError(t, hs.Close()) })
+	closeCluster := sync.OnceFunc(func() { require.NoError(t, hs.Close()) })
+	t.Cleanup(closeCluster)
 
 	cpr := cachedreader.NewCachedPieceReader(
 		db,
@@ -239,16 +217,18 @@ func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	mux := chi.NewMux()
 	_ = cuhttp.MountRetrievalPublicRoutes(ctx, mux, deps)
 
-	svcCtx, svcCancel := context.WithCancel(ctx)
-	t.Cleanup(svcCancel)
 	pieceIO := piecestore.New(remote, localStore, index)
-	require.NoError(t, pdp.MountRoutes(svcCtx, mux, pdp.MountDeps{
+	cache := &saveCacheTestStore{}
+	require.NoError(t, pdp.MountRoutes(ctx, mux, pdp.MountDeps{
 		DB:         db,
 		PieceIO:    pieceIO,
 		EthClient:  uploadProveEthClient{},
 		EthSender:  mockSender,
 		HashSpaces: hs,
 		Local:      localStore,
+
+		WitnessCache: cache,
+		MSPAudience:  witnessTestAudience,
 	}, nil))
 
 	srv := httptest.NewServer(mux)
@@ -257,10 +237,17 @@ func newUploadProveHarness(t *testing.T) *uploadProveHarness {
 	return &uploadProveHarness{
 		ctx:     ctx,
 		db:      db,
+		root:    root,
 		hs:      hs,
 		cpr:     cpr,
 		pieceIO: pieceIO,
+		cache:   cache,
 		srv:     srv,
+		stop: func() {
+			srv.Close()
+			cancel()
+			closeCluster()
+		},
 	}
 }
 
@@ -397,6 +384,27 @@ func runUploadProve(t *testing.T, h *uploadProveHarness, raw []byte, acl int, ex
 		require.NotEqual(t, http.StatusOK, getPiece.StatusCode, "acl-only piece must not be served on /piece/")
 		require.NotEqual(t, string(raw), body)
 	}
+}
+
+func feeCAR(t *testing.T) []byte {
+	t.Helper()
+	fee := feePayload(t)
+	sum, err := mh.Sum(fee, mh.SHA2_256, -1)
+	require.NoError(t, err)
+	leafCID := cid.NewCidV1(cid.Raw, sum)
+	fsn := unixfs.NewFSNode(unixfs.TFile)
+	fsn.AddBlockSize(uint64(len(fee)))
+	fsBytes, err := fsn.GetBytes()
+	require.NoError(t, err)
+	nd := new(merkledag.ProtoNode)
+	require.NoError(t, nd.SetCidBuilder(merkledag.V1CidPrefix()))
+	nd.SetData(fsBytes)
+	require.NoError(t, nd.AddRawLink("", &ipldformat.Link{Name: "", Size: uint64(len(fee)), Cid: leafCID}))
+	var buf bytes.Buffer
+	require.NoError(t, car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{nd.Cid()}, Version: 1}, &buf))
+	require.NoError(t, util.LdWrite(&buf, nd.Cid().Bytes(), nd.RawData()))
+	require.NoError(t, util.LdWrite(&buf, leafCID.Bytes(), fee))
+	return buf.Bytes()
 }
 
 // feePayload is a bare FEE envelope. An encrypted piece must wrap this in a CAR.

@@ -39,16 +39,17 @@ func MountRetrievalPublicRoutes(ctx context.Context, r *chi.Mux, d *deps.Deps) *
 
 // MountCommonPublicRoutes mounts public endpoints shared by curio and skiff:
 // piece/IPFS retrieval with bad-bits denylist filtering, and IPNI provider routes.
-// The returned IPNI provider is started for publishing and can be passed to PDP route mounting.
-func MountCommonPublicRoutes(ctx context.Context, r *chi.Mux, d *deps.Deps) (*ipni_provider.Provider, error) {
-	_ = MountRetrievalPublicRoutes(ctx, r, d)
+// The returned IPNI provider is started for publishing.
+// PDP route mounting takes it and the returned denylist filter.
+func MountCommonPublicRoutes(ctx context.Context, r *chi.Mux, d *deps.Deps) (*ipni_provider.Provider, *denylist.Filter, error) {
+	df := MountRetrievalPublicRoutes(ctx, r, d)
 
 	ipp, err := ipni_provider.NewProvider(d)
 	if err != nil {
-		return nil, xerrors.Errorf("failed to create new ipni provider: %w", err)
+		return nil, nil, xerrors.Errorf("failed to create new ipni provider: %w", err)
 	}
 	ipni_provider.Routes(r, ipp)
 	go ipp.StartPublishing(ctx)
 
-	return ipp, nil
+	return ipp, df, nil
 }
