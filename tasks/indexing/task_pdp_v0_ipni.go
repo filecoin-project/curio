@@ -583,17 +583,22 @@ func (P *PDPV0IPNITask) requeueLegacyPrivateAds(ctx context.Context) (int, error
 	n, err := P.db.Exec(ctx, `
 		WITH legacy AS (
 			SELECT piece_cid, piece_size, max(order_number) AS order_number
-			FROM ipni
-			WHERE is_rm = FALSE
-			  AND provider = (SELECT peer_id FROM ipni_peerid WHERE sp_id = $2)
-			  AND octet_length(context_id) >= 1
-			  AND get_byte(context_id, 0) = $1
+			FROM (
+				SELECT provider, piece_cid, piece_size, order_number
+				FROM ipni
+				WHERE is_rm = FALSE
+				  AND octet_length(context_id) >= 1
+				  AND get_byte(context_id, 0) = 3
+				OFFSET 0
+			) enc
+			WHERE provider = (SELECT peer_id FROM ipni_peerid WHERE sp_id = $1)
 			GROUP BY piece_cid, piece_size
 		)
 		UPDATE pdp_piecerefs pr
 		SET needs_ipni = TRUE
 		FROM parked_piece_refs ppr, parked_pieces pp, legacy l
-		WHERE pr.piece_ref = ppr.ref_id
+		WHERE EXISTS (SELECT 1 FROM legacy)
+		  AND pr.piece_ref = ppr.ref_id
 		  AND pp.id = ppr.piece_id
 		  AND l.piece_cid = pr.piece_cid
 		  AND l.piece_size = pp.piece_padded_size
@@ -604,9 +609,9 @@ func (P *PDPV0IPNITask) requeueLegacyPrivateAds(ctx context.Context) (int, error
 			SELECT 1 FROM ipni newer
 			WHERE newer.piece_cid = l.piece_cid
 			  AND newer.piece_size = l.piece_size
-			  AND newer.provider = (SELECT peer_id FROM ipni_peerid WHERE sp_id = $2)
+			  AND newer.provider = (SELECT peer_id FROM ipni_peerid WHERE sp_id = $1)
 			  AND newer.order_number > l.order_number
-		  )`, legacyEncryptedContextByte, PDP_v0_SP_ID)
+		  )`, PDP_v0_SP_ID)
 	if err != nil {
 		return 0, xerrors.Errorf("requeueing legacy encrypted IPNI ads: %w", err)
 	}
