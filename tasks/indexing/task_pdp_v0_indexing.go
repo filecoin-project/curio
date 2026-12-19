@@ -333,7 +333,15 @@ func (P *PDPIndexingV0Task) TypeDetails() harmonytask.TaskTypeDetails {
 	}
 }
 
-func (P *PDPIndexingV0Task) schedule(_ context.Context, taskFunc harmonytask.AddTaskFunc) error {
+func (P *PDPIndexingV0Task) schedule(ctx context.Context, taskFunc harmonytask.AddTaskFunc) error {
+	n, err := ipniplan.ReclaimStaleIndexing(ctx, P.db)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		log.Infow("reclaimed stranded PDP indexing piecerefs", "count", n)
+	}
+
 	// schedule submits
 	for {
 		stop := true

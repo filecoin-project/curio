@@ -114,12 +114,29 @@ func pieceCIDv2(pieceCID string, rawSize int64) (cid.Cid, error) {
 	return pc, nil
 }
 
+// ReclaimStaleIndexing clears indexing_task_id when the Harmony task is gone.
+// A task that used its retries is deleted, and the id stays set. The caller
+// schedules indexing or releases opted-out pieces.
+func ReclaimStaleIndexing(ctx context.Context, db *harmonydb.DB) (int, error) {
+	n, err := db.Exec(ctx, `UPDATE pdp_piecerefs SET indexing_task_id = NULL
+		WHERE needs_indexing = TRUE AND indexing_task_id IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM harmony_task t WHERE t.id = indexing_task_id)`)
+	if err != nil {
+		return 0, xerrors.Errorf("reclaiming stranded PDP indexing piecerefs: %w", err)
+	}
+	return n, nil
+}
+
 // releaseOptedOutIndexing replaces the plan of up to limit pieces that an earlier
 // backfill queued for indexing although no data set holding them opted in. They
 // get the piece-CID-only plan, placed by their data sets, and their queued
-// indexing is dropped. A ref a task already claimed is left to finish.
+// indexing is dropped. A ref a live task has claimed is left to finish. A claim
+// whose task is gone is cleared first, so a piece that used its retries is included.
 // It returns the number of pieces reconciled.
 func releaseOptedOutIndexing(ctx context.Context, db *harmonydb.DB, limit int) (int, error) {
+	if _, err := ReclaimStaleIndexing(ctx, db); err != nil {
+		return 0, err
+	}
 	var queued []struct {
 		PieceCID   string `db:"piece_cid"`
 		RawSize    int64  `db:"piece_raw_size"`

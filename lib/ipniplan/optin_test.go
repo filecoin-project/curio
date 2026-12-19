@@ -399,7 +399,20 @@ func TestIntegration_BackfillPlansOptedOutPieces(t *testing.T) {
 	f.placeOpen(claimed)
 	claimedRef := f.ref(claimed, true, true)
 	f.link(1, claimed, claimedRef)
-	_, err = f.db.Exec(f.ctx, `UPDATE pdp_piecerefs SET indexing_task_id = 999999 WHERE id = $1`, claimedRef)
+	var liveTask int64
+	require.NoError(t, f.db.QueryRow(f.ctx, `INSERT INTO harmony_task (posted_time, added_by, name)
+		VALUES (NOW(), 1, 'index') RETURNING id`).Scan(&liveTask))
+	_, err = f.db.Exec(f.ctx, `UPDATE pdp_piecerefs SET indexing_task_id = $2 WHERE id = $1`, claimedRef, liveTask)
+	require.NoError(t, err)
+
+	// The indexing task used its retries. Harmony deleted the task and left the id.
+	exhausted := pieceCID(t, 6)
+	f.placeOpen(exhausted)
+	exhaustedRef := f.ref(exhausted, true, true)
+	f.link(1, exhausted, exhaustedRef)
+	_, err = f.db.Exec(f.ctx, `UPDATE pdp_piecerefs
+		SET indexing_task_id = 999999, ipni_plan_epoch = 1
+		WHERE id = $1`, exhaustedRef)
 	require.NoError(t, err)
 
 	f.backfill()
@@ -422,6 +435,12 @@ func TestIntegration_BackfillPlansOptedOutPieces(t *testing.T) {
 	s := f.state(claimedRef)
 	require.True(t, s.NeedsIndexing, "a claimed ref keeps running")
 	require.True(t, s.IndexingTask.Valid)
+	require.Equal(t, liveTask, s.IndexingTask.Int64)
+
+	s = f.state(exhaustedRef)
+	require.False(t, s.NeedsIndexing, "a task Harmony already deleted does not keep the piece queued")
+	require.False(t, s.IndexingTask.Valid)
+	require.Equal(t, pieceOnlySlots, f.ads(exhausted))
 }
 
 func TestPlanPieceOnlyMatchesPlan(t *testing.T) {
