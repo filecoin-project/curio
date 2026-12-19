@@ -188,9 +188,11 @@ type pendingPieceDelete struct {
 // scheduled or live, because piece GC keys off that flag and deletes the
 // underlying data.
 func processPendingPieceDeletes(ctx context.Context, db *harmonydb.DB, verifier *contract.PDPVerifier, dataSetID int64, candidatePieceIDs []int64) error {
+	// A piece has one row per sub-piece, all sharing rm_message_hash, and the
+	// updates below act on the whole piece.
 	var pendingDeletes []pendingPieceDelete
 	err := db.Select(ctx, &pendingDeletes, `
-		SELECT psp.data_set,
+		SELECT DISTINCT psp.data_set,
 		       psp.piece_id,
 		       psp.rm_message_hash,
 		       mwe.tx_status,
@@ -301,6 +303,8 @@ func getScheduledRemovalSet(ctx context.Context, verifier *contract.PDPVerifier,
 	return out, nil
 }
 
+// clearPendingPieceDelete drops the delete intent from every sub-piece row of
+// a piece that is not yet marked removed.
 func clearPendingPieceDelete(ctx context.Context, db *harmonydb.DB, piece pendingPieceDelete) error {
 	_, err := db.Exec(ctx, `
 		UPDATE pdp_data_set_pieces
@@ -316,8 +320,10 @@ func clearPendingPieceDelete(ctx context.Context, db *harmonydb.DB, piece pendin
 	return nil
 }
 
+// markPendingPieceRemoved marks every sub-piece row of a piece removed. The
+// caller must have confirmed on chain that the piece is no longer live.
 func markPendingPieceRemoved(ctx context.Context, db *harmonydb.DB, piece pendingPieceDelete) error {
-	affected, err := db.Exec(ctx, `
+	_, err := db.Exec(ctx, `
 		UPDATE pdp_data_set_pieces
 		SET removed = TRUE
 		WHERE data_set = $1
@@ -327,9 +333,6 @@ func markPendingPieceRemoved(ctx context.Context, db *harmonydb.DB, piece pendin
 	`, piece.DataSetID, piece.PieceID, piece.TxHash)
 	if err != nil {
 		return xerrors.Errorf("failed to mark piece removed: %w", err)
-	}
-	if affected > 1 {
-		return xerrors.Errorf("expected to update at most 1 piece delete row, updated %d", affected)
 	}
 	return nil
 }
