@@ -122,6 +122,7 @@ export FVM_ANVIL_SRC=${SRC}/fvm-anvil
 export FVM_ANVIL_ACTOR_BUNDLE=${ACTOR_BUNDLE}
 export CURIO_FWSS_SNAPSHOT_DIR=${SNAPSHOT_DIR}
 export CURIO_FWSS_SNAPSHOT_STAMP=${SNAPSHOT_STAMP}
+export CURIO_ITEST_ANVIL=1
 export PATH=${BIN}:\$PATH
 EOF
 	if [[ "${with_contracts}" == "yes" ]]; then
@@ -135,6 +136,7 @@ EOF
 			echo "FVM_ANVIL_ACTOR_BUNDLE=${ACTOR_BUNDLE}"
 			echo "CURIO_FWSS_SNAPSHOT_DIR=${SNAPSHOT_DIR}"
 			echo "CURIO_FWSS_SNAPSHOT_STAMP=${SNAPSHOT_STAMP}"
+			echo "CURIO_ITEST_ANVIL=1"
 			if [[ "${with_contracts}" == "yes" ]]; then
 				echo "FILECOIN_SERVICES_CONTRACTS=${SRC}/filecoin-services/service_contracts"
 			fi

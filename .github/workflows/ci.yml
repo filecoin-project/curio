@@ -338,6 +338,7 @@ jobs:
       - name: Run tests with coverage
         env:
           FFI_USE_OPENCL: 1
+          CURIO_ITEST_ANVIL: ${{ matrix.test-suite.name == 'test-itest-fvm-anvil-pdp' && '1' || '' }}
         run: |
           mkdir -p coverage
           timeout=30m

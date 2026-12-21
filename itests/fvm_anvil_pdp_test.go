@@ -76,12 +76,14 @@ import (
 // in-process Curio PDP node through provider registration, a public piece, a
 // read-restricted piece, proving, and download.
 //
-// The scenario always runs. A missing tool or checkout fails the test.
+// The scenario runs only when CURIO_ITEST_ANVIL=1. Otherwise it skips.
+// Once that variable is set, a missing tool or checkout fails the test.
 // scripts/ci/install-fvm-anvil-pdp.sh installs the pinned binaries and checkouts.
 // When CURIO_FWSS_SNAPSHOT_DIR holds a snapshot whose STAMP matches
 // CURIO_FWSS_SNAPSHOT_STAMP, the test boots fvm-anvil from that checkpoint
 // and skips the Foundry deploy. Otherwise it deploys FWSS and exports one.
 //
+//	CURIO_ITEST_ANVIL=1 \
 //	FVM_ANVIL=/path/to/fvm-anvil \
 //	FVM_ANVIL_SRC=/path/to/fvm-anvil \
 //	FVM_ANVIL_ACTOR_BUNDLE=/path/to/builtin-actors-mainnet.car \
@@ -96,6 +98,9 @@ import (
 // only fvm-anvil and the actor bundle. The itest database is the shared
 // template on 127.0.0.1:5432 (database, user, and password yugabyte).
 func TestFVMAnvilPDP(t *testing.T) {
+	if os.Getenv("CURIO_ITEST_ANVIL") != "1" {
+		t.Skip("Anvil run skipped, use CURIO_ITEST_ANVIL=1 to enable")
+	}
 	started := time.Now()
 	phase := started
 	logPhase := func(name string) {
