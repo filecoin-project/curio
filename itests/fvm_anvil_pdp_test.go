@@ -406,7 +406,9 @@ func startAnvil(t *testing.T, ctx context.Context, bin, work, snapshot string) (
 			_ = cmd.Process.Kill()
 		}
 	})
-	go func() { _ = cmd.Wait() }()
+	// Wait owns ProcessState. The startup loop reads the exit only from this channel.
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
 
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
@@ -428,9 +430,11 @@ func startAnvil(t *testing.T, ctx context.Context, bin, work, snapshot string) (
 			waitAnvilRPC(t, ctx, cfg.RPCURL, logPath)
 			return cfg.RPCURL, "0x" + key
 		}
-		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
+		select {
+		case waitErr := <-exited:
 			tail, _ := os.ReadFile(logPath)
-			t.Fatalf("fvm-anvil exited before serving\n%s", tail)
+			t.Fatalf("fvm-anvil exited before serving: %v\n%s", waitErr, tail)
+		default:
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

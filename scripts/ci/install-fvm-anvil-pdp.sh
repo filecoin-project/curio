@@ -184,11 +184,14 @@ install_foundry() {
 
 install_evm() {
 	phase_start "evm"
-	if [[ ! -x "${BIN}/evm" ]]; then
+	# The binary path is stable, so a bumped EVM_REV must rebuild. The stamp
+	# lives beside the binary because checkout_rev replaces the source tree.
+	if [[ ! -x "${BIN}/evm" ]] || ! cmp -s "${BIN}/evm.built-rev" <(printf '%s' "${EVM_REV}"); then
 		checkout_rev "${SRC}/evm" https://github.com/wjmelements/evm.git "${EVM_REV}"
 		git -C "${SRC}/evm" submodule update --init --recursive
 		make -C "${SRC}/evm" bin/evm
 		install "${SRC}/evm/bin/evm" "${BIN}/evm"
+		printf '%s' "${EVM_REV}" > "${BIN}/evm.built-rev"
 	fi
 	test -x "${BIN}/evm"
 	phase_end
