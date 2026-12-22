@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -486,6 +487,43 @@ func TestSchedulerOldestFirstAcrossTypes(t *testing.T) {
 	orderMu.Lock()
 	defer orderMu.Unlock()
 	require.Equal(t, []string{"Old1stA", "Old1stB"}, execOrder, "expected older posted type first")
+}
+
+// TestSchedulerOldestFirstBeyondChokePoint verifies that a type with more
+// queued tasks than the scheduler holds in memory (chokePoint, 1000) still runs
+// its oldest task first. The oldest task is inserted last, so a poll that reads
+// rows in storage order leaves it out of the 1000 it keeps.
+func TestSchedulerOldestFirstBeyondChokePoint(t *testing.T) {
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	task := newTestTask("Old1stChoke", 1)
+	t.Cleanup(cleanupTasks(task))
+
+	_, err = db.Exec(ctx, `
+		INSERT INTO harmony_task (posted_time, added_by, name)
+		SELECT now() + i * interval '1 millisecond', 0, $1
+		FROM generate_series(1, 1000) AS i`, task.name)
+	require.NoError(t, err)
+	var oldest harmonytask.TaskID
+	err = db.QueryRow(ctx, `
+		INSERT INTO harmony_task (posted_time, added_by, name)
+		VALUES (now() - interval '1 hour', 0, $1) RETURNING id`, task.name).Scan(&oldest)
+	require.NoError(t, err)
+
+	// The test only guards the bug if an unordered read returns the oldest
+	// task past chokePoint, as storage order did in production.
+	var unorderedIDs []harmonytask.TaskID
+	err = db.Select(ctx, &unorderedIDs, `
+		SELECT id FROM harmony_task WHERE owner_id IS NULL AND name = ANY($1)`, []string{task.name})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, slices.Index(unorderedIDs, oldest), 1000, "unordered read must return the oldest task past chokePoint")
+
+	e := makeEngineWithResources(t, db, []harmonytask.TaskInterface{task}, "old1choke:1000", resources.Resources{Cpu: 1, Ram: 1 << 20})
+	e.TestONLY_SetPollDuration(50 * time.Millisecond)
+
+	require.Equal(t, oldest, waitForTask(t, task.doneCh, taskTimeout))
 }
 
 // TestSchedulerPipelineDownstreamOrder verifies that the furthest downstream
