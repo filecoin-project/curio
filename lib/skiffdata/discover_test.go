@@ -55,6 +55,29 @@ func TestDiscoverWritableStoragePathsSkipsSectorLayoutDirs(t *testing.T) {
 	require.Equal(t, []string{mustCanon(t, root)}, got)
 }
 
+func TestDiscoverStorageCandidatesSkipsHashSpaces(t *testing.T) {
+	root := mustCanon(t, t.TempDir())
+	for _, dir := range []string{"open-pieces/00", "acl-pieces/ff", "disk2"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0o755))
+	}
+
+	got, err := DiscoverStorageCandidates(root)
+	require.NoError(t, err)
+	require.Contains(t, got, filepath.Join(root, "open-pieces"))
+	require.Contains(t, got, filepath.Join(root, "acl-pieces"))
+
+	require.NoError(t, EnsurePDPSectorstore(root))
+	got, err = DiscoverStorageCandidates(root)
+	require.NoError(t, err)
+	require.Equal(t, []string{root, filepath.Join(root, "disk2")}, got)
+
+	alias := filepath.Join(t.TempDir(), "bucket")
+	require.NoError(t, os.Symlink(filepath.Join(root, "open-pieces", "00"), alias))
+	got, err = DiscoverStorageCandidates(alias)
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
 func TestDiscoverWritableStoragePathsRespectsMaxDepth(t *testing.T) {
 	root := t.TempDir()
 

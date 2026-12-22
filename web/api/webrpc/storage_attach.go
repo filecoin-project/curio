@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/mitchellh/go-homedir"
 	"golang.org/x/xerrors"
@@ -23,41 +24,45 @@ type StorageCandidate struct {
 	Writable  bool   `json:"Writable"`
 }
 
+// localStorageRoots lists the node's open roots after the caller has checked Deps.
+func (a *Handler) localStorageRoots(ctx context.Context) ([]string, error) {
+	if a.Deps.LocalStore == nil {
+		return nil, nil
+	}
+	locals, err := a.Deps.LocalStore.Local(ctx)
+	if err != nil {
+		return nil, xerrors.Errorf("getting local path list: %w", err)
+	}
+	roots := make([]string, 0, len(locals))
+	for _, lp := range locals {
+		root, err := skiffdata.CanonicalLocalPath(lp.LocalPath)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, root)
+	}
+	return roots, nil
+}
+
 // StorageCandidates lists writable folders under the configured data root (/data by default).
 func (a *Handler) StorageCandidates(ctx context.Context) ([]StorageCandidate, error) {
-	_ = ctx
 	if a.Deps == nil || a.Deps.Cfg == nil {
 		return nil, xerrors.Errorf("deps not available")
 	}
 
+	roots, err := a.localStorageRoots(ctx)
+	if err != nil {
+		return nil, err
+	}
 	dataRoot := skiffdata.ResolveDataRoot(a.Deps.Cfg)
-	paths, err := skiffdata.DiscoverStorageCandidates(dataRoot)
+	paths, err := skiffdata.DiscoverStorageCandidates(dataRoot, roots...)
 	if err != nil {
 		return nil, err
 	}
 
-	attached := map[string]struct{}{}
-	if a.Deps.LocalStore != nil {
-		if locals, lerr := a.Deps.LocalStore.Local(ctx); lerr == nil {
-			for _, lp := range locals {
-				if lp.LocalPath == "" {
-					continue
-				}
-				canon, cerr := filepath.Abs(lp.LocalPath)
-				if cerr != nil {
-					canon = lp.LocalPath
-				}
-				attached[filepath.Clean(canon)] = struct{}{}
-			}
-		}
-	}
-
 	out := make([]StorageCandidate, 0, len(paths))
 	for _, p := range paths {
-		c := StorageCandidate{Path: p, Writable: true}
-		if _, ok := attached[filepath.Clean(p)]; ok {
-			c.Attached = true
-		}
+		c := StorageCandidate{Path: p, Writable: true, Attached: slices.Contains(roots, p)}
 		if st, serr := fsutil.Statfs(p); serr == nil {
 			c.Available = st.Available
 			c.Capacity = st.Capacity
@@ -68,7 +73,7 @@ func (a *Handler) StorageCandidates(ctx context.Context) ([]StorageCandidate, er
 }
 
 // StorageAttachLocal initializes (if needed) and attaches a local directory.
-// Any existing absolute path is allowed (not limited to the /data candidate root).
+// Custom paths may be outside the candidate root but cannot be internal storage directories.
 func (a *Handler) StorageAttachLocal(ctx context.Context, path string) error {
 	if a.Deps == nil || a.Deps.LocalStore == nil || a.Deps.LocalPaths == nil {
 		return xerrors.Errorf("local storage is not available")
@@ -82,7 +87,11 @@ func (a *Handler) StorageAttachLocal(ctx context.Context, path string) error {
 		return xerrors.Errorf("expanding path: %w", err)
 	}
 
-	path, err = skiffdata.CanonicalLocalPath(path)
+	roots, err := a.localStorageRoots(ctx)
+	if err != nil {
+		return err
+	}
+	path, err = skiffdata.CanonicalStorageRoot(path, roots)
 	if err != nil {
 		return err
 	}
@@ -95,15 +104,15 @@ func (a *Handler) StorageAttachLocal(ctx context.Context, path string) error {
 		return xerrors.Errorf("path is not a directory: %s", path)
 	}
 
+	cfg, err := a.Deps.LocalPaths.GetStorage()
+	if err != nil {
+		return xerrors.Errorf("get storage config: %w", err)
+	}
 	if err := skiffdata.EnsurePDPSectorstore(path); err != nil {
 		return err
 	}
 
 	// Avoid duplicate entries in storage.json.
-	cfg, err := a.Deps.LocalPaths.GetStorage()
-	if err != nil {
-		return xerrors.Errorf("get storage config: %w", err)
-	}
 	for _, existing := range cfg.StoragePaths {
 		if sameLocalPath(existing.Path, path) {
 			// Already persisted; ensure it is open.
