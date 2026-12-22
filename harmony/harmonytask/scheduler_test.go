@@ -130,6 +130,38 @@ func TestEmitRetryTaskPreemptedReemitsImmediately(t *testing.T) {
 	}
 }
 
+func TestRequestPollIfDrainedWakesPoller(t *testing.T) {
+	e := &TaskEngine{pollNow: make(chan struct{}, 1)}
+	avail := map[string]*taskSchedule{
+		"Choke": {hasID: map[TaskID]task{}, choked: true},
+		"Idle":  {hasID: map[TaskID]task{1: {ID: 1}}, choked: false},
+	}
+	e.requestPollIfDrained(avail)
+	select {
+	case <-e.pollNow:
+	default:
+		t.Fatal("drained choked type should wake the poller")
+	}
+
+	e.requestPollIfDrained(map[string]*taskSchedule{
+		"Choke": {hasID: map[TaskID]task{1: {ID: 1}}, choked: true},
+	})
+	select {
+	case <-e.pollNow:
+		t.Fatal("choked type with tasks still queued should not wake the poller")
+	default:
+	}
+
+	e.requestPollIfDrained(map[string]*taskSchedule{
+		"Done": {hasID: map[TaskID]task{}, choked: false},
+	})
+	select {
+	case <-e.pollNow:
+		t.Fatal("empty type that was not truncated should not wake the poller")
+	default:
+	}
+}
+
 func TestEmitRetryTaskStopsAtMaxFailures(t *testing.T) {
 	h := &taskTypeHandler{
 		TaskTypeDetails: TaskTypeDetails{
