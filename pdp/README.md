@@ -860,6 +860,36 @@ The server verifies the JWT token as follows:
     - **Status Code:** `401 Unauthorized`
     - **Message:** `invalid token`
 
+### MSP Credentials
+
+Operators configure trusted managed service providers (MSPs) under "Trusted MSPs" on the PDP page. Each entry specifies the issuer, Ed25519 public keys, and permissions.
+
+The MSP verifier expects a short-lived JWT in the `Authorization: Bearer <JWT>` header.
+
+**Header**
+
+- `alg`: `EdDSA`.
+- `kid`: the ID of a key registered for the issuer.
+- `crit` must be absent.
+
+**Claims**
+
+- `iss`: the MSP's issuer, as registered.
+- `aud`: this provider's external address with its port, if any, and no path, for example `https://sp.example.com`. The UI shows the value. It must be a single string; a list is refused.
+- `exp`: required Unix timestamp in seconds. Fractional seconds are discarded. The credential expires at `exp` + 30 seconds. For `witness.read`, `exp` may be at most 5 minutes 30 seconds ahead.
+- `nbf`: optional start time in seconds since the Unix epoch. Fractional seconds are allowed. Curio accepts a credential up to 30 seconds before this time to allow for clock skew.
+- `iat`: ignored.
+- `op`: the operation. `witness.read` requests inclusion proofs.
+- `pieceCid`: for `witness.read`, the PieceCID v2 the request is for.
+
+A credential is also refused when the MSP is disabled, the key is revoked, or the operator has not granted the operation.
+
+**Revocation**
+
+The verifier checks the allowlist on each key lookup. Revoking or restoring a key, or disabling an MSP, takes effect on the next lookup on every node and persists across restarts.
+
+A revoked key and its key ID cannot be registered again for the same MSP. Restoring the key means trusting it again, so previously issued credentials may become valid again.
+
 ---
 
 ## Piece CID Computation from SubPieces
