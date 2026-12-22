@@ -207,6 +207,10 @@ type TaskEngine struct {
 	acceptWork          chan acceptRequest
 	acceptSensitiveWork chan acceptRequest
 
+	// pollNow wakes the background DB poller before the periodic timer.
+	// Buffered to 1 so the scheduler can request a refill without blocking.
+	pollNow chan struct{}
+
 	completionMu        sync.RWMutex
 	completionCallbacks map[string][]TaskCompleteFunc
 }
@@ -319,6 +323,7 @@ func NewWithReg(
 		},
 		taskMap:             make(map[string]*taskTypeHandler, len(impls)),
 		schedulerChannel:    make(chan schedulerEvent, 100),
+		pollNow:             make(chan struct{}, 1),
 		completionCallbacks: make(map[string][]TaskCompleteFunc),
 	}
 	e.atomics.pollDuration.Store(pollRarely)
@@ -643,6 +648,9 @@ func (e *TaskEngine) OwnerID() int { return e.cfg.ownerID }
 
 // TestONLY_SetPollDuration overrides the DB polling interval (useful for tests).
 func (e *TaskEngine) TestONLY_SetPollDuration(d time.Duration) { e.atomics.pollDuration.Store(d) }
+
+// TestONLY_RequestPoll wakes the background DB poller (useful for tests).
+func (e *TaskEngine) TestONLY_RequestPoll() { e.requestPoll() }
 
 // TestONLY_SeedAcceptCache injects pre-computed CanAccept IDs for a task type
 // (integration tests for accept-cache miss vs refuse behavior).
