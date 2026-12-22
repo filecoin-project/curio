@@ -188,6 +188,13 @@ func TestSkiffCreateAddRetrieveLifecycle(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, putRes.StatusCode, httpBody(t, putRes))
 	require.NoError(t, putRes.Body.Close())
 
+	// This deployment has no MSP audience. Only witness requests should fail.
+	proofs, err := http.Post(srv.URL+"/pdp/piece/"+pieceCidV2.String()+"/inclusion-proofs", "application/json", strings.NewReader(`{"leafIndices":[0]}`))
+	require.NoError(t, err)
+	proofBody := httpBody(t, proofs)
+	require.Equal(t, http.StatusServiceUnavailable, proofs.StatusCode, proofBody)
+	require.Contains(t, proofBody, pdp.INCLUSION_PROOF_AUTH_UNAVAILABLE)
+
 	var parkedID, pieceRef, pdpPieceRefID int64
 	var parkedComplete bool
 	err = db.QueryRow(ctx, `
