@@ -167,6 +167,7 @@ Pull downloads have a two-hour timeout per attempt and a six-hour item budget, c
   "pieceCid": "<piece-CID-v2>",
   "status": "<status>",
   "indexed": <boolean>,
+  "carIndexed": <boolean>,
   "indexedAt": "<RFC3339-timestamp-or-omitted>",
   "adCreated": <boolean>,
   "adCreatedAt": "<RFC3339-timestamp-or-omitted>",
@@ -186,6 +187,7 @@ Pull downloads have a two-hour timeout per attempt and a six-hour item budget, c
         - `"creating_ad"` – IPNI advertisement is being created.
         - `"announced"` – The advertisement row exists, the terminal status. Not a guarantee it's been broadcast (see `advertised`) or indexed externally (see `synced`).
     - `indexed`: Whether the piece has been indexed locally and is ready for IPNI.
+    - `carIndexed`: Whether a CAR index has been built. A piece advertised by its piece CID only stays false.
     - `indexedAt`: Timestamp when local CAR indexing completed (omitted if not yet indexed).
     - `adCreated`: Whether an IPNI advertisement has been created for this piece.
     - `adCreatedAt`: Timestamp the advertisement was created (omitted if not yet created).
