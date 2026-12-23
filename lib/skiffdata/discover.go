@@ -82,6 +82,9 @@ func PreparePDPStoragePath(storagePath string, roots []storiface.LocalPath) (str
 	if !info.IsDir() {
 		return "", xerrors.Errorf("path is not a directory: %s", path)
 	}
+	if containsStorageRoot(path, roots) {
+		return "", xerrors.Errorf("an internal storage directory already contains a storage root")
+	}
 	if err := ensureSectorstoreJSON(path); err != nil {
 		return "", err
 	}
@@ -196,6 +199,40 @@ func resolveStorageRoot(path string, roots []storiface.LocalPath) (string, map[s
 	return canon, targets, nil
 }
 
+// isStorageLayoutDir reports whether a name is reserved directly under a storage root.
+func isStorageLayoutDir(name string) bool {
+	_, sector := sectorDirNames[name]
+	return sector || name == hashfolder.DIR_OPEN || name == hashfolder.DIR_ACL
+}
+
+// containsStorageRoot checks an absolute path for conflicts, allowing configured parents with existing metadata.
+func containsStorageRoot(path string, roots []storiface.LocalPath) bool {
+	var configured, conflict bool
+	for _, root := range roots {
+		existing, err := filepath.Abs(root.Path)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(path, existing)
+		if err != nil {
+			continue
+		}
+		if rel == "." {
+			configured = true
+			continue
+		}
+		name, _, _ := strings.Cut(rel, string(filepath.Separator))
+		if isStorageLayoutDir(name) {
+			conflict = true
+		}
+	}
+	if configured && conflict {
+		info, err := os.Stat(filepath.Join(path, paths.MetaFile))
+		return err != nil || !info.Mode().IsRegular()
+	}
+	return conflict
+}
+
 // isInternalStorageDir checks an absolute path and its ancestors against the storage layout.
 func isInternalStorageDir(path string, targets map[string]bool) bool {
 	for dir := path; ; dir = filepath.Dir(dir) {
@@ -205,8 +242,7 @@ func isInternalStorageDir(path string, targets map[string]bool) bool {
 		if dir == filepath.Dir(dir) {
 			return false
 		}
-		name := filepath.Base(dir)
-		if _, ok := sectorDirNames[name]; !ok && name != hashfolder.DIR_OPEN && name != hashfolder.DIR_ACL {
+		if !isStorageLayoutDir(filepath.Base(dir)) {
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(filepath.Dir(dir), paths.MetaFile)); err == nil {
@@ -282,7 +318,7 @@ func discoverWritableStoragePaths(dataRoot string, roots ...storiface.LocalPath)
 		if err != nil {
 			canon = filepath.Clean(p)
 		}
-		if _, ok := seen[canon]; ok {
+		if _, ok := seen[canon]; ok || containsStorageRoot(canon, roots) {
 			return
 		}
 		for _, existing := range pathsOut {

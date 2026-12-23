@@ -95,6 +95,69 @@ func TestEnsurePDPSectorstoreAllowsUnmarkedParent(t *testing.T) {
 	}
 }
 
+func TestPDPStorageReverseAttachment(t *testing.T) {
+	for _, tc := range []struct {
+		child    string
+		conflict bool
+	}{
+		{"open-pieces", true},
+		{"acl-pieces/00", true},
+		{"sealed", true},
+		{"disk2", false},
+	} {
+		t.Run(tc.child, func(t *testing.T) {
+			parent := mustCanon(t, t.TempDir())
+			child := filepath.Join(parent, tc.child)
+			disk := filepath.Join(parent, "disk2")
+			require.NoError(t, os.MkdirAll(child, 0o755))
+			require.NoError(t, os.MkdirAll(disk, 0o755))
+			require.NoError(t, EnsurePDPSectorstore(child))
+			roots := []storiface.LocalPath{{Path: child}}
+
+			got, err := DiscoverStorageCandidates(parent, roots...)
+			require.NoError(t, err)
+			require.Contains(t, got, disk)
+
+			_, err = PreparePDPStoragePath(parent, roots)
+			if tc.conflict {
+				require.ErrorContains(t, err, "internal storage")
+				require.NoFileExists(t, filepath.Join(parent, "sectorstore.json"))
+				require.NotContains(t, got, parent)
+			} else {
+				require.NoError(t, err)
+				require.FileExists(t, filepath.Join(parent, "sectorstore.json"))
+				require.Contains(t, got, parent)
+			}
+		})
+	}
+}
+
+func TestPDPStorageLegacyOverlap(t *testing.T) {
+	parent := storiface.LocalPath{Path: mustCanon(t, t.TempDir())}
+	child := storiface.LocalPath{Path: filepath.Join(parent.Path, "open-pieces", "00")}
+	require.NoError(t, os.MkdirAll(child.Path, 0o755))
+	require.NoError(t, EnsurePDPSectorstore(child.Path))
+
+	_, err := PreparePDPStoragePath(parent.Path, []storiface.LocalPath{parent, child})
+	require.ErrorContains(t, err, "internal storage")
+	require.NoFileExists(t, filepath.Join(parent.Path, "sectorstore.json"))
+
+	require.NoError(t, EnsurePDPSectorstore(parent.Path))
+	_, err = PreparePDPStoragePath(parent.Path, []storiface.LocalPath{child})
+	require.ErrorContains(t, err, "internal storage")
+
+	for _, roots := range [][]storiface.LocalPath{{parent, child}, {child, parent}} {
+		got, err := DiscoverStorageCandidates(parent.Path, roots...)
+		require.NoError(t, err)
+		require.Equal(t, []string{parent.Path}, got)
+
+		_, err = PreparePDPStoragePath(parent.Path, roots)
+		require.NoError(t, err)
+		_, err = PreparePDPStoragePath(child.Path, roots)
+		require.ErrorContains(t, err, "internal storage")
+	}
+}
+
 func TestPDPStorageInternalScanRoot(t *testing.T) {
 	root := t.TempDir()
 	bucket := filepath.Join(root, "acl-pieces", "ff")
