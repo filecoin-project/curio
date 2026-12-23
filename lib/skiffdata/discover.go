@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -27,17 +27,14 @@ const (
 	maxStorageScanDepth     = 3
 )
 
-var storageDirNames = func() map[string]bool {
-	names := map[string]bool{
-		paths.FetchTempSubdir: true,
-		paths.StashDirName:    true,
-		hashfolder.DIR_OPEN:   true,
-		hashfolder.DIR_ACL:    true,
+var sectorDirNames = func() map[string]struct{} {
+	out := map[string]struct{}{
+		paths.StashDirName: {},
 	}
 	for _, ft := range storiface.PathTypes {
-		names[ft.String()] = true
+		out[ft.String()] = struct{}{}
 	}
-	return names
+	return out
 }()
 
 // ResolveDataRoot returns the preferred storage candidate root for Curio-PDP.
@@ -58,14 +55,37 @@ func ResolveDataRoot(cfg *config.CurioConfig) string {
 	return DefaultDataPath
 }
 
-// DiscoverStorageCandidates lists writable folders outside the supplied stores' layouts.
-func DiscoverStorageCandidates(dataRoot string, roots ...string) ([]string, error) {
+// DiscoverStorageCandidates lists writable directories under dataRoot for UI selection.
+func DiscoverStorageCandidates(dataRoot string, roots ...storiface.LocalPath) ([]string, error) {
 	return discoverWritableStoragePaths(dataRoot, roots...)
 }
 
 // EnsurePDPSectorstore creates sectorstore.json with PDP defaults when missing.
 func EnsurePDPSectorstore(storagePath string) error {
-	return ensureSectorstoreJSON(storagePath)
+	_, err := PreparePDPStoragePath(storagePath, nil)
+	return err
+}
+
+// PreparePDPStoragePath validates and initializes a path, returning the directory to open.
+func PreparePDPStoragePath(storagePath string, roots []storiface.LocalPath) (string, error) {
+	path, _, err := resolveStorageRoot(storagePath, roots)
+	if err != nil {
+		return "", err
+	}
+	if path == "" {
+		return "", xerrors.Errorf("cannot attach an internal storage directory")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", xerrors.Errorf("stat path: %w", err)
+	}
+	if !info.IsDir() {
+		return "", xerrors.Errorf("path is not a directory: %s", path)
+	}
+	if err := ensureSectorstoreJSON(path); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // CanonicalLocalPath expands path to an absolute, symlink-resolved directory path.
@@ -109,109 +129,99 @@ func CanonicalPathUnderDataRoot(path, dataRoot string) (string, error) {
 	return canonPath, nil
 }
 
-// internalDirs resolves the layout of each local root once, before visiting candidates.
-func internalDirs(roots []string) (map[string]bool, error) {
-	dirs := make(map[string]bool)
+// pdpStorageTargets resolves the two hash spaces and their symlinked buckets once per request.
+func pdpStorageTargets(roots []storiface.LocalPath) (map[string]bool, error) {
+	targets := make(map[string]bool)
 	for _, root := range roots {
-		for name := range storageDirNames {
-			dir, err := canonicalStoragePath(filepath.Join(root, name))
+		for _, name := range []string{hashfolder.DIR_OPEN, hashfolder.DIR_ACL} {
+			space, err := canonicalStoragePath(filepath.Join(root.Path, name))
 			if os.IsNotExist(err) {
 				continue
 			}
 			if err != nil {
-				return nil, xerrors.Errorf("resolving %s under %s: %w", name, root, err)
+				return nil, err
 			}
-			dirs[dir] = true
+			info, err := os.Stat(space)
+			if err != nil {
+				return nil, err
+			}
+			if info.Mode().IsRegular() {
+				continue
+			}
+			targets[space] = true
+
+			entries, err := os.ReadDir(space)
+			if err != nil {
+				return nil, err
+			}
+			for _, entry := range entries {
+				if entry.Type()&os.ModeSymlink == 0 || len(entry.Name()) != 2 {
+					continue
+				}
+				if _, err := strconv.ParseUint(entry.Name(), 16, 8); err != nil {
+					continue
+				}
+				target, err := canonicalStoragePath(filepath.Join(space, entry.Name()))
+				if os.IsNotExist(err) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				targets[target] = true
+			}
 		}
 	}
-	return dirs, nil
+	return targets, nil
 }
 
-// isInternal checks an absolute path and its ancestors, including layouts of detached stores.
-func isInternal(path string, dirs map[string]bool) bool {
-	for dir := path; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-		if dirs[dir] {
+// resolveStorageRoot returns an empty path for an internal directory or its target.
+func resolveStorageRoot(path string, roots []storiface.LocalPath) (string, map[string]bool, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", nil, err
+	}
+	targets, err := pdpStorageTargets(roots)
+	if err != nil {
+		log.Warnw("Checking piece storage targets", "error", err)
+		return "", nil, xerrors.Errorf("could not verify storage folders")
+	}
+	if isInternalStorageDir(abs, targets) {
+		return "", nil, nil
+	}
+	canon, err := CanonicalLocalPath(path)
+	if err != nil || (abs != canon && isInternalStorageDir(canon, targets)) {
+		return "", nil, err
+	}
+	return canon, targets, nil
+}
+
+// isInternalStorageDir checks an absolute path and its ancestors against the storage layout.
+func isInternalStorageDir(path string, targets map[string]bool) bool {
+	for dir := path; ; dir = filepath.Dir(dir) {
+		if targets[dir] {
 			return true
 		}
-		if !storageDirNames[filepath.Base(dir)] {
+		if dir == filepath.Dir(dir) {
+			return false
+		}
+		name := filepath.Base(dir)
+		if _, ok := sectorDirNames[name]; !ok && name != hashfolder.DIR_OPEN && name != hashfolder.DIR_ACL {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(filepath.Dir(dir), paths.MetaFile)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(filepath.Dir(dir), paths.MetaFile)); err == nil {
 			return true
 		}
 	}
-	return false
 }
 
-// resolveStorageRoot checks the supplied path and its target against the same layout.
-// An internal path returns an empty root so discovery can skip it.
-func resolveStorageRoot(path string, dirs map[string]bool) (string, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", xerrors.Errorf("path is empty")
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil || isInternal(abs, dirs) {
-		return "", err
-	}
-	canon, err := filepath.EvalSymlinks(abs)
-	if err != nil || (abs != canon && isInternal(canon, dirs)) {
-		return "", err
-	}
-	return canon, nil
-}
-
-// containsStorageRoot checks whether the proposed layout would claim an open
-// root or clear it as stash. The paths must be canonical.
-func containsStorageRoot(path string, roots []string) (bool, error) {
-	if len(roots) == 0 {
-		return false, nil
-	}
-	dirs, err := internalDirs([]string{path})
-	if err != nil {
-		return false, err
-	}
-	for dir := range dirs {
-		for _, root := range roots {
-			if rel, err := filepath.Rel(dir, root); err == nil && filepath.IsLocal(rel) {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
-}
-
-// CanonicalStorageRoot checks for layout conflicts before attaching a local directory.
-func CanonicalStorageRoot(path string, roots []string) (string, error) {
-	dirs, err := internalDirs(roots)
-	if err != nil {
-		return "", err
-	}
-	canon, err := resolveStorageRoot(path, dirs)
-	if err != nil {
-		return "", xerrors.Errorf("resolving storage path: %w", err)
-	}
-	if canon == "" {
-		return "", xerrors.Errorf("cannot attach %s: internal storage directory", path)
-	}
-	overlap, err := containsStorageRoot(canon, roots)
-	if err != nil {
-		return "", err
-	}
-	if overlap {
-		return "", xerrors.Errorf("cannot attach %s: an internal storage directory contains a storage root", path)
-	}
-	return canon, nil
-}
-
-// isSkippedStorageDir preserves the scan exclusions even outside storage roots.
 func isSkippedStorageDir(name string) bool {
 	switch name {
-	case "yugabyte", "skiff", "forest", "forest-token":
+	case paths.FetchTempSubdir, "yugabyte", "skiff", "forest", "forest-token":
 		return true
-	case hashfolder.DIR_OPEN, hashfolder.DIR_ACL:
-		return false
 	}
-	return storageDirNames[name]
+	_, ok := sectorDirNames[name]
+	return ok
 }
 
 func canonicalStoragePath(p string) (string, error) {
@@ -248,21 +258,16 @@ func isWritableDir(dir string) bool {
 	return true
 }
 
-// discoverWritableStoragePaths prunes internal subtrees before probing write access.
-func discoverWritableStoragePaths(dataRoot string, roots ...string) ([]string, error) {
-	dirs, err := internalDirs(roots)
-	if err != nil {
-		return nil, err
-	}
-	dataRoot, err = resolveStorageRoot(dataRoot, dirs)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
+func discoverWritableStoragePaths(dataRoot string, roots ...storiface.LocalPath) ([]string, error) {
+	dataRoot, targets, err := resolveStorageRoot(dataRoot, roots)
 	if err != nil || dataRoot == "" {
 		return nil, err
 	}
 	info, err := os.Stat(dataRoot)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
 		return nil, xerrors.Errorf("stat data root %s: %w", dataRoot, err)
 	}
 	if !info.IsDir() {
@@ -270,6 +275,29 @@ func discoverWritableStoragePaths(dataRoot string, roots ...string) ([]string, e
 	}
 
 	var pathsOut []string
+	seen := make(map[string]struct{})
+
+	addPath := func(p string) {
+		canon, err := canonicalStoragePath(p)
+		if err != nil {
+			canon = filepath.Clean(p)
+		}
+		if _, ok := seen[canon]; ok {
+			return
+		}
+		for _, existing := range pathsOut {
+			if sameStoragePath(canon, existing) {
+				return
+			}
+		}
+		seen[canon] = struct{}{}
+		pathsOut = append(pathsOut, canon)
+	}
+
+	if isWritableDir(dataRoot) {
+		addPath(dataRoot)
+	}
+
 	type scanEntry struct {
 		path  string
 		depth int
@@ -280,43 +308,31 @@ func discoverWritableStoragePaths(dataRoot string, roots ...string) ([]string, e
 		entry := queue[0]
 		queue = queue[1:]
 
-		if isInternal(entry.path, dirs) {
+		if entry.depth >= maxStorageScanDepth {
 			continue
 		}
-		// A conflicting parent can still contain other usable mounts.
-		checkParent := entry.depth == maxStorageScanDepth
-		if entry.depth < maxStorageScanDepth {
-			children, err := os.ReadDir(entry.path)
+
+		children, err := os.ReadDir(entry.path)
+		if err != nil {
 			if os.IsPermission(err) {
 				continue
 			}
-			if err != nil {
-				return nil, xerrors.Errorf("reading %s: %w", entry.path, err)
-			}
-			for _, child := range children {
-				name := child.Name()
-				checkParent = checkParent || storageDirNames[name]
-				if child.IsDir() && !isSkippedStorageDir(name) {
-					queue = append(queue, scanEntry{path: filepath.Join(entry.path, name), depth: entry.depth + 1})
-				}
-			}
+			return nil, xerrors.Errorf("reading %s: %w", entry.path, err)
 		}
 
-		if checkParent {
-			overlap, err := containsStorageRoot(entry.path, roots)
-			if err != nil {
-				return nil, err
-			}
-			if overlap {
+		for _, child := range children {
+			if !child.IsDir() {
 				continue
 			}
-		}
-		if !isWritableDir(entry.path) {
-			continue
-		}
-		duplicate := slices.ContainsFunc(pathsOut, func(p string) bool { return sameStoragePath(p, entry.path) })
-		if !duplicate {
-			pathsOut = append(pathsOut, entry.path)
+			childPath := filepath.Join(entry.path, child.Name())
+			if isSkippedStorageDir(child.Name()) || isInternalStorageDir(childPath, targets) {
+				continue
+			}
+
+			if isWritableDir(childPath) {
+				addPath(childPath)
+			}
+			queue = append(queue, scanEntry{path: childPath, depth: entry.depth + 1})
 		}
 	}
 
