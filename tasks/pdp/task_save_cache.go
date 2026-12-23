@@ -17,6 +17,7 @@ import (
 	"github.com/filecoin-project/curio/harmony/taskhelp"
 	"github.com/filecoin-project/curio/lib/cachedreader"
 	"github.com/filecoin-project/curio/lib/passcall"
+	"github.com/filecoin-project/curio/lib/proof"
 	"github.com/filecoin-project/curio/market/indexstore"
 	"github.com/filecoin-project/curio/market/mk20"
 	"github.com/filecoin-project/curio/tasks/tasknames"
@@ -25,7 +26,7 @@ import (
 // MinSizeForCache: pieces with padded size > this get a cached middle merkle
 // layer. Keyed on padded size (the merkle tree's domain), not raw.
 const MinSizeForCache = uint64(32 * 1024 * 1024)
-const PaddedReadSize = 4 << 20
+const PaddedReadSize = proof.PDPCacheNodeSize
 
 type TaskPDPSaveCache struct {
 	db  *harmonydb.DB

@@ -17,6 +17,11 @@ import (
 // Pieces larger than this padded size require a cached Merkle layer for proving.
 const MIN_PADDED_PIECE_SIZE_FOR_CACHE = abi.PaddedPieceSize(32 << 20)
 
+// PDPCacheNodeSize is how many padded bytes of a piece one node of its cached
+// Merkle layer covers. Whatever builds a layer has to use this size: a layer
+// built with another one fails validation and is rebuilt from the piece.
+const PDPCacheNodeSize = 4 << 20
+
 // PieceReader abstracts reading raw (unpadded) piece data by CID.
 // The returned reader must support both sequential reads and random access
 // (io.ReaderAt) to allow section-based reads for cached proofs.
