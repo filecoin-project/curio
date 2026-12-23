@@ -9,7 +9,7 @@ BLST_PATH := extern/supraseal/
 SUPRA_FFI_PATH := extern/supraseal/
 
 # Build linker flag allowlist used by cgo-related targets.
-CGO_LDFLAGS_ALLOW_PATTERN := (-Wl,--whole-archive|-Wl,--no-as-needed|-Wl,--no-whole-archive|-Wl,--allow-multiple-definition|--whole-archive|--no-as-needed|--no-whole-archive|--allow-multiple-definition)
+CGO_LDFLAGS_ALLOW_PATTERN := (-Wl,--whole-archive|-Wl,--no-as-needed|-Wl,--no-whole-archive|-Wl,--allow-multiple-definition|-Wl,--ignore-unresolved-symbol=[A-Za-z_][A-Za-z0-9_]*|-Wl,-U,_[A-Za-z_][A-Za-z0-9_]*|--whole-archive|--no-as-needed|--no-whole-archive|--allow-multiple-definition)
 CGO_LDFLAGS_ALLOW ?= "$(CGO_LDFLAGS_ALLOW_PATTERN)"
 export CGO_LDFLAGS_ALLOW
 TEST_ENV_VARS := CGO_LDFLAGS_ALLOW=$(CGO_LDFLAGS_ALLOW)
