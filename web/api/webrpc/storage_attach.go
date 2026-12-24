@@ -25,13 +25,17 @@ type StorageCandidate struct {
 
 // StorageCandidates lists writable folders under the configured data root (/data by default).
 func (a *Handler) StorageCandidates(ctx context.Context) ([]StorageCandidate, error) {
-	_ = ctx
-	if a.Deps == nil || a.Deps.Cfg == nil {
+	if a.Deps == nil || a.Deps.Cfg == nil || a.Deps.LocalPaths == nil {
 		return nil, xerrors.Errorf("deps not available")
 	}
 
+	cfg, err := a.Deps.LocalPaths.GetStorage()
+	if err != nil {
+		log.Warnw("Failed to load storage settings", "error", err)
+		return nil, xerrors.Errorf("could not load storage settings")
+	}
 	dataRoot := skiffdata.ResolveDataRoot(a.Deps.Cfg)
-	paths, err := skiffdata.DiscoverStorageCandidates(dataRoot)
+	paths, err := skiffdata.DiscoverStorageCandidates(dataRoot, cfg.StoragePaths...)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +72,6 @@ func (a *Handler) StorageCandidates(ctx context.Context) ([]StorageCandidate, er
 }
 
 // StorageAttachLocal initializes (if needed) and attaches a local directory.
-// Any existing absolute path is allowed (not limited to the /data candidate root).
 func (a *Handler) StorageAttachLocal(ctx context.Context, path string) error {
 	if a.Deps == nil || a.Deps.LocalStore == nil || a.Deps.LocalPaths == nil {
 		return xerrors.Errorf("local storage is not available")
@@ -82,28 +85,16 @@ func (a *Handler) StorageAttachLocal(ctx context.Context, path string) error {
 		return xerrors.Errorf("expanding path: %w", err)
 	}
 
-	path, err = skiffdata.CanonicalLocalPath(path)
-	if err != nil {
-		return err
-	}
-
-	info, err := os.Stat(path)
-	if err != nil {
-		return xerrors.Errorf("stat path: %w", err)
-	}
-	if !info.IsDir() {
-		return xerrors.Errorf("path is not a directory: %s", path)
-	}
-
-	if err := skiffdata.EnsurePDPSectorstore(path); err != nil {
-		return err
-	}
-
-	// Avoid duplicate entries in storage.json.
 	cfg, err := a.Deps.LocalPaths.GetStorage()
 	if err != nil {
 		return xerrors.Errorf("get storage config: %w", err)
 	}
+	path, err = skiffdata.PreparePDPStoragePath(path, cfg.StoragePaths)
+	if err != nil {
+		return err
+	}
+
+	// Avoid duplicate entries in storage.json.
 	for _, existing := range cfg.StoragePaths {
 		if sameLocalPath(existing.Path, path) {
 			// Already persisted; ensure it is open.
