@@ -28,7 +28,7 @@ func TestDiscoverWritableStoragePaths(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "nested", "deep"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "other"), 0o755))
 
-	got, err := discoverWritableStoragePaths(root)
+	got, err := DiscoverStorageCandidates(root)
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		mustCanon(t, root),
@@ -50,7 +50,7 @@ func TestDiscoverWritableStoragePathsSkipsSectorLayoutDirs(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "forest"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "yugabyte"), 0o755))
 
-	got, err := discoverWritableStoragePaths(root)
+	got, err := DiscoverStorageCandidates(root)
 	require.NoError(t, err)
 	require.Equal(t, []string{mustCanon(t, root)}, got)
 }
@@ -256,7 +256,7 @@ func TestDiscoverWritableStoragePathsRespectsMaxDepth(t *testing.T) {
 	deep := filepath.Join(root, "l1", "l2", "l3", "l4")
 	require.NoError(t, os.MkdirAll(deep, 0o755))
 
-	got, err := discoverWritableStoragePaths(root)
+	got, err := DiscoverStorageCandidates(root)
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		mustCanon(t, root),
@@ -274,7 +274,7 @@ func TestDiscoverWritableStoragePathsIgnoresUnreadableSubtree(t *testing.T) {
 	require.NoError(t, os.Chmod(blocked, 0o000))
 	t.Cleanup(func() { _ = os.Chmod(blocked, 0o755) })
 
-	got, err := discoverWritableStoragePaths(root)
+	got, err := DiscoverStorageCandidates(root)
 	require.NoError(t, err)
 	require.Equal(t, []string{mustCanon(t, root)}, got)
 }
@@ -286,13 +286,13 @@ func TestDiscoverWritableStoragePathsDedupesSymlinks(t *testing.T) {
 	link := filepath.Join(root, "link")
 	require.NoError(t, os.Symlink(hot, link))
 
-	got, err := discoverWritableStoragePaths(root)
+	got, err := DiscoverStorageCandidates(root)
 	require.NoError(t, err)
 	require.Equal(t, []string{mustCanon(t, root), mustCanon(t, hot)}, got)
 }
 
 func TestDiscoverWritableStoragePathsMissingRoot(t *testing.T) {
-	got, err := discoverWritableStoragePaths(t.TempDir() + "/missing")
+	got, err := DiscoverStorageCandidates(t.TempDir() + "/missing")
 	require.NoError(t, err)
 	require.Empty(t, got)
 }

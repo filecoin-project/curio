@@ -57,7 +57,85 @@ func ResolveDataRoot(cfg *config.CurioConfig) string {
 
 // DiscoverStorageCandidates lists writable directories under dataRoot for UI selection.
 func DiscoverStorageCandidates(dataRoot string, roots ...storiface.LocalPath) ([]string, error) {
-	return discoverWritableStoragePaths(dataRoot, roots...)
+	dataRoot, targets, err := resolveStorageRoot(dataRoot, roots)
+	if err != nil || dataRoot == "" {
+		return nil, err
+	}
+	info, err := os.Stat(dataRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, xerrors.Errorf("stat data root %s: %w", dataRoot, err)
+	}
+	if !info.IsDir() {
+		return nil, xerrors.Errorf("data root %s is not a directory", dataRoot)
+	}
+
+	var pathsOut []string
+	seen := make(map[string]struct{})
+
+	addPath := func(p string) {
+		canon, err := canonicalStoragePath(p)
+		if err != nil {
+			canon = filepath.Clean(p)
+		}
+		if _, ok := seen[canon]; ok || containsStorageRoot(canon, roots) {
+			return
+		}
+		for _, existing := range pathsOut {
+			if sameStoragePath(canon, existing) {
+				return
+			}
+		}
+		seen[canon] = struct{}{}
+		pathsOut = append(pathsOut, canon)
+	}
+
+	if isWritableDir(dataRoot) {
+		addPath(dataRoot)
+	}
+
+	type scanEntry struct {
+		path  string
+		depth int
+	}
+	queue := []scanEntry{{path: dataRoot, depth: 0}}
+
+	for len(queue) > 0 {
+		entry := queue[0]
+		queue = queue[1:]
+
+		if entry.depth >= maxStorageScanDepth {
+			continue
+		}
+
+		children, err := os.ReadDir(entry.path)
+		if err != nil {
+			if os.IsPermission(err) {
+				continue
+			}
+			return nil, xerrors.Errorf("reading %s: %w", entry.path, err)
+		}
+
+		for _, child := range children {
+			if !child.IsDir() {
+				continue
+			}
+			childPath := filepath.Join(entry.path, child.Name())
+			if isSkippedStorageDir(child.Name()) || isInternalStorageDir(childPath, targets) {
+				continue
+			}
+
+			if isWritableDir(childPath) {
+				addPath(childPath)
+			}
+			queue = append(queue, scanEntry{path: childPath, depth: entry.depth + 1})
+		}
+	}
+
+	sort.Strings(pathsOut)
+	return pathsOut, nil
 }
 
 // EnsurePDPSectorstore creates sectorstore.json with PDP defaults when missing.
@@ -292,88 +370,6 @@ func isWritableDir(dir string) bool {
 	_ = f.Close()
 	_ = os.Remove(name)
 	return true
-}
-
-func discoverWritableStoragePaths(dataRoot string, roots ...storiface.LocalPath) ([]string, error) {
-	dataRoot, targets, err := resolveStorageRoot(dataRoot, roots)
-	if err != nil || dataRoot == "" {
-		return nil, err
-	}
-	info, err := os.Stat(dataRoot)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, xerrors.Errorf("stat data root %s: %w", dataRoot, err)
-	}
-	if !info.IsDir() {
-		return nil, xerrors.Errorf("data root %s is not a directory", dataRoot)
-	}
-
-	var pathsOut []string
-	seen := make(map[string]struct{})
-
-	addPath := func(p string) {
-		canon, err := canonicalStoragePath(p)
-		if err != nil {
-			canon = filepath.Clean(p)
-		}
-		if _, ok := seen[canon]; ok || containsStorageRoot(canon, roots) {
-			return
-		}
-		for _, existing := range pathsOut {
-			if sameStoragePath(canon, existing) {
-				return
-			}
-		}
-		seen[canon] = struct{}{}
-		pathsOut = append(pathsOut, canon)
-	}
-
-	if isWritableDir(dataRoot) {
-		addPath(dataRoot)
-	}
-
-	type scanEntry struct {
-		path  string
-		depth int
-	}
-	queue := []scanEntry{{path: dataRoot, depth: 0}}
-
-	for len(queue) > 0 {
-		entry := queue[0]
-		queue = queue[1:]
-
-		if entry.depth >= maxStorageScanDepth {
-			continue
-		}
-
-		children, err := os.ReadDir(entry.path)
-		if err != nil {
-			if os.IsPermission(err) {
-				continue
-			}
-			return nil, xerrors.Errorf("reading %s: %w", entry.path, err)
-		}
-
-		for _, child := range children {
-			if !child.IsDir() {
-				continue
-			}
-			childPath := filepath.Join(entry.path, child.Name())
-			if isSkippedStorageDir(child.Name()) || isInternalStorageDir(childPath, targets) {
-				continue
-			}
-
-			if isWritableDir(childPath) {
-				addPath(childPath)
-			}
-			queue = append(queue, scanEntry{path: childPath, depth: entry.depth + 1})
-		}
-	}
-
-	sort.Strings(pathsOut)
-	return pathsOut, nil
 }
 
 func defaultPDPStorageMeta() storiface.LocalStorageMeta {
