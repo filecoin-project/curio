@@ -38,7 +38,9 @@ The build IAM role needs `ec2:DescribeKeyPairs` for temporary key-pair discovery
 
 Rebuild when CI needs updated packages or proof parameters, when the base image or provisioning script changes, or to refresh the Harmony migrations baked into `itest_template`. The provisioning script uses Lotus to download the 2 KiB and 8 MiB proof parameters. The current AMI can be used across Lotus releases and network upgrades that keep those parameters unchanged.
 
-The `test` matrix and `test-lib-proof` in [`ci.yml`](../../.github/workflows/ci.yml) request `image=curio`. RunsOn resolves this name to `images.curio.ami` in [`.github/runs-on.yml`](../../.github/runs-on.yml). On public repositories, [RunsOn reads that file from the default branch](https://runs-on.com/docs/runners/labels/#repository-configuration), so PR tests still use the AMI on `main`.
+Both `test` and `test-lib-proof` use `image=curio`, defined in [`.github/runs-on.yml`](../../.github/runs-on.yml).
+
+[RunsOn](https://runs-on.com/docs/runners/labels/#repository-configuration) reads this file from the default branch in public repositories and from the current branch by default in private repositories.
 
 1. Update `images.curio.ami` in a PR or run **Build Curio AMI** with `open_or_update_ami_id_pr` enabled. The repository must allow GitHub Actions to create PRs for automatic updates.
 2. Compare the proposed ID with the build summary and approve the generated PR's workflows. The `ci-lint` job checks the format of the proposed ID.

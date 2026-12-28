@@ -141,9 +141,8 @@ jobs:
 
             Build: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-            Check the proposed AMI ID against the build summary and approve the PR workflows.
-            On public repositories, RunsOn resolves `image=curio` from `main`, so PR tests still use the current AMI.
-            After merging, verify that `test` and `test-lib-proof` pass on the new AMI in the `main` CI run.
+            Verify the AMI ID against the build summary and approve the workflow runs.
+            After merging, confirm that `test` and `test-lib-proof` pass on the new AMI.
 
   maintain-images:
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
