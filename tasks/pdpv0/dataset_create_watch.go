@@ -176,6 +176,11 @@ func processDataSetCreate(ctx context.Context, db *harmonydb.DB, psc DataSetCrea
 		return xerrors.Errorf("failed to commit DB transaction for data set %d for tx hash %s", dataSetId, psc.CreateMessageHash)
 	}
 
+	if ipfsIndexingArg != nil && !ipfsIndexingTrue {
+		// Create-and-add pieces were placed before this data set existed, so nothing has planned them.
+		pdp.PlanOptedOutPieces(ctx, db, uint64(dataSetId))
+	}
+
 	return nil
 }
 

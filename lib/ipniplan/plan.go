@@ -107,6 +107,49 @@ func Plan(piece cid.Cid, inOpen, inACL bool, root cid.Cid) ([]Ad, error) {
 	return out, nil
 }
 
+// PlanPieceOnly builds the proposed advertisements that name the piece CID and
+// nothing inside it. It needs neither the block index nor the CAR root, so it
+// serves pieces whose data sets lack withIPFSIndexing and pieces that are not CARs.
+// An empty slice means the piece should have no ads.
+func PlanPieceOnly(piece cid.Cid, inOpen, inACL bool) ([]Ad, error) {
+	var out []Ad
+	if inACL {
+		privMD, err := types.BuildPieceMetadata(true)
+		if err != nil {
+			return nil, err
+		}
+		pieceCtx, err := PieceContextID(piece)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, Ad{
+			ContextID:   pieceCtx,
+			Metadata:    privMD,
+			Slot:        SLOT_PRIVATE_PIECE,
+			EntriesKind: ENTRIES_EXPLICIT,
+			Entries:     []byte(piece.Hash()),
+		})
+	}
+	if inOpen {
+		pieceMD, err := metadata.FilecoinPieceHttp{}.MarshalBinary()
+		if err != nil {
+			return nil, xerrors.Errorf("marshaling public piece metadata: %w", err)
+		}
+		pubPieceCtx, err := PublicPieceContextID(piece)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, Ad{
+			ContextID:   pubPieceCtx,
+			Metadata:    pieceMD,
+			Slot:        SLOT_PUBLIC_PIECE,
+			EntriesKind: ENTRIES_EXPLICIT,
+			Entries:     []byte(piece.Hash()),
+		})
+	}
+	return out, nil
+}
+
 // PieceContextID is the shipped private piece advertisement ContextID (flags 0).
 func PieceContextID(piece cid.Cid) ([]byte, error) {
 	return (&types.PdpIpniContext{PieceCID: piece}).Marshal()

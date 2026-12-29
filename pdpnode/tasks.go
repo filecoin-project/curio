@@ -123,8 +123,11 @@ func buildPDPTasks(ctx context.Context, d *Deps, chainSched *chainsched.CurioCha
 		indexing.NewPDPIndexingTask(db, d.IndexStore, d.CachedPieceReader, cfg, idxMax),
 		indexing.NewPDPIPNITask(db, cfg, idxMax, d.IndexStore),
 		indexing.NewPDPV0IndexingTask(db, d.IndexStore, d.CachedPieceReader, d.HashSpaces, cfg, idxMax),
-		indexing.NewPDPV0IPNITask(db, cfg, idxMax, d.IndexStore, d.HashSpaces),
+		indexing.NewPDPV0IPNITask(db, cfg, idxMax, d.IndexStore),
 	)
+	if d.HashSpaces != nil {
+		tasks = append(tasks, indexing.NewPDPV0IPNIPlanTask(db, d.HashSpaces))
+	}
 
 	if pdponly {
 		amTask := alertmanager.NewAlertTask(d.Chain, db, cfg.Alerting)

@@ -469,6 +469,9 @@ func ensureDataSetRow(ctx context.Context, db *harmonydb.DB, eth ethchain.EthCli
 			return err
 		}
 	}
+	if ipfsIndexingArg == false {
+		pdp.PlanOptedOutPieces(ctx, db, uint64(dataSetId))
+	}
 	return nil
 }
 

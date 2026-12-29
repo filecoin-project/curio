@@ -11,6 +11,7 @@ import (
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 	"github.com/filecoin-project/curio/lib/ethchain"
+	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/pdp/contract"
 )
 
@@ -110,7 +111,10 @@ func fetchFromChainIPFSIndexing(ctx context.Context, ethClient ethchain.EthClien
 // PersistDatasetIPFSIndexing stores a resolved ipfs_indexing value when still NULL.
 // When ipfsIndexing is true, marks unindexed piecerefs for the data set as needing indexing.
 func PersistDatasetIPFSIndexing(ctx context.Context, db *harmonydb.DB, dataSetId uint64, ipfsIndexing bool) error {
+	// declined is set when the data set is stored without withIPFSIndexing.
+	var declined bool
 	_, err := db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
+		declined = false
 		n, err := tx.Exec(`
 			UPDATE pdp_data_sets
 			SET ipfs_indexing = $1
@@ -126,6 +130,7 @@ func PersistDatasetIPFSIndexing(ctx context.Context, db *harmonydb.DB, dataSetId
 				return false, xerrors.Errorf("re-reading pdp_data_sets.ipfs_indexing for %d: %w", dataSetId, err)
 			}
 			if !stored.Valid || !stored.Bool {
+				declined = stored.Valid
 				return true, nil
 			}
 			ipfsIndexing = true
@@ -135,10 +140,28 @@ func PersistDatasetIPFSIndexing(ctx context.Context, db *harmonydb.DB, dataSetId
 			if err := RepairIndexingForDataSetInTx(tx, dataSetId); err != nil {
 				return false, err
 			}
+		} else {
+			declined = true
 		}
 		return true, nil
 	}, harmonydb.OptionRetry())
-	return err
+	if err != nil {
+		return err
+	}
+	if declined {
+		PlanOptedOutPieces(ctx, db, dataSetId)
+	}
+	return nil
+}
+
+// PlanOptedOutPieces advertises the piece CIDs of a data set that has no
+// withIPFSIndexing. Nothing indexes those pieces, so this plans them once their
+// data set is known. A failure is logged. The pieces stay at ipni_plan_epoch 0
+// for the migration sweep, while that sweep is still running.
+func PlanOptedOutPieces(ctx context.Context, db *harmonydb.DB, dataSetId uint64) {
+	if err := ipniplan.PlanOptedOutDataSet(ctx, db, int64(dataSetId)); err != nil {
+		log.Warnw("planning IPNI ads for the pieces of a data set without withIPFSIndexing failed", "dataSetId", dataSetId, "error", err)
+	}
 }
 
 // RepairIndexingForDataSetInTx marks piecerefs belonging to the data set that look like

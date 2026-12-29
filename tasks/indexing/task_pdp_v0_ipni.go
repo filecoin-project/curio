@@ -25,7 +25,6 @@ import (
 	"github.com/filecoin-project/curio/harmony/harmonytask"
 	"github.com/filecoin-project/curio/harmony/resources"
 	"github.com/filecoin-project/curio/harmony/taskhelp"
-	"github.com/filecoin-project/curio/lib/hashfolder"
 	"github.com/filecoin-project/curio/lib/ipniplan"
 	"github.com/filecoin-project/curio/lib/passcall"
 	"github.com/filecoin-project/curio/lib/urlhelper"
@@ -37,7 +36,7 @@ import (
 )
 
 const (
-	PDP_v0_SP_ID = -2 // This is the SP ID for PDP in the IPNI table
+	PDP_v0_SP_ID = ipniplan.PDP_IPNI_SP_ID // This is the SP ID for PDP in the IPNI table
 )
 
 type PDPV0IPNITask struct {
@@ -45,16 +44,14 @@ type PDPV0IPNITask struct {
 	cfg *config.CurioConfig
 	max taskhelp.Limiter
 	idx *indexstore.IndexStore
-	hs  *hashfolder.Cluster
 }
 
-func NewPDPV0IPNITask(db *harmonydb.DB, cfg *config.CurioConfig, max taskhelp.Limiter, idx *indexstore.IndexStore, hs *hashfolder.Cluster) *PDPV0IPNITask {
+func NewPDPV0IPNITask(db *harmonydb.DB, cfg *config.CurioConfig, max taskhelp.Limiter, idx *indexstore.IndexStore) *PDPV0IPNITask {
 	return &PDPV0IPNITask{
 		db:  db,
 		cfg: cfg,
 		max: max,
 		idx: idx,
-		hs:  hs,
 	}
 }
 
@@ -514,10 +511,6 @@ func (P *PDPV0IPNITask) schedule(ctx context.Context, taskFunc harmonytask.AddTa
 	}
 	if n > 0 {
 		ilog.Infow("requeued legacy encrypted IPNI ads", "count", n)
-	}
-
-	if err := ipniplan.RecordMissingIPNIPlans(ctx, P.db, P.hs); err != nil {
-		return err
 	}
 
 	// schedule submits
