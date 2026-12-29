@@ -241,15 +241,16 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
         if (!this.audience) {
             return html`
                 <div class="alert alert-warning">
-                    Could not determine the audience for MSP credentials.
-                    Check this node's public URL settings.
+                    This node could not determine the MSP audience.
+                    Check the public URL configured on the node serving PDP requests.
                 </div>`;
         }
         return html`
             <div class="alert alert-secondary">
-                Audience for this provider: <code>${this.audience}</code>
+                This node's MSP audience is <code>${this.audience}</code>
                 <clipboard-copy .text=${this.audience}></clipboard-copy><br>
-                Each MSP must set this value as the audience of the credentials it issues to you.
+                If another node serves PDP requests, use its configured public URL as the audience.
+                Include the scheme and any explicit port, but omit the path.
             </div>`;
     }
 
@@ -406,7 +407,8 @@ customElements.define('pdp-msp-allowlist', class PDPMSPAllowlist extends LitElem
                        @change=${(e) => { this.dialog = { ...d, restrictedPieces: e.target.checked }; }}>
                 <label class="form-check-label" for="msp-restricted-pieces">Include restricted pieces</label>
                 <div class="form-text text-muted">
-                    Authorizes inclusion proofs for all restricted pieces stored here without a grant from the data owner.
+                    Allow this MSP to request inclusion proofs for all restricted pieces stored here without a separate grant from the data owner.
+                    Each proof includes Fr32-encoded data from the piece.
                 </div>
             </div>
         `;

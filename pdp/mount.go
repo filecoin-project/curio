@@ -26,6 +26,11 @@ type MountDeps struct {
 	AlertTask  *alertmanager.AlertTask
 	HashSpaces *hashfolder.Cluster
 	Local      *paths.Local
+
+	// An empty MSPAudience disables inclusion proofs without affecting other routes.
+	MSPAudience  string
+	WitnessCache WitnessCache
+	Denylist     WitnessDenylist
 }
 
 // MountRoutes registers PDP HTTP routes on an existing router.
@@ -37,7 +42,7 @@ func MountRoutes(ctx context.Context, r chi.Router, d MountDeps, ipp *ipni_provi
 		return xerrors.Errorf("piece IO required for PDP routes")
 	}
 
-	pdsvc := NewPDPService(ctx, d.DB, d.PieceIO, d.EthClient, d.Chain, d.EthSender, d.AlertTask, ipp, d.HashSpaces, d.Local)
+	pdsvc := NewPDPService(ctx, d, ipp)
 	Routes(r, pdsvc)
 	return nil
 }

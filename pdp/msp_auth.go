@@ -55,6 +55,9 @@ type MSPVerifier struct {
 
 // NewMSPVerifier returns a verifier for credentials issued to audience. See MSPAudience.
 func NewMSPVerifier(db *harmonydb.DB, audience string) *MSPVerifier {
+	if audience == "" {
+		log.Warn("MSP witness verification is unavailable without a configured audience")
+	}
 	return &MSPVerifier{db: db, audience: audience, now: time.Now}
 }
 
@@ -111,6 +114,9 @@ func (v *MSPVerifier) VerifyWitness(r *http.Request, pieceCID string) (MSPGrant,
 		key, found, lookupErr = v.lookupKey(r.Context(), iss, kid)
 		switch {
 		case lookupErr != nil:
+			if r.Context().Err() == nil {
+				log.Error("MSP verification failed to read the allowlist")
+			}
 			return nil, lookupErr
 		case !found:
 			rejectErr = mspReject("unknown issuer or key")
@@ -121,6 +127,7 @@ func (v *MSPVerifier) VerifyWitness(r *http.Request, pieceCID string) (MSPGrant,
 		case key.alg != t.Method.Alg():
 			rejectErr = mspReject("algorithm does not match the registered key")
 		case len(key.publicKey) != ed25519.PublicKeySize:
+			log.Errorw("Invalid MSP verification key length", "mspID", key.mspID, "length", len(key.publicKey))
 			lookupErr = xerrors.Errorf("registered key %q of %q has the wrong size", kid, iss)
 			return nil, lookupErr
 		}
