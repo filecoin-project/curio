@@ -31,7 +31,9 @@ class CuWalletDisplay extends LitElement {
   render() {
     let content;
     if (!this.havename || !this.name || this.name === this.wallet_id) {
-      const shortened = this.wallet_id ? `${this.wallet_id.slice(0, 6)}...${this.wallet_id.slice(-6)}` : 'No ID';
+      const id = this.wallet_id || 'No ID';
+      const chars = [...id];
+      const shortened = chars.length > 15 ? `${chars.slice(0, 6).join('')}...${chars.slice(-6).join('')}` : id;
       content = html`
         <span title="${this.wallet_id}">${shortened}</span>
         ${this.wallet_id ? html`<clipboard-copy .text=${this.wallet_id}></clipboard-copy>` : ''}
@@ -49,4 +51,4 @@ class CuWalletDisplay extends LitElement {
   }
 }
 
-customElements.define('cu-wallet-display', CuWalletDisplay); 
+customElements.define('cu-wallet-display', CuWalletDisplay);

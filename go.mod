@@ -16,6 +16,7 @@ require (
 	github.com/curiostorage/shouldtest v0.0.0-20260523022229-b269b628a68b
 	github.com/detailyang/go-fallocate v0.0.0-20180908115635-432fa640bd2e
 	github.com/docker/go-units v0.5.0
+	github.com/drand/kyber v1.3.2
 	github.com/dustin/go-humanize v1.1.0
 	github.com/elastic/go-sysinfo v1.15.5
 	github.com/ethereum/go-ethereum v1.17.6
@@ -173,7 +174,6 @@ require (
 	github.com/dgryski/go-farm v0.0.0-20200201041132-a6ae2369ad13 // indirect
 	github.com/drand/drand/v2 v2.1.6 // indirect
 	github.com/drand/go-clients v0.2.3 // indirect
-	github.com/drand/kyber v1.3.2 // indirect
 	github.com/drand/kyber-bls12381 v0.3.4 // indirect
 	github.com/dunglas/httpsfv v1.1.1 // indirect
 	github.com/elastic/go-elasticsearch/v7 v7.17.10 // indirect
