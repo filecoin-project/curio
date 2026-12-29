@@ -38,10 +38,10 @@ The build IAM role needs `ec2:DescribeKeyPairs` for temporary key-pair discovery
 
 Rebuild when CI needs updated packages or proof parameters, when the base image or provisioning script changes, or to refresh the Harmony migrations baked into `itest_template`. The provisioning script uses Lotus to download the 2 KiB and 8 MiB proof parameters. The current AMI can be used across Lotus releases and network upgrades that keep those parameters unchanged.
 
-Test jobs take the AMI ID from `images.curio.ami` in [`.github/runs-on.yml`](../../.github/runs-on.yml). The `ci-lint` job in [`ci.yml`](../../.github/workflows/ci.yml) reads that value from the checked-out commit and passes it to RunsOn in each test job's runner label. For example, the `test` matrix job uses:
+Both `test` and `test-lib-proof` use `image=curio`, defined in [`.github/runs-on.yml`](../../.github/runs-on.yml).
 
-```yaml
-runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.test-suite.name }}/env=production/cpu=8/ram=16/family=c6a+c7a/ami=${{ needs.ci-lint.outputs.curio_ami }}/volume=128gb:gp3
-```
+[RunsOn](https://runs-on.com/docs/runners/labels/#repository-configuration) reads this file from the default branch in public repositories and from the current branch by default in private repositories.
 
-Reading the AMI ID from the checkout lets a PR test the proposed image before merge. To roll out a new image, change that value in a PR, or run **Build Curio AMI** with `open_or_update_ami_id_pr` set to open or update the PR automatically. The repository must allow GitHub Actions to create PRs. Approve the generated PR's workflows to test the proposed image before merging.
+1. Update `images.curio.ami` in a PR or run **Build Curio AMI** with `open_or_update_ami_id_pr` enabled. The repository must allow GitHub Actions to create PRs for automatic updates.
+2. Compare the proposed ID with the build summary and approve the generated PR's workflows. The `ci-lint` job checks the format of the proposed ID.
+3. After merging, check the new CI run on `main`. Confirm that `test` and `test-lib-proof` use the new AMI and pass. Keep the previous AMI available for rollback until verification succeeds.

@@ -141,7 +141,8 @@ jobs:
 
             Build: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-            Approve the PR workflows and confirm the Curio tests pass with the new image before merging.
+            Verify the AMI ID against the build summary and approve the workflow runs.
+            After merging, confirm that `test` and `test-lib-proof` pass on the new AMI.
 
   maintain-images:
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
