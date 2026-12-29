@@ -526,6 +526,39 @@ func TestSchedulerOldestFirstBeyondChokePoint(t *testing.T) {
 	require.Equal(t, oldest, waitForTask(t, task.doneCh, taskTimeout))
 }
 
+// TestSchedulerRefillsAfterChokePoint queues one more task than the scheduler
+// keeps in memory and sets the periodic poll far beyond the test timeout.
+// The extra task runs only if a truncated poll is followed by another poll
+// once the first window is drained.
+func TestSchedulerRefillsAfterChokePoint(t *testing.T) {
+	db, err := harmonydb.NewFromConfigWithITestID(t)
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	task := newTestTask("ChokeMore", 8)
+	task.doFunc = func(ctx context.Context, id harmonytask.TaskID, so func() bool) (bool, error) {
+		return true, nil
+	}
+	t.Cleanup(cleanupTasks(task))
+
+	e := makeEngineWithResources(t, db, []harmonytask.TaskInterface{task}, "choke:1000", resources.Resources{Cpu: 8, Ram: 8 << 20})
+	// Peering failure drops the poll interval to a few seconds. Let that
+	// settle, then hold the periodic poll past the test timeout so the
+	// extra task can run only through the drained-window refill.
+	time.Sleep(3 * time.Second)
+	e.TestONLY_SetPollDuration(10 * time.Minute)
+
+	const queued = 1001 // chokePoint is 1000; the poll reads chokePoint+1.
+	_, err = db.Exec(ctx, `
+		INSERT INTO harmony_task (posted_time, added_by, name)
+		SELECT now() + i * interval '1 millisecond', 0, $1
+		FROM generate_series(1, $2) AS i`, task.name, queued)
+	require.NoError(t, err)
+	e.TestONLY_RequestPoll()
+
+	waitForNamedSuccessCount(t, db, task.name, queued, 25*time.Second)
+}
+
 // TestSchedulerPipelineDownstreamOrder verifies that the furthest downstream
 // ready stage claims the only available CPU before its upstream stages.
 func TestSchedulerPipelineDownstreamOrder(t *testing.T) {

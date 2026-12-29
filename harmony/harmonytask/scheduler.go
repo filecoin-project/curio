@@ -1,7 +1,6 @@
 package harmonytask
 
 import (
-	"context"
 	"sort"
 	"sync"
 	"time"
@@ -28,10 +27,14 @@ type schedulerEvent struct {
 	Success bool // for schedulerSourceTaskCompleted: true = done, false = cancelled/failed
 
 	// DBTasks is populated only for schedulerSourceDBPoll events. It contains
-	// the complete snapshot of unowned tasks from the DB, keyed by task type.
-	// This replaces the scheduler's in-memory available task map, ensuring
-	// stale entries (claimed by others, deleted) are garbage-collected.
-	DBTasks    map[string][]task
+	// up to chokePoint unowned tasks per type, oldest first. This replaces
+	// the scheduler's in-memory available task map, ensuring stale entries
+	// (claimed by others, deleted) are garbage-collected.
+	DBTasks map[string][]task
+	// DBMore is set for a task type when the poll saw more than chokePoint
+	// unowned rows. The scheduler refetches that type after the kept window
+	// is drained.
+	DBMore     map[string]bool
 	Acceptance *acceptResult
 }
 
@@ -69,8 +72,8 @@ func taskFromSchedulerEvent(event schedulerEvent) task {
 }
 
 // chokePoint caps the number of task IDs held in memory per task type.
-// Beyond this limit, the scheduler enters "choked" mode: it works with
-// whatever IDs it has and relies on the next DB poll to fetch more.
+// The poll reads chokePoint+1 rows so a type with more queued work is
+// detected, and the poller fetches the next page once that window is drained.
 // This prevents unbounded memory growth when thousands of tasks queue up
 // (e.g., during bulk sector onboarding).
 const chokePoint = 1000
@@ -80,7 +83,7 @@ const chokePoint = 1000
 // goroutine, so no locking is needed.
 type taskSchedule struct {
 	hasID  map[TaskID]task
-	choked bool // true for when this list is uncomfortably long for RAM.
+	choked bool // true when the last poll saw more than chokePoint unowned rows.
 }
 
 // startScheduler starts machine cleanup, DB discovery, and the scheduler.
@@ -99,7 +102,8 @@ func (e *TaskEngine) startScheduler() {
 		}
 	}()
 	// Goroutine 2: background DB poller.
-	// Checks node flags (cordon/restart) and delivers a complete task snapshot.
+	// Checks node flags (cordon/restart) and delivers up to chokePoint
+	// unowned tasks per type, oldest first.
 	go func() {
 		timer := time.NewTimer(0) // fire immediately for initial poll
 		defer timer.Stop()
@@ -108,35 +112,43 @@ func (e *TaskEngine) startScheduler() {
 			case <-e.cfg.ctx.Done():
 				return
 			case <-timer.C:
-				posted := time.Now()
-				dbTasks := e.pollAllTaskTypes()
-
-				if schedulable, err := e.checkNodeFlags(); err != nil {
-					log.Errorw("failed to check node flags", "error", err)
-				} else {
-					e.atomics.yieldBackground.Store(!schedulable)
+			case <-e.pollNow:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
 				}
-
-				select {
-				case e.schedulerChannel <- schedulerEvent{
-					Source:     schedulerSourceDBPoll,
-					DBTasks:    dbTasks,
-					PostedTime: posted,
-				}:
-				case <-e.cfg.ctx.Done():
-					return
-				}
-
-				// Self-heal the poll rate: if we degraded to pollFrequently
-				// because peers were unreachable at startup, restore to
-				// pollRarely once peering is healthy again.
-				if e.atomics.pollDuration.Load().(time.Duration) == pollFrequently && e.peering.HasPeers() {
-					log.Infow("peering restored, switching to rare polling")
-					e.atomics.pollDuration.Store(pollRarely)
-				}
-
-				timer.Reset(e.atomics.pollDuration.Load().(time.Duration))
 			}
+			posted := time.Now()
+			dbTasks, dbMore := e.pollAllTaskTypes()
+
+			if schedulable, err := e.checkNodeFlags(); err != nil {
+				log.Errorw("failed to check node flags", "error", err)
+			} else {
+				e.atomics.yieldBackground.Store(!schedulable)
+			}
+
+			select {
+			case e.schedulerChannel <- schedulerEvent{
+				Source:     schedulerSourceDBPoll,
+				DBTasks:    dbTasks,
+				DBMore:     dbMore,
+				PostedTime: posted,
+			}:
+			case <-e.cfg.ctx.Done():
+				return
+			}
+
+			// Self-heal the poll rate: if we degraded to pollFrequently
+			// because peers were unreachable at startup, restore to
+			// pollRarely once peering is healthy again.
+			if e.atomics.pollDuration.Load().(time.Duration) == pollFrequently && e.peering.HasPeers() {
+				log.Infow("peering restored, switching to rare polling")
+				e.atomics.pollDuration.Store(pollRarely)
+			}
+
+			timer.Reset(e.atomics.pollDuration.Load().(time.Duration))
 		}
 	}()
 	go e.runScheduler()
@@ -184,7 +196,7 @@ func (e *TaskEngine) runScheduler() {
 					newHas := lo.Associate(tasks, func(t task) (TaskID, task) {
 						return t.ID, t
 					})
-					availableTasks[taskName] = mergeDBpoll(sched, newHas, event.PostedTime, len(tasks) >= chokePoint)
+					availableTasks[taskName] = mergeDBpoll(sched, newHas, event.PostedTime, event.DBMore[taskName])
 					e.taskMap[taskName].accept.Refresh()
 				}
 
@@ -242,21 +254,27 @@ func (e *TaskEngine) runScheduler() {
 
 			case schedulerSourcePeerStarted:
 				// A peer started a task. Remove from our available set so we
-				// don't try to claim it.
+				// don't try to claim it. If that emptied a truncated type,
+				// fetch the next page: this node may have no completion of
+				// its own to hang the refill on.
 				avail, ok := availableTasks[event.TaskType]
 				if !ok {
 					continue
 				}
 				delete(avail.hasID, event.TaskID)
+				e.requestPollIfDrained(availableTasks)
 			case schedulerSourceTaskCompleted:
 				// A local task finished (success or failure). Freed resources
-				// may allow previously blocked work to start.
+				// may allow previously blocked work to start. After that
+				// attempt, a truncated type with nothing left in memory needs
+				// the next DB page.
 				if h := e.taskMap[event.TaskType]; h != nil {
 					h.accept.Refresh()
 				}
 				if err := e.pollerTryAllWork(ts, ee); err != nil {
 					log.Errorw("failed tryAllWork", "error", err)
 				}
+				e.requestPollIfDrained(availableTasks)
 			case schedulerSourceAcceptResult:
 				h := e.taskMap[event.TaskType]
 				h.awaitingCanAcceptResult = false
@@ -440,17 +458,23 @@ func (ee eventEmitter) EmitTaskCompleted(taskName string, success bool) {
 
 // expects single-threaded caller of
 
-// pollAllTaskTypes queries the DB for all unowned tasks across all registered
-// task types in a single round-trip. This is the only DB read in the
-// scheduling hot path, and it runs on the background poller goroutine — never
-// on the scheduler thread.
+// pollAllTaskTypes queries unowned tasks for every registered type in one
+// round trip. This is the only DB read in the scheduling hot path, and it
+// runs on the background poller goroutine — never on the scheduler thread.
 //
-// Returns nil on error so the scheduler preserves its existing in-memory state
-// and reservations rather than replacing them with an empty/partial snapshot.
-// Tasks beyond chokePoint per type are dropped to bound memory. The rows are
-// read oldest first, so the dropped tasks are the newest: a type with more
-// than chokePoint tasks queued still runs its oldest task next.
-func (e *TaskEngine) pollAllTaskTypes() map[string][]task {
+// The lateral subquery reads chokePoint+1 rows per name, oldest posted_time
+// first. The extra row means more work remains past the in-memory window.
+// Returns nil maps on error so the scheduler preserves its existing in-memory
+// state rather than replacing it with an empty or partial snapshot.
+func (e *TaskEngine) pollAllTaskTypes() (map[string][]task, map[string]bool) {
+	names := make([]string, len(e.handlers))
+	result := make(map[string][]task, len(e.handlers))
+	more := make(map[string]bool, len(e.handlers))
+	for i, h := range e.handlers {
+		names[i] = h.Name
+		result[h.Name] = nil
+	}
+
 	var rows []struct {
 		ID         TaskID    `db:"id"`
 		Name       string    `db:"name"`
@@ -458,28 +482,23 @@ func (e *TaskEngine) pollAllTaskTypes() map[string][]task {
 		PostedTime time.Time `db:"posted_time"`
 		Retries    int       `db:"retries"`
 	}
-	names := make([]string, len(e.handlers))
-	for i, h := range e.handlers {
-		names[i] = h.Name
-	}
-	err := e.cfg.db.Select(context.Background(), &rows,
-		`SELECT id, name, update_time, posted_time, retries FROM harmony_task
-		WHERE owner_id IS NULL AND name = ANY($1)
-		ORDER BY posted_time, id`, names)
+	err := e.cfg.db.Select(e.cfg.ctx, &rows,
+		`SELECT q.id, q.name, q.update_time, q.posted_time, q.retries
+		 FROM unnest($1::text[]) AS names(name)
+		 CROSS JOIN LATERAL (
+			SELECT id, name, update_time, posted_time, retries
+			FROM harmony_task
+			WHERE owner_id IS NULL AND name = names.name
+			ORDER BY posted_time, id
+			LIMIT $2
+		 ) q`, names, chokePoint+1)
 	if err != nil {
 		log.Errorw("failed to poll tasks from db", "error", err)
-		return nil
+		return nil, nil
 	}
 
-	result := make(map[string][]task, len(e.handlers))
-	for _, h := range e.handlers {
-		result[h.Name] = nil
-	}
 	for _, r := range rows {
 		if _, ok := result[r.Name]; !ok {
-			continue
-		}
-		if len(result[r.Name]) >= chokePoint {
 			continue
 		}
 		result[r.Name] = append(result[r.Name], task{
@@ -489,7 +508,38 @@ func (e *TaskEngine) pollAllTaskTypes() map[string][]task {
 			Retries:    r.Retries,
 		})
 	}
-	return result
+	for name, tasks := range result {
+		if len(tasks) > chokePoint {
+			more[name] = true
+			result[name] = tasks[:chokePoint]
+		}
+	}
+	return result, more
+}
+
+// requestPoll asks the background poller to read the DB now. Safe to call
+// from the scheduler thread: the send is non-blocking and coalesces.
+func (e *TaskEngine) requestPoll() {
+	if e.pollNow == nil {
+		return
+	}
+	select {
+	case e.pollNow <- struct{}{}:
+	default:
+	}
+}
+
+// requestPollIfDrained wakes the poller when a choked type has no remaining
+// in-memory tasks, so the next page is fetched without waiting for the
+// periodic poll. Call it only after a task finishes or a peer removes the
+// last queued ID of that type. Caller is the scheduler goroutine.
+func (e *TaskEngine) requestPollIfDrained(availableTasks map[string]*taskSchedule) {
+	for _, sched := range availableTasks {
+		if sched != nil && sched.choked && len(sched.hasID) == 0 {
+			e.requestPoll()
+			return
+		}
+	}
 }
 
 // bundleCollectionTimeout is the quiet period the bundler waits before firing.
