@@ -25,7 +25,7 @@ import (
 	"github.com/filecoin-project/curio/tasks/tasknames"
 )
 
-const PaddedReadSize = 4 << 20
+const PaddedReadSize = proof.PDPCacheNodeSize
 
 type TaskPDPSaveCache struct {
 	db  *harmonydb.DB
