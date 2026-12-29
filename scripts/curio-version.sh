@@ -10,14 +10,19 @@ if [[ ! -f "$file" ]]; then
 fi
 
 array="$(sed -n 's/.*BuildVersionArray = \[3\]int{\([0-9][0-9]*\), *\([0-9][0-9]*\), *\([0-9][0-9]*\)}.*/\1.\2.\3/p' "$file")"
-rc="$(sed -n 's/.*BuildVersionRC = \([0-9][0-9]*\).*/\1/p' "$file" | tail -n1)"
+rc="$(sed -nE 's/^[[:space:]]*var BuildVersionRC[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*(\/\/.*)?$/\1/p' "$file")"
 
 if [[ -z "$array" ]]; then
 	echo "curio-version: could not parse BuildVersionArray in $file" >&2
 	exit 1
 fi
 
-if [[ -n "$rc" && "$rc" != 0 ]]; then
+if [[ ! "$rc" =~ ^(0|[1-9][0-9]*)$ ]]; then
+	echo "curio-version: could not parse BuildVersionRC in $file" >&2
+	exit 1
+fi
+
+if [[ "$rc" != 0 ]]; then
 	printf '%s-rc%s\n' "$array" "$rc"
 else
 	printf '%s\n' "$array"
