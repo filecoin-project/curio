@@ -99,6 +99,10 @@ func (m *mockEthClient) HeaderByNumber(ctx context.Context, number *big.Int) (*t
 	return &types.Header{Number: big.NewInt(100)}, nil
 }
 
+func (m *mockEthClient) SendTransaction(ctx context.Context, tx *types.Transaction) error {
+	return nil
+}
+
 type mockTaskEngine struct {
 	machineID int64
 }

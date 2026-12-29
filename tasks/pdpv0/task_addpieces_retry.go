@@ -55,7 +55,28 @@ func (t *AddPiecesRetryTask) Start(ctx context.Context) {
 	t.baseCtx = ctx
 	addRetry.Store(t)
 	message.RegisterEthTxFailed(func(context.Context) { t.Kick() })
+	message.RegisterEthTxNonceLost(t.onEthTxNonceLost)
 	pdputil.RegisterAddPiecesFailed(func(context.Context) { t.Kick() })
+	t.Kick()
+}
+
+// onEthTxNonceLost schedules an addPieces retry when MessageWatcherEth saw the old
+// nonce spent after a shallow reorg. Only pdp-addpieces uses stored extra_data for a
+// new-nonce resend while the client session can still be valid.
+func (t *AddPiecesRetryTask) onEthTxNonceLost(ctx context.Context, waitHash, sendReason string) {
+	if sendReason != reasonPDPAddPieces {
+		return
+	}
+	_, err := t.db.Exec(ctx, `
+		UPDATE pdp_piece_add_intents
+		SET next_retry_at = CURRENT_TIMESTAMP
+		WHERE LOWER(TRIM(BOTH FROM signed_hash)) = LOWER(TRIM(BOTH FROM $1))
+		  AND terminal = FALSE
+	`, waitHash)
+	if err != nil {
+		log.Errorw("scheduling addPieces retry after eth nonce lost", "wait_hash", waitHash, "error", err)
+		return
+	}
 	t.Kick()
 }
 
