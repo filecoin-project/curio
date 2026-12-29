@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"unicode"
 
 	"github.com/yugabyte/pgx/v5"
 	"golang.org/x/xerrors"
@@ -32,16 +33,26 @@ const ACL_SECURED = pieceacl.Secured
 // ACL_PUBLIC is the pdp_data_sets.acl value once resolved and not restricted.
 const ACL_PUBLIC = 0
 
+var errInvalidPieceRead = fmt.Errorf("read must be %q or %q", DATASET_READ_RESTRICTED, DATASET_READ_PUBLIC)
+
 // ParsePieceRead reports whether an upload should arrive in acl-pieces.
-// Empty or "public" is public. "restricted" is private. Anything else is an error.
+// After trimming whitespace, an empty value is public. "public" and "restricted"
+// are matched case-insensitively using ASCII letters only.
 func ParsePieceRead(read string) (restricted bool, err error) {
-	switch strings.ToLower(strings.TrimSpace(read)) {
+	read = strings.TrimSpace(read)
+	for _, r := range read {
+		if r > unicode.MaxASCII {
+			return false, errInvalidPieceRead
+		}
+	}
+
+	switch strings.ToLower(read) {
 	case "", DATASET_READ_PUBLIC:
 		return false, nil
 	case DATASET_READ_RESTRICTED:
 		return true, nil
 	default:
-		return false, fmt.Errorf("read must be %q or %q", DATASET_READ_RESTRICTED, DATASET_READ_PUBLIC)
+		return false, errInvalidPieceRead
 	}
 }
 
