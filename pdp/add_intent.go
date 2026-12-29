@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yugabyte/pgx/v5"
@@ -17,8 +18,31 @@ import (
 const (
 	addIntentReplay   = "replay"
 	addIntentInFlight = "inflight"
+	addIntentRetry    = "retry"
 	addIntentReuse    = "reuse"
 )
+
+// addPiecesFailedHook runs from the addPieces handler defer after Send returns an error.
+var addPiecesFailedHook atomic.Value
+
+// RegisterAddPiecesFailed sets the callback for a failed addPieces send.
+// The callback is invoked after the handler writes its response. Nil clears it.
+func RegisterAddPiecesFailed(fn func(context.Context)) {
+	if fn == nil {
+		addPiecesFailedHook.Store(func(context.Context) {})
+		return
+	}
+	addPiecesFailedHook.Store(fn)
+}
+
+// notifyAddPiecesFailed runs the registered callback. The handler has already released this send.
+func notifyAddPiecesFailed(ctx context.Context) {
+	fn, _ := addPiecesFailedHook.Load().(func(context.Context))
+	if fn == nil {
+		return
+	}
+	fn(ctx)
+}
 
 // claimAddIntent records the idempotency row for this extraData, or reuses one
 // whose pieces are gone. owns is true when this caller must broadcast.
@@ -28,13 +52,14 @@ func (p *PDPService) claimAddIntent(
 	serviceLabel string,
 	dataSetID uint64,
 	extraDataHash []byte,
+	extraData []byte,
 	pieces []AddPieceRequest,
 	subPieceInfoMap map[string]*SubPieceInfo,
 	mustIndex bool,
 ) (intentID int64, signed sql.NullString, owns bool, err error) {
 	_, err = p.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
 		var claimErr error
-		intentID, signed, owns, claimErr = p.claimAddIntentTx(tx, serviceLabel, dataSetID, extraDataHash, pieces, subPieceInfoMap, mustIndex)
+		intentID, signed, owns, claimErr = p.claimAddIntentTx(tx, serviceLabel, dataSetID, extraDataHash, extraData, pieces, subPieceInfoMap, mustIndex)
 		if claimErr != nil {
 			return false, claimErr
 		}
@@ -53,12 +78,13 @@ func (p *PDPService) claimAddIntentTx(
 	serviceLabel string,
 	dataSetID uint64,
 	extraDataHash []byte,
+	extraData []byte,
 	pieces []AddPieceRequest,
 	subPieceInfoMap map[string]*SubPieceInfo,
 	mustIndex bool,
 ) (int64, sql.NullString, bool, error) {
 	for range 2 {
-		id, signed, inserted, err := insertAddIntent(tx, serviceLabel, dataSetID, extraDataHash)
+		id, signed, inserted, err := insertAddIntent(tx, serviceLabel, dataSetID, extraDataHash, extraData)
 		if err != nil {
 			return 0, sql.NullString{}, false, err
 		}
@@ -76,7 +102,8 @@ func (p *PDPService) claimAddIntentTx(
 		switch action {
 		case addIntentReplay:
 			return id, signed, false, nil
-		case addIntentInFlight:
+		case addIntentInFlight, addIntentRetry:
+			// A retryable failure stays owned by AddPiecesRetryTask. This request must not send again.
 			return id, sql.NullString{}, false, nil
 		case addIntentReuse:
 			hash := ""
@@ -134,15 +161,15 @@ func (p *PDPService) recordIntentPieceAdds(
 }
 
 // insertAddIntent inserts the idempotency row. inserted is false when the unique key already exists.
-func insertAddIntent(tx *harmonydb.Tx, serviceLabel string, dataSetID uint64, extraDataHash []byte) (int64, sql.NullString, bool, error) {
+func insertAddIntent(tx *harmonydb.Tx, serviceLabel string, dataSetID uint64, extraDataHash []byte, extraData []byte) (int64, sql.NullString, bool, error) {
 	var id int64
 	var signed sql.NullString
 	err := tx.QueryRow(`
-		INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash)
-		VALUES ($1, $2, $3)
+		INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash, extra_data)
+		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (service, data_set, extra_data_hash) DO NOTHING
 		RETURNING id, signed_hash
-	`, serviceLabel, dataSetID, extraDataHash).Scan(&id, &signed)
+	`, serviceLabel, dataSetID, extraDataHash, nullableBytes(extraData)).Scan(&id, &signed)
 	if err == nil {
 		return id, signed, true, nil
 	}
@@ -162,10 +189,12 @@ func insertAddIntent(tx *harmonydb.Tx, serviceLabel string, dataSetID uint64, ex
 }
 
 // classifyAddIntent reports whether an existing intent should be returned as the
-// current add, left to the in-flight sender, or deleted so the piece can be added again.
+// current add, left to the in-flight sender, kept for AddPiecesRetryTask, or deleted
+// so the piece can be added again.
 // replay: a pending or confirmed add still has its pieces.
 // inflight: this caller did not insert the row and Send has not stored a hash yet.
-// reuse: the add failed, or its pieces were deleted.
+// retry: the send reverted, failed, or reorged. The row stays for AddPiecesRetryTask.
+// reuse: the add succeeded and its pieces were deleted, so the same extraData can be added again.
 func classifyAddIntent(tx *harmonydb.Tx, intentID int64) (string, error) {
 	var action string
 	err := tx.QueryRow(`
@@ -202,6 +231,15 @@ func classifyAddIntent(tx *harmonydb.Tx, intentID int64) (string, error) {
 					  AND a.add_message_ok IS TRUE
 				)
 			) THEN 'replay'
+			WHEN EXISTS (
+				SELECT 1 FROM message_waits_eth m
+				WHERE LOWER(TRIM(BOTH FROM m.signed_tx_hash)) = LOWER(TRIM(BOTH FROM i.signed_hash))
+				  AND (
+					m.tx_status = 'failed'
+					OR m.tx_status = 'reorged'
+					OR (m.tx_status = 'confirmed' AND m.tx_success IS FALSE)
+				  )
+			) THEN 'retry'
 			ELSE 'reuse'
 		END
 		FROM pdp_piece_add_intents i

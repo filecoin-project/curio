@@ -244,6 +244,9 @@ func (t *ReorgCheckTask) Do(ctx context.Context, taskID harmonytask.TaskID, stil
 			logReorgCheck.Warnw("reorg check: rollback candidate already claimed", "tx_hash", c.OriginalTxHash, "chain_tx_hash", c.ChainTxHash)
 			continue
 		}
+		if c.SendReason == reasonPDPAddPieces {
+			kickAddPiecesRetry()
+		}
 	}
 
 	return true, nil

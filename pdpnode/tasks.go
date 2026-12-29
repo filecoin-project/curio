@@ -115,6 +115,9 @@ func buildPDPTasks(ctx context.Context, d *Deps, chainSched *chainsched.CurioCha
 		pdpv0.NewRepairMissingPiecesTask(db, ethClient, d.PieceIO, d.HashSpaces),
 	)
 
+	// One recovery scan now, then only when an add fails. Not a standing poller.
+	pdpv0.NewAddPiecesRetryTask(db, ethClient, senderEth).Start(ctx)
+
 	// Start PDP watcher after all internal watcher are created
 	w.Run(ctx)
 

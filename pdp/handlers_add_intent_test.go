@@ -84,7 +84,7 @@ func TestIntegration_AddIntent_DeduplicatesOnUniqueKey(t *testing.T) {
 	require.Equal(t, hash, verified)
 }
 
-func TestIntegration_AddIntent_ReusesFailedAndDeletedAdds(t *testing.T) {
+func TestIntegration_AddIntent_KeepsFailedAndReusesDeletedAdds(t *testing.T) {
 	ctx := context.Background()
 	db, err := harmonydb.NewFromConfigWithITestID(t)
 	require.NoError(t, err)
@@ -137,13 +137,12 @@ func TestIntegration_AddIntent_ReusesFailedAndDeletedAdds(t *testing.T) {
 
 		action, err = classifyAddIntent(tx, failedID)
 		require.NoError(t, err)
-		require.Equal(t, addIntentReuse, action)
+		require.Equal(t, addIntentRetry, action)
 
 		action, err = classifyAddIntent(tx, deletedID)
 		require.NoError(t, err)
 		require.Equal(t, addIntentReuse, action)
 
-		require.NoError(t, releaseAddIntent(tx, dataSetID, failedID, failedHash))
 		require.NoError(t, releaseAddIntent(tx, dataSetID, deletedID, deletedHash))
 		return true, nil
 	}, harmonydb.OptionRetry())
@@ -152,5 +151,5 @@ func TestIntegration_AddIntent_ReusesFailedAndDeletedAdds(t *testing.T) {
 	var left int64
 	err = db.QueryRow(ctx, `SELECT COUNT(*) FROM pdp_piece_add_intents WHERE id = ANY($1)`, []int64{pendingID, failedID, deletedID}).Scan(&left)
 	require.NoError(t, err)
-	require.Equal(t, int64(1), left)
+	require.Equal(t, int64(2), left)
 }

@@ -175,6 +175,16 @@ func reconcileStaleReceipt(ctx context.Context, db *harmonydb.DB, eth ethchain.E
 	case receiptStuck:
 		log.Errorw("stale Create/Add receipt appears stuck (pending nonce not advanced); leaving pending",
 			"txHash", wait.TxHash)
+		// Nudge retry worker by scheduling immediate retry for add intents blocked by this stuck send.
+		if wait.HasAddPiece {
+			_, _ = db.Exec(ctx, `
+				UPDATE pdp_piece_add_intents
+				SET next_retry_at = CURRENT_TIMESTAMP
+				WHERE LOWER(TRIM(BOTH FROM signed_hash)) = $1
+				  AND terminal = FALSE
+			`, normalizeTxHash(wait.TxHash))
+			kickAddPiecesRetry()
+		}
 		return nil
 	case receiptLost:
 		if wait.HasCreate {
@@ -193,7 +203,20 @@ func reconcileStaleReceipt(ctx context.Context, db *harmonydb.DB, eth ethchain.E
 				return nil
 			}
 		}
-		return markReceiptLost(ctx, db, wait)
+		// Mark wait as failed and schedule resend for add intents.
+		if err := markReceiptLost(ctx, db, wait); err != nil {
+			return err
+		}
+		if wait.HasAddPiece {
+			_, _ = db.Exec(ctx, `
+				UPDATE pdp_piece_add_intents
+				SET next_retry_at = CURRENT_TIMESTAMP
+				WHERE LOWER(TRIM(BOTH FROM signed_hash)) = $1
+				  AND terminal = FALSE
+			`, normalizeTxHash(wait.TxHash))
+			kickAddPiecesRetry()
+		}
+		return nil
 	case receiptDeferred:
 		return nil
 	default:
